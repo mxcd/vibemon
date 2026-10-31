@@ -29,6 +29,9 @@ func TestMain(m *testing.M) {
 	if _, ok := secrets.(fileSecrets); !ok {
 		secrets = fileSecrets{path: sandboxSecretPath}
 	}
+	// A parked token in a fixture that expired by the calendar would otherwise be refreshed at the
+	// real endpoint. A test that wants a refresh points tokenURL at a server of its own.
+	tokenURL = "http://127.0.0.1:0/no-token-endpoint-in-tests"
 	code := m.Run()
 	os.RemoveAll(root)
 	os.Exit(code)

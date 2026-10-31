@@ -670,6 +670,10 @@ func TestMoveOffLimitSkipsWhatTheRequestWasRefusedOn(t *testing.T) {
 	if err := switchTo(v, "uuid-b"); err != nil { // a's live token is re-captured into the vault
 		t.Fatal(err)
 	}
+	v["uuid-a"].OAuth.ExpiresAt = later // a is fine in every way but having refused this request
+	if err := saveVault(v); err != nil {
+		t.Fatal(err)
+	}
 	if err := savePrefs(prefs{Order: []string{"uuid-a", "uuid-b", "uuid-c"}}); err != nil {
 		t.Fatal(err)
 	}
