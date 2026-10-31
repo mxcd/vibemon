@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 )
 
 // prefsPath is a plain file rather than a keychain item: none of this is secret, and a corrupt or
@@ -30,14 +32,14 @@ func stateDir() string {
 // takes the first one with headroom, so order is priority, not a pool to spread across.
 type projectPolicy struct {
 	Path     string   `json:"path"`
-	Accounts []string `json:"accounts"` // vault keys (account UUIDs, or the email for token-only entries)
+	Accounts []string `json:"accounts"` // vault keys (account UUIDs, or the email for token-only entries), and autoSlot
 }
 
 type prefs struct {
 	Density    density         `json:"density"`
 	AutoSwitch bool            `json:"autoSwitch"`
 	Preferred  string          `json:"preferred,omitempty"`  // account UUID to come home to
-	Order      []string        `json:"order,omitempty"`      // default exec priority for Claude accounts
+	Order      []string        `json:"order,omitempty"`      // default priority for Claude accounts, may hold autoSlot
 	CodexOrder []string        `json:"codexOrder,omitempty"` // the same, for ChatGPT (Codex) accounts
 	Projects   []projectPolicy `json:"projects,omitempty"`
 	Web        webPrefs        `json:"web"` // the dashboard's column and chart selection
@@ -172,9 +174,10 @@ func cleanPath(p string) string {
 // accountOrder is the priority list exec uses for dir and kind: the project's entries of that kind,
 // else the global order of that kind, else every stored account of that kind alphabetically. An
 // explicit list whose entries have all left the vault yields nothing: a policy that names accounts
-// must never widen to "anyone" behind the user's back. A list that names none of the requested kind
-// was written before that kind existed and excludes nothing, so the next source down applies.
-func (p prefs) accountOrder(v Vault, dir, kind string) (keys []string, project *projectPolicy) {
+// must never widen to "anyone" behind the user's back, unless it says so with the auto slot. A list
+// that names none of the requested kind was written before that kind existed and excludes nothing,
+// so the next source down applies. usage and now place the auto slot's accounts (rankAccounts).
+func (p prefs) accountOrder(v Vault, dir, kind string, usage map[string]Usage, now time.Time) (keys []string, project *projectPolicy) {
 	if kind == "" {
 		kind = kindClaude
 	}
@@ -189,21 +192,72 @@ func (p prefs) accountOrder(v Vault, dir, kind string) (keys []string, project *
 			src = fromProject
 		}
 	}
-	if len(src) == 0 {
-		for _, a := range v.sorted() {
-			if a.kind() == kind {
-				keys = append(keys, a.UUID)
-			}
+	var every []string
+	for _, a := range v.sorted() {
+		if a.kind() == kind {
+			every = append(every, a.UUID)
 		}
-		return keys, project
+	}
+	if len(src) == 0 {
+		return every, project
 	}
 	seen := map[string]bool{}
+	var listed []string
 	for _, k := range src {
-		if a, ok := v[k]; ok && !seen[k] && a.kind() == kind {
-			keys, seen[k] = append(keys, k), true
+		if a, ok := v[k]; !seen[k] && (k == autoSlot || ok && a.kind() == kind) {
+			listed, seen[k] = append(listed, k), true
 		}
 	}
-	return keys, project
+	return rankAccounts(listed, every, usage, now), project
+}
+
+// autoSlot is the one entry of a Claude order that names no account. It stands for every Claude
+// account the list does not name, soonest weekly reset first: what is left of a window at its reset
+// is lost, so the account whose window closes first is drained first. A newly captured account
+// lands in it by itself. ofKind drops it from a Codex order, where it means nothing.
+const autoSlot = "auto"
+
+// rankAccounts expands a priority list into the accounts to try, in order. A list without the auto
+// slot is that list. With it, the accounts listed before the slot come first and those after it
+// last, as reserves, and the slot holds every one of all that the list does not name.
+//
+// The slot sorts by weekly reset, never by percentage: usage moves with every request, and a ranking
+// that moved with it would switch back and forth, each switch costing the prompt cache. So the order
+// only changes when a window resets (that account moves to the back) and, through rank, when an
+// account is benched or spent. Ties go by key; a window with no reset, or one already past (the
+// cached numbers predate the reset), sorts last, since nothing on it runs out soon.
+func rankAccounts(order, all []string, usage map[string]Usage, now time.Time) []string {
+	slot := slices.Index(order, autoSlot)
+	if slot < 0 {
+		return order
+	}
+	named := map[string]bool{}
+	for _, k := range order {
+		named[k] = true
+	}
+	var pool []string
+	for _, k := range all {
+		if !named[k] {
+			pool = append(pool, k)
+		}
+	}
+	slices.SortFunc(pool, func(a, b string) int {
+		if c := weeklyReset(usage[a], now).Compare(weeklyReset(usage[b], now)); c != 0 {
+			return c
+		}
+		return strings.Compare(a, b)
+	})
+	return slices.Concat(order[:slot], pool, order[slot+1:])
+}
+
+// weeklyReset is the auto slot's sort key. The API reports a reset with sub-second jitter around the
+// full hour (03:59:59.6, 15:00:00.2), so it is rounded to the minute: a truncation would let two
+// polls of one window land on either side of a minute.
+func weeklyReset(u Usage, now time.Time) time.Time {
+	if r := u.Weekly.ResetsAt; r != nil && r.After(now) {
+		return r.Round(time.Minute)
+	}
+	return time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
 }
 
 func ofKind(keys []string, kind string) []string {

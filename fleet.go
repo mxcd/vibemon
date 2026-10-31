@@ -195,7 +195,16 @@ type pickOptions struct {
 	Only    string   // force one account by email
 	Exclude []string // emails
 	Ceiling float64  // usage percent at which an account counts as spent
+	// Login: a Claude account runs on its own login (the auth proxy and auto-switch make it Claude
+	// Code's), not on a headless token, so that login must be there and not need re-auth.
+	Login bool
 }
+
+// switchPick is how the active Claude account is chosen, by the auth proxy on a limit and by
+// auto-switch: the global order ("/" is a directory no project names, and there is one login for
+// all of them), on the account's own login, and drained to its limit rather than stopped at exec's
+// ceiling, because what is left at a reset is lost and a refused request moves on by itself.
+var switchPick = pickOptions{Dir: "/", Kind: kindClaude, Ceiling: 100, Login: true}
 
 // rank walks the priority list for dir and returns every account with its verdict, runnable ones
 // first in priority order. The first runnable entry is what exec uses. A forced --account is
@@ -205,7 +214,7 @@ func rank(v Vault, p prefs, st *fleetState, o pickOptions) (runnable, skipped []
 	if o.Kind == "" {
 		o.Kind = kindClaude
 	}
-	keys, project := p.accountOrder(v, o.Dir, o.Kind)
+	keys, project := p.accountOrder(v, o.Dir, o.Kind, st.Usage, now)
 	if o.Only != "" {
 		keys = nil
 		if a, err := findByEmail(v, o.Kind, o.Only); err == nil {
@@ -223,7 +232,11 @@ func rank(v Vault, p prefs, st *fleetState, o pickOptions) (runnable, skipped []
 			c.Reason = "excluded"
 		case a.kind() == kindCodex && !codexLoggedIn(codexHome(a.Email)):
 			c.Reason = "not logged in (vibemon codex add " + a.Email + ")"
-		case a.kind() == kindClaude && a.HeadlessToken == "":
+		case a.kind() == kindClaude && o.Login && a.OAuth.AccessToken == "":
+			c.Reason = "no login captured (claude auth login, then vibemon capture)"
+		case a.kind() == kindClaude && o.Login && a.NeedsReauth:
+			c.Reason = "needs a new login (claude auth login, then vibemon capture)"
+		case a.kind() == kindClaude && !o.Login && a.HeadlessToken == "":
 			c.Reason = "no headless token (vibemon add-token)"
 		default:
 			if b, ok := st.benched(key); ok {

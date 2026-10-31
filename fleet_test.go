@@ -161,7 +161,7 @@ func TestRankFollowsProjectOrderAndSkipsSpent(t *testing.T) {
 func TestAccountOrderFailsClosed(t *testing.T) {
 	v := testVault()
 	p := prefs{Projects: []projectPolicy{{Path: "/p", Accounts: []string{"gone"}}}}
-	keys, proj := p.accountOrder(v, "/p", kindClaude)
+	keys, proj := p.accountOrder(v, "/p", kindClaude, nil, time.Now())
 	if proj == nil || len(keys) != 0 {
 		t.Fatalf("want no keys under a stale project policy, got %v", keys)
 	}
@@ -177,13 +177,126 @@ func emails(cs []candidate) []string {
 
 func TestAccountOrderFallsBackToEveryone(t *testing.T) {
 	v := testVault()
-	keys, _ := prefs{}.accountOrder(v, "/x", kindClaude)
+	keys, _ := prefs{}.accountOrder(v, "/x", kindClaude, nil, time.Now())
 	if len(keys) != 4 {
 		t.Fatalf("no policy at all must mean every account, got %v", keys)
 	}
-	keys, _ = prefs{Order: []string{"b", "b", "a"}}.accountOrder(v, "/x", kindClaude)
+	keys, _ = prefs{Order: []string{"b", "b", "a"}}.accountOrder(v, "/x", kindClaude, nil, time.Now())
 	if len(keys) != 2 || keys[0] != "b" || keys[1] != "a" {
 		t.Fatalf("duplicates must collapse, got %v", keys)
+	}
+}
+
+// weekly is usage whose weekly window is at pct and resets at reset (nil: no window open).
+func weekly(pct float64, reset *time.Time) Usage {
+	return Usage{Weekly: Gauge{Label: "Weekly", Percent: pct, ResetsAt: reset}, FetchedAt: time.Now()}
+}
+
+func TestRankAccountsAutoSlot(t *testing.T) {
+	now := time.Date(2026, 10, 31, 18, 0, 0, 0, time.UTC)
+	at := func(h int) *time.Time { t := now.Add(time.Duration(h) * time.Hour); return &t }
+	all := []string{"a", "b", "c", "d", "e"}
+	usage := map[string]Usage{
+		"a": weekly(10, at(100)),
+		"c": weekly(90, at(30)),
+		"d": weekly(5, at(60)),
+		"e": weekly(0, nil), // window not started: nothing on it runs out
+	}
+	cases := []struct {
+		name  string
+		order []string
+		want  string
+	}{
+		{"no auto slot: the list as it is", []string{"b", "a"}, "b a"},
+		{"auto alone: soonest weekly reset first", []string{"auto"}, "c d a b e"},
+		{"listed before auto first, after it last", []string{"b", "auto", "a"}, "b c d e a"},
+		{"reserves only", []string{"auto", "c", "a"}, "d b e c a"},
+	}
+	for _, tc := range cases {
+		if got := strings.Join(rankAccounts(tc.order, all, usage, now), " "); got != tc.want {
+			t.Errorf("%s: %s, want %s", tc.name, got, tc.want)
+		}
+	}
+
+	// Utilisation alone never reorders the slot: c, near its end, stays first even once it is
+	// fuller than everything else and d is emptier than ever, and jitter in the reported reset
+	// (sub-second, around the full hour) does not swap two windows closing in the same minute.
+	jittered := now.Add(60*time.Hour - 400*time.Millisecond)
+	usage["b"] = weekly(1, at(60))
+	usage["c"], usage["d"] = weekly(99, at(30)), weekly(1, &jittered) // d closes with b, reported a hair earlier
+	if got := strings.Join(rankAccounts([]string{"auto"}, all, usage, now), " "); got != "c b d a e" {
+		t.Errorf("after usage moved: %s, want c b d a e", got)
+	}
+	usage["d"] = weekly(1, at(60))
+	if got := strings.Join(rankAccounts([]string{"auto"}, all, usage, now), " "); got != "c b d a e" {
+		t.Errorf("a reset reported 0.4 s later moved d: %s", got)
+	}
+
+	// c's window resets: a new one starts a week out and c goes to the back. Before the next poll
+	// the cached reset is simply past, which sorts it last as well.
+	usage["c"] = weekly(0, at(30+7*24))
+	if got := strings.Join(rankAccounts([]string{"auto"}, all, usage, now), " "); got != "b d a c e" {
+		t.Errorf("after c reset: %s, want b d a c e", got)
+	}
+	usage["c"] = weekly(99, at(-1))
+	if got := strings.Join(rankAccounts([]string{"auto"}, all, usage, now), " "); got != "b d a c e" {
+		t.Errorf("c's reset passed before a poll: %s, want b d a c e", got)
+	}
+}
+
+// An order that drains whatever expires first, then a shared account, then the one the Claude app
+// on the phone uses, and how a bench moves the switch pick through it and back.
+func TestRankAutoSlotThroughThePicks(t *testing.T) {
+	now := time.Now()
+	soon, later, latest := now.Add(20*time.Hour), now.Add(50*time.Hour), now.Add(90*time.Hour)
+	v := Vault{
+		"mine":   {UUID: "mine", Email: "mine@x.io", OAuth: OAuth{AccessToken: "l1"}, HeadlessToken: "sk-ant-oat01-1"},
+		"other":  {UUID: "other", Email: "other@x.io", OAuth: OAuth{AccessToken: "l2"}, HeadlessToken: "sk-ant-oat01-2"},
+		"shared": {UUID: "shared", Email: "shared@x.io", OAuth: OAuth{AccessToken: "l3"}, HeadlessToken: "sk-ant-oat01-3"},
+		"app":    {UUID: "app", Email: "app@x.io", OAuth: OAuth{AccessToken: "l4"}, HeadlessToken: "sk-ant-oat01-4"},
+		"dead":   {UUID: "dead", Email: "dead@x.io", OAuth: OAuth{AccessToken: "l5"}, NeedsReauth: true},
+		"token":  {UUID: "token", Email: "token@x.io", HeadlessToken: "sk-ant-oat01-6"},
+	}
+	p := prefs{Order: []string{"auto", "shared", "app"}}
+	st := &fleetState{Usage: map[string]Usage{
+		"mine": weekly(40, &later), "other": weekly(70, &soon), "shared": weekly(20, &soon),
+		"app": weekly(5, &latest), "dead": weekly(0, &soon), "token": weekly(0, &soon),
+	}, Bench: map[string]benchEntry{}}
+
+	pick := func(o pickOptions) string {
+		run, _, _ := rank(v, p, st, o)
+		return strings.Join(emails(run), " ")
+	}
+	// The switch pick runs on logins: the one needing re-auth and the token-only one never become
+	// Claude Code's account. exec runs on tokens, so the dead login is no obstacle there.
+	if got := pick(switchPick); got != "other@x.io mine@x.io shared@x.io app@x.io" {
+		t.Errorf("switch pick: %s", got)
+	}
+	if got := pick(pickOptions{Dir: "/x", Ceiling: 90}); got != "other@x.io token@x.io mine@x.io shared@x.io app@x.io" {
+		t.Errorf("exec pick: %s", got)
+	}
+	// A 5h limit benches other until it resets; it rejoins its place in the slot afterwards.
+	st.Bench["other"] = benchEntry{Until: now.Add(2 * time.Hour), Reason: "5h limit"}
+	if got := pick(switchPick); got != "mine@x.io shared@x.io app@x.io" {
+		t.Errorf("with other benched: %s", got)
+	}
+	st.Bench["other"] = benchEntry{Until: now.Add(-time.Minute)}
+	if got := pick(switchPick); got != "other@x.io mine@x.io shared@x.io app@x.io" {
+		t.Errorf("after the bench: %s", got)
+	}
+	// The switch pick drains an account to its limit; exec stops at its ceiling.
+	st.Usage["other"] = weekly(95, &soon)
+	if got := pick(switchPick); got != "other@x.io mine@x.io shared@x.io app@x.io" {
+		t.Errorf("switch pick at 95%%: %s", got)
+	}
+	st.Usage["other"] = weekly(100, &soon)
+	if got := pick(switchPick); got != "mine@x.io shared@x.io app@x.io" {
+		t.Errorf("switch pick at 100%%: %s", got)
+	}
+	// A project list with the slot in it works the same way for exec.
+	p.Projects = []projectPolicy{{Path: "/proj", Accounts: []string{"app", "auto"}}}
+	if got := pick(pickOptions{Dir: "/proj", Ceiling: 90}); got != "app@x.io shared@x.io token@x.io mine@x.io" {
+		t.Errorf("project pick: %s", got)
 	}
 }
 
