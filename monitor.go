@@ -61,6 +61,9 @@ type panelState struct {
 	Order      []string        `json:"order"`
 	CodexOrder []string        `json:"codexOrder"`
 	Projects   []projectPolicy `json:"projects"`
+	// AutoOrder is every Claude account in the order the auto slot tries them, so the settings
+	// page can show what the slot holds in any list it is put into.
+	AutoOrder []string `json:"autoOrder"`
 }
 
 // density controls how much of the usage picture the menu bar itself carries.
@@ -319,8 +322,9 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 		}
 	}
 
+	autoOrder, _ := prefs{Order: []string{autoSlot}}.accountOrder(v, "/", kindClaude, fleet.Usage, time.Now())
 	m.state = panelState{Accounts: accounts, UpdatedAt: time.Now(), Order: m.order,
-		CodexOrder: m.codexOrder, Projects: m.projects}
+		CodexOrder: m.codexOrder, Projects: m.projects, AutoOrder: autoOrder}
 	if err := saveVault(v); err != nil {
 		m.state.Notice = "vault save failed: " + err.Error()
 	}

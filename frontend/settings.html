@@ -35,6 +35,8 @@
   }
   button:hover { color: var(--phosphor); border-color: var(--phosphor-dim); }
   button.mini { padding: 1px 5px; letter-spacing: 0; }
+  button:disabled { opacity: .3; cursor: default; }
+  button:disabled:hover { color: var(--phosphor-dim); border-color: var(--rule); }
   button.danger:hover { color: var(--critical); }
   .row { display: flex; gap: 8px; align-items: center; margin: 6px 0; }
   .row input { flex: 1; }
@@ -44,6 +46,8 @@
   .order li .n { color: var(--phosphor-dim); width: 18px; }
   .order li .mail { flex: 1; }
   .order li.off .mail { color: var(--phosphor-dim); text-decoration: line-through; }
+  .order li.held .mail { color: var(--phosphor-dim); }
+  .order li[draggable="true"] { cursor: grab; }
   .project { border: 1px solid var(--rule); padding: 8px 10px; margin: 8px 0; }
   .project .head { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; }
   .project .head .path { flex: 1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -55,7 +59,9 @@
 <body>
   <h1>vibemon settings</h1>
   <p class="hint">Which accounts <b>vibemon exec</b> may run under, per project, in priority order.
-  exec takes the first account in the list that is neither benched by a limit nor over the ceiling.</p>
+  exec takes the first account in the list that is neither benched by a limit nor over the ceiling.
+  The default Claude order also decides which login Claude Code moves to when the auth proxy meets a
+  limit, and, with auto-switch on, which one it stays on.</p>
 
   <h2>Accounts</h2>
   <p class="hint">A <b>login</b> (captured from Claude Code) gives usage numbers and interactive switching.
@@ -69,7 +75,10 @@
   </div>
 
   <h2>Default order: Claude</h2>
-  <p class="hint">Used wherever no project matches. Untick to leave an account out of automatic picking.</p>
+  <p class="hint">Used wherever no project matches. Untick to leave an account out of automatic picking.
+  Tick <b>AUTO</b> and every account the list does not name joins it, the one whose weekly window
+  resets first ahead: what a window still holds at its reset is lost. Accounts above AUTO come
+  before it, those below it are reserves. Drag a row or use the arrows to move it.</p>
   <ul class="order" id="order"></ul>
 
   <h2>Default order: Codex</h2>
@@ -102,26 +111,49 @@ let dirty = false;
 
 const byKey = () => Object.fromEntries(state.accounts.map(a => [a.uuid, a]));
 
-// An ordered list plus every account of that kind not in it (unticked), so nothing is invisible.
+// The auto slot: one entry of a Claude list that stands for every Claude account the list does not
+// name, soonest weekly reset first (Go sends that order as state.autoOrder).
+const AUTO = 'auto';
+
+// The rows of an ordered list, in the order they are tried: its entries, with the accounts the auto
+// slot holds right under the slot, then every account of that kind left out (unticked), so nothing
+// is invisible. A Codex list has no slot; a project list's slot holds its Claude accounts only.
 function orderRows(list, kind) {
-  const known = new Set(list);
+  const keys = byKey();
   const of = a => kind ? (a.kind || 'claude') === kind : true;
-  return [...list.filter(k => byKey()[k] && of(byKey()[k])),
-          ...state.accounts.filter(a => of(a) && !known.has(a.uuid)).map(a => '!' + a.uuid)];
+  const listed = list.filter(k => k === AUTO ? kind !== 'codex' : keys[k] && of(keys[k]));
+  const named = new Set(listed);
+  const held = named.has(AUTO) ? (state.autoOrder || []).filter(k => keys[k] && !named.has(k)) : [];
+  const rows = listed.flatMap(k => k === AUTO
+    ? [{ key: k, type: 'auto' }, ...held.map(h => ({ key: h, type: 'held' }))]
+    : [{ key: k, type: 'entry' }]);
+  if (kind !== 'codex' && !named.has(AUTO)) rows.push({ key: AUTO, type: 'off' });
+  return rows.concat(state.accounts.filter(a => of(a) && !named.has(a.uuid) && !held.includes(a.uuid))
+    .map(a => ({ key: a.uuid, type: 'off' })));
 }
 
 function renderOrderList(container, list, onChange, kind) {
-  const rows = orderRows(list, kind);
-  container.innerHTML = rows.map((k, i) => {
-    const off = k.startsWith('!'); const key = off ? k.slice(1) : k; const a = byKey()[key];
-    return `<li class="${off ? 'off' : ''}" data-key="${esc(key)}">
-      <input type="checkbox" ${off ? '' : 'checked'}>
-      <span class="n">${off ? '' : i + 1}</span>
-      <span class="mail">${esc(a.email)}${(a.kind === 'codex') ? ' <span class="dim">(codex)</span>' : (a.hasToken ? '' : ' <span class="dim">(no token)</span>')}</span>
-      <button class="mini" data-move="-1" ${off || i === 0 ? 'disabled' : ''}>↑</button>
-      <button class="mini" data-move="1" ${off || i >= list.length - 1 ? 'disabled' : ''}>↓</button>
+  const keys = byKey(), rows = orderRows(list, kind);
+  let n = 0;
+  container.innerHTML = rows.some(r => r.key !== AUTO) ? rows.map(({ key, type }) => {
+    const i = list.indexOf(key), a = keys[key], movable = type === 'entry' || type === 'auto';
+    const label = key === AUTO ? 'AUTO <span class="dim">(soonest reset first)</span>'
+      : esc(a.email) + (a.kind === 'codex' ? ' <span class="dim">(codex)</span>' : (a.hasToken ? '' : ' <span class="dim">(no token)</span>'));
+    return `<li class="${type}" data-key="${esc(key)}" ${movable ? 'draggable="true"' : ''}>
+      <input type="checkbox" ${movable ? 'checked' : ''} title="${type === 'held' ? 'list it on its own' : ''}">
+      <span class="n">${type === 'entry' || type === 'held' ? ++n : ''}</span>
+      <span class="mail">${type === 'held' ? '↳ ' : ''}${label}</span>
+      <button class="mini" data-move="-1" ${movable && i > 0 ? '' : 'disabled'}>↑</button>
+      <button class="mini" data-move="1" ${movable && i < list.length - 1 ? '' : 'disabled'}>↓</button>
     </li>`;
-  }).join('') || '<div class="empty">No accounts yet. Capture a login or add a token above.</div>';
+  }).join('') : '<div class="empty">No accounts yet. Capture a login or add a token above.</div>';
+  // Moving one entry to where another one is: the arrows swap neighbours, a drop moves it there.
+  const move = (key, to) => {
+    const i = list.indexOf(key);
+    if (i < 0 || to < 0 || to >= list.length || to === i) return;
+    const next = [...list]; next.splice(to, 0, ...next.splice(i, 1));
+    onChange(next);
+  };
   container.querySelectorAll('li').forEach(li => {
     const key = li.dataset.key;
     li.querySelector('input').onchange = e => {
@@ -129,12 +161,10 @@ function renderOrderList(container, list, onChange, kind) {
       if (e.target.checked) next.push(key);
       onChange(next);
     };
-    li.querySelectorAll('[data-move]').forEach(b => b.onclick = () => {
-      const i = list.indexOf(key), j = i + Number(b.dataset.move);
-      if (i < 0 || j < 0 || j >= list.length) return;
-      const next = [...list]; [next[i], next[j]] = [next[j], next[i]];
-      onChange(next);
-    });
+    li.querySelectorAll('[data-move]').forEach(b => b.onclick = () => move(key, list.indexOf(key) + Number(b.dataset.move)));
+    li.ondragstart = e => e.dataTransfer.setData('text/plain', key);
+    li.ondragover = e => { if (list.includes(key)) e.preventDefault(); };
+    li.ondrop = e => { e.preventDefault(); move(e.dataTransfer.getData('text/plain'), list.indexOf(key)); };
   });
 }
 
