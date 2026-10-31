@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -518,33 +519,14 @@ func usageFor(v Vault, a *Account, isActive bool) (Usage, error) {
 	if a.OAuth.AccessToken == "" {
 		return Usage{}, errHeadlessOnly
 	}
-	token := a.OAuth.AccessToken
 	if isActive {
 		if o, err := ccOAuth(); err == nil {
-			token = o.AccessToken
 			a.OAuth = o
 		}
-	} else if a.OAuth.expiresSoon() {
-		refreshed, err := refreshToken(a.OAuth.RefreshToken)
-		if err != nil {
-			// Only a rejected grant flips this on. A throttle or a network blip says nothing about
-			// whether the account is still good, and must not clear a flag already raised.
-			if errors.Is(err, errNeedsReauth) {
-				a.NeedsReauth = true
-			}
-			return Usage{}, err
-		}
-		refreshed.Scopes = a.OAuth.Scopes
-		refreshed.SubscriptionType = a.OAuth.SubscriptionType
-		refreshed.RateLimitTier = a.OAuth.RateLimitTier
-		a.OAuth = refreshed
-		a.NeedsReauth = false
-		token = refreshed.AccessToken
-		if err := saveVault(v); err != nil {
-			return Usage{}, err
-		}
+	} else if err := refreshParked(v, a); err != nil {
+		return Usage{}, err
 	}
-	u, err := fetchUsage(token)
+	u, err := fetchUsage(a.OAuth.AccessToken)
 	if err != nil {
 		if errors.Is(err, errNeedsReauth) {
 			a.NeedsReauth = true
@@ -553,4 +535,52 @@ func usageFor(v Vault, a *Account, isActive bool) (Usage, error) {
 	}
 	a.NeedsReauth = false
 	return u, nil
+}
+
+// refreshParked renews a parked account's token once it is about to expire and stores it in v. Never
+// for the active account (rule 3), and only under lockVault: two refreshes of one refresh token race
+// its rotation.
+func refreshParked(v Vault, a *Account) error {
+	if !a.OAuth.expiresSoon() {
+		return nil
+	}
+	refreshed, err := refreshToken(a.OAuth.RefreshToken)
+	if err != nil {
+		// Only a rejected grant flips this on. A throttle or a network blip says nothing about
+		// whether the account is still good, and must not clear a flag already raised.
+		if errors.Is(err, errNeedsReauth) {
+			a.NeedsReauth = true
+		}
+		return err
+	}
+	refreshed.Scopes = a.OAuth.Scopes
+	refreshed.SubscriptionType = a.OAuth.SubscriptionType
+	refreshed.RateLimitTier = a.OAuth.RateLimitTier
+	a.OAuth = refreshed
+	a.NeedsReauth = false
+	return saveVault(v)
+}
+
+var errNoClaudeAccount = errors.New("no other Claude account is usable")
+
+// takeOver makes the first of cands Claude Code's account, cands being a switch pick in order, and
+// from the active account. It stops at from, which nothing after it outranks, and returns nil then.
+// A parked token about to expire is refreshed before it goes in, so the first request on it does not
+// bounce off a 401; one whose login is dead is passed over.
+func takeOver(v Vault, from string, cands []candidate) (*Account, error) {
+	for _, c := range cands {
+		a := c.Account
+		if a.UUID == from {
+			return nil, nil
+		}
+		if err := refreshParked(v, a); err != nil {
+			log.Printf("vibemon: not switching to %s: %v", a.Email, err)
+			continue
+		}
+		if err := switchTo(v, a.UUID); err != nil {
+			return nil, err
+		}
+		return a, nil
+	}
+	return nil, errNoClaudeAccount
 }

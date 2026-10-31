@@ -160,7 +160,8 @@ func newMonitor() *monitor {
 // one server, not the app.
 func (m *monitor) run() {
 	go m.serveWeb()
-	for _, serve := range []func() error{serveProxy, serveCodexProxy} {
+	claude := func() error { return serveProxy(m.moveOnLimit) }
+	for _, serve := range []func() error{claude, serveCodexProxy} {
 		go func() {
 			if err := serve(); err != nil {
 				log.Printf("vibemon: %v", err)
@@ -180,11 +181,16 @@ func (m *monitor) loop() {
 // poll refreshes usage and, when auto-rotation is armed, may swap the active account. A switch
 // invalidates everything just gathered (the active flags above all), so it re-polls once.
 func (m *monitor) poll(includeParked bool) {
-	if !m.pollOnce(includeParked) {
-		return
+	if m.pollOnce(includeParked) {
+		m.repoll()
 	}
+}
+
+// repoll polls everything again after a switch, keeping the switch's notice, which a poll rebuilds
+// the state without.
+func (m *monitor) repoll() {
 	m.mu.Lock()
-	notice := m.state.Notice // the re-poll rebuilds state from scratch and would drop it
+	notice := m.state.Notice
 	m.mu.Unlock()
 
 	m.pollOnce(true)
@@ -193,6 +199,26 @@ func (m *monitor) poll(includeParked bool) {
 	m.state.Notice = notice
 	m.publish()
 	m.mu.Unlock()
+}
+
+// moveOnLimit is what the auth proxy in this process does about a usage limit: moveOffLimit, with
+// the notice in the panel (or the journal) at once and a re-poll after a switch. It runs whatever
+// the auto-switch toggle says: a refused account is of no use to anyone until its reset.
+func (m *monitor) moveOnLimit(limited proxyCreds, until time.Time, reason string) error {
+	m.mu.Lock()
+	to, notice, err := moveOffLimit(limited, until, reason)
+	if notice != "" {
+		m.state.Notice = notice
+		m.publish()
+	}
+	if to != nil {
+		m.lastAutoSwitch = time.Now()
+	}
+	m.mu.Unlock()
+	if to != nil {
+		go m.repoll()
+	}
+	return err
 }
 
 // pollOnce refreshes usage for the active account every tick and for parked accounts far less

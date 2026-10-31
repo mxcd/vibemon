@@ -2,16 +2,18 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -20,6 +22,8 @@ import (
 // every API request through here, and each one leaves with the active account's token. Claude Code
 // memoizes its token in-process and re-reads the keychain only on its own refresh, a 401 or a
 // credentials-file change, so without the proxy a switch never reaches a session already running.
+// When upstream refuses the active account for a usage limit, the proxy benches it, makes the next
+// account in the order the active one and sends the request again, before the session sees anything.
 
 const defaultProxyAddr = "127.0.0.1:6661"
 
@@ -38,7 +42,8 @@ const proxyTokenTTL = 5 * time.Second
 
 type proxyCreds struct {
 	token string
-	email string // for the log line only
+	email string // for the log line
+	uuid  string // the account, so a limit on it can be told from one on a token refreshed since
 }
 
 // activeCreds reads the token Claude Code is logged in with. Read-only (rule 3): an expired token
@@ -49,13 +54,23 @@ func activeCreds() (proxyCreds, error) {
 	if err != nil {
 		return proxyCreds{}, err
 	}
-	// A switch patches ~/.claude.json alongside the keychain, so its email names the token's account.
+	// A switch patches ~/.claude.json alongside the keychain, so it names the token's account.
 	_, raw := readClaudeJSONIdentity()
 	var id struct {
 		Email string `json:"emailAddress"`
+		UUID  string `json:"accountUuid"`
 	}
 	_ = json.Unmarshal(raw, &id)
-	return proxyCreds{token: o.AccessToken, email: id.Email}, nil
+	return proxyCreds{token: o.AccessToken, email: id.Email, uuid: id.UUID}, nil
+}
+
+// same reports whether two reads name the same account. Without ~/.claude.json to say which one,
+// the token has to do, and a refresh then looks like a switch.
+func (c proxyCreds) same(o proxyCreds) bool {
+	if c.uuid != "" && o.uuid != "" {
+		return c.uuid == o.uuid
+	}
+	return c.token == o.token
 }
 
 type tokenCache struct {
@@ -87,46 +102,30 @@ func (t *tokenCache) invalidate() {
 	t.mu.Unlock()
 }
 
-// proxyAuth travels with the outbound request so the response side knows what it carried.
-type proxyAuth struct {
-	proxyCreds
-	err error // the keychain read failed and the client's own credentials went out
-}
+// moveOnFunc is what the proxy does once upstream refuses limited, the active account, for a usage
+// limit: bench it until the reset and make another account the active one (moveOffLimit), or say
+// why not.
+type moveOnFunc func(limited proxyCreds, until time.Time, reason string) error
 
-type proxyAuthKey struct{}
+type authProxy struct {
+	cache  *tokenCache
+	moveOn moveOnFunc
+	next   http.RoundTripper
+	// moving lets one request at a time act on a limit: requests refused together all carry the
+	// same account, and only the first may move off it.
+	moving sync.Mutex
+}
 
 // newAuthProxy forwards everything to upstream unchanged except the credentials: Authorization
 // becomes the active account's token and x-api-key goes, because it would outrank the bearer.
-// anthropic-beta stays as sent; Claude Code adds the oauth beta itself.
-func newAuthProxy(upstream *url.URL, read func() (proxyCreds, error)) http.Handler {
-	cache := &tokenCache{read: read}
+// anthropic-beta stays as sent; Claude Code adds the oauth beta itself. read and moveOn are the seams
+// tests replace.
+func newAuthProxy(upstream *url.URL, read func() (proxyCreds, error), moveOn moveOnFunc) http.Handler {
+	p := &authProxy{cache: &tokenCache{read: read}, moveOn: moveOn, next: http.DefaultTransport}
 	rp := &httputil.ReverseProxy{
 		FlushInterval: -1, // SSE: each event goes out the moment it arrives
-		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetURL(upstream)
-			var a proxyAuth
-			a.proxyCreds, a.err = cache.get()
-			if a.err == nil {
-				pr.Out.Header.Set("Authorization", "Bearer "+a.token)
-				pr.Out.Header.Del("X-Api-Key")
-			}
-			pr.Out = pr.Out.WithContext(context.WithValue(pr.Out.Context(), proxyAuthKey{}, a))
-		},
-		ModifyResponse: func(resp *http.Response) error {
-			a, _ := resp.Request.Context().Value(proxyAuthKey{}).(proxyAuth)
-			if resp.StatusCode == http.StatusUnauthorized && a.err == nil {
-				cache.invalidate()
-			}
-			who := "as " + a.email
-			switch {
-			case a.err != nil:
-				who = fmt.Sprintf("with the client's own credentials (%v)", a.err)
-			case a.email == "":
-				who = "as the active account"
-			}
-			log.Printf("vibemon proxy: %s %s %d %s", resp.Request.Method, resp.Request.URL.Path, resp.StatusCode, who)
-			return nil
-		},
+		Rewrite:       func(pr *httputil.ProxyRequest) { pr.SetURL(upstream) },
+		Transport:     p,
 	}
 	// Any page in the browser can reach a loopback port, and this one spends a subscription: a Host
 	// that is not ours is DNS rebinding.
@@ -139,6 +138,154 @@ func newAuthProxy(upstream *url.URL, read func() (proxyCreds, error)) http.Handl
 	})
 }
 
+// RoundTrip sends one request with the active account's token and, when upstream refuses that
+// account for a usage limit, once more on the account that replaces it. The decision is made on the
+// status line, before the response goes back to the ReverseProxy, so nothing has reached the session
+// yet. When the keychain read fails, the client's own credentials go out and nothing is retried.
+func (p *authProxy) RoundTrip(req *http.Request) (*http.Response, error) {
+	body, replay, err := keepBody(req)
+	if err != nil {
+		return nil, err
+	}
+	c, readErr := p.cache.get()
+	resp, err := p.send(req, body, replay, c)
+	if err != nil {
+		return nil, err
+	}
+	note := ""
+	if readErr == nil {
+		if until, reason, limited := claudeLimit(resp, time.Now()); limited {
+			note = fmt.Sprintf("%s: %s, benched until %s", c.email, reason, until.Local().Format("02.01. 15:04"))
+			next, err := p.afterLimit(c, until, reason)
+			var again string
+			var sent bool
+			resp, again, sent = sendAgain(resp, replay, err, func() (*http.Response, error) { return p.send(req, body, replay, next) })
+			if sent {
+				c = next
+			}
+			note = " (" + note + again + ")"
+		} else if resp.StatusCode == http.StatusUnauthorized {
+			p.cache.invalidate()
+		}
+	}
+	who := "as " + c.email
+	switch {
+	case readErr != nil:
+		who = fmt.Sprintf("with the client's own credentials (%v)", readErr)
+	case c.email == "":
+		who = "as the active account"
+	}
+	log.Printf("vibemon proxy: %s %s %d %s%s", req.Method, req.URL.Path, resp.StatusCode, who, note)
+	return resp, nil
+}
+
+// send makes one attempt. Zero creds (the keychain read failed) leave the client's own in place.
+func (p *authProxy) send(req *http.Request, body []byte, replay bool, c proxyCreds) (*http.Response, error) {
+	out := outgoing(req, body, replay)
+	if c.token != "" {
+		out.Header.Set("Authorization", "Bearer "+c.token)
+		out.Header.Del("X-Api-Key")
+	}
+	return p.next.RoundTrip(out)
+}
+
+// afterLimit returns the account to send again with, now that limited was refused. Requests refused
+// together queue here: the first moves off the account, and the rest find it moved already and only
+// pick up the new one, so a burst costs one switch, not a walk through every account.
+func (p *authProxy) afterLimit(limited proxyCreds, until time.Time, reason string) (proxyCreds, error) {
+	p.moving.Lock()
+	defer p.moving.Unlock()
+	p.cache.invalidate()
+	cur, err := p.cache.get()
+	if err != nil || !cur.same(limited) {
+		return cur, err
+	}
+	if p.moveOn == nil {
+		return proxyCreds{}, errNoClaudeAccount
+	}
+	if err := p.moveOn(limited, until, reason); err != nil {
+		return proxyCreds{}, err
+	}
+	p.cache.invalidate()
+	if cur, err = p.cache.get(); err == nil && cur.same(limited) {
+		err = errors.New("the switch did not reach Claude Code's credentials")
+	}
+	return cur, err
+}
+
+// claudeLimit reads a 429 the way Claude Code does (2.1.316). Its rate limiter reports on every
+// response in anthropic-ratelimit-unified-* headers: -status (allowed, allowed_warning, rejected),
+// -reset (unix seconds, the binding window's reset) and -representative-claim (which window:
+// five_hour, seven_day, seven_day_opus, ...). Claude Code retries a 429 only when it carries neither
+// the claim nor an overage status (a throttle), and shows any other as "You've hit your weekly limit
+// · resets ...", built from these headers; the body is a rate_limit_error either way. A real one, as
+// a session recorded it on 31.10.2026: status rejected, reset 1793718000, claim seven_day,
+// overage-status rejected, overage-disabled-reason org_level_disabled. Only status rejected moves
+// the account: the limiter refuses it until the reset. Anything else is Claude Code's to handle.
+func claudeLimit(resp *http.Response, now time.Time) (until time.Time, reason string, ok bool) {
+	h := resp.Header
+	if resp.StatusCode != http.StatusTooManyRequests || h.Get("Anthropic-Ratelimit-Unified-Status") != "rejected" {
+		return time.Time{}, "", false
+	}
+	reset, _ := strconv.ParseFloat(h.Get("Anthropic-Ratelimit-Unified-Reset"), 64)
+	return limitBench(int64(math.Round(reset)), resp, now), limitName(h.Get("Anthropic-Ratelimit-Unified-Representative-Claim")), true
+}
+
+// limitName says which window a claim is, the way the panel names them.
+func limitName(claim string) string {
+	switch claim {
+	case "":
+		return "usage limit"
+	case "five_hour":
+		return "5h limit"
+	case "seven_day":
+		return "weekly limit"
+	}
+	return claim + " limit"
+}
+
+// moveOffLimit benches the active Claude account, which upstream has just refused as limited, and
+// makes the first account the order ranks usable the active one (switchPick, takeOver: rules 1 to 3
+// hold through switchTo). It does nothing when another switch has already moved off limited, and
+// refuses to leave a login the vault does not hold, whose refresh token would be lost. notice says
+// what happened, for the panel or the log; to is nil when nothing was switched here.
+func moveOffLimit(limited proxyCreds, until time.Time, reason string) (to *Account, notice string, err error) {
+	unlock := lockVault()
+	defer unlock()
+	v, err := loadVault()
+	if err != nil {
+		return nil, "", err
+	}
+	active := activeUUID(v)
+	switch {
+	case active == "":
+		err = errors.New("the active login is not captured (vibemon capture), switching away would lose it")
+		return nil, fmt.Sprintf("%s hit its %s: %v.", limited.email, reason, err), err
+	case limited.uuid != "" && active != limited.uuid:
+		return nil, "", nil
+	}
+	from := v[active]
+	benchAccount(active, until, reason)
+	st := readFleet()
+	st.Bench[active] = benchEntry{Until: until, Reason: reason} // even when the ledger write failed
+	run, _, _ := rank(v, loadPrefs(), &st, switchPick)
+	head := fmt.Sprintf("%s hit its %s (benched until %s)", from.Email, reason, until.Local().Format("02.01. 15:04"))
+	if to, err = takeOver(v, active, run); err != nil {
+		return nil, fmt.Sprintf("%s and could not be switched away from: %v.", head, err), err
+	}
+	return to, fmt.Sprintf("%s: switched to %s. %s", head, to.Email, switchHint), nil
+}
+
+// moveOnLimit is moveOffLimit for a proxy with no monitor in the process (vibemon proxy): the
+// notice goes to the log.
+func moveOnLimit(limited proxyCreds, until time.Time, reason string) error {
+	_, notice, err := moveOffLimit(limited, until, reason)
+	if notice != "" {
+		log.Printf("vibemon proxy: %s", notice)
+	}
+	return err
+}
+
 // viaProxy reports whether a base URL routes through the proxy listening on addr.
 func viaProxy(base, addr string) bool {
 	u, err := url.Parse(base)
@@ -149,14 +296,14 @@ func viaProxy(base, addr string) bool {
 	return u.Port() == port && loopbackHost(u.Host, addr)
 }
 
-// serveProxy runs the auth proxy until its listener fails.
-func serveProxy() error {
+// serveProxy runs the auth proxy until its listener fails. moveOn is what a usage limit does.
+func serveProxy(moveOn moveOnFunc) error {
 	ln, err := net.Listen("tcp", proxyAddr())
 	if err != nil {
 		return fmt.Errorf("auth proxy not started: %w", err)
 	}
 	log.Printf("vibemon: auth proxy on http://%s", ln.Addr())
-	if err := http.Serve(ln, newAuthProxy(anthropicAPI, activeCreds)); err != nil {
+	if err := http.Serve(ln, newAuthProxy(anthropicAPI, activeCreds, moveOn)); err != nil {
 		return fmt.Errorf("auth proxy stopped: %w", err)
 	}
 	return nil

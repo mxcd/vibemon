@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -18,7 +20,7 @@ import (
 
 // proxyTo starts the auth proxy in front of upstream with read as its token source, so no test
 // touches the real keychain.
-func proxyTo(t *testing.T, upstream http.HandlerFunc, read func() (proxyCreds, error)) string {
+func proxyTo(t *testing.T, upstream http.HandlerFunc, read func() (proxyCreds, error), moveOn moveOnFunc) string {
 	t.Helper()
 	up := httptest.NewServer(upstream)
 	t.Cleanup(up.Close)
@@ -26,7 +28,7 @@ func proxyTo(t *testing.T, upstream http.HandlerFunc, read func() (proxyCreds, e
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := httptest.NewServer(newAuthProxy(u, read))
+	p := httptest.NewServer(newAuthProxy(u, read, moveOn))
 	t.Cleanup(p.Close)
 	return p.URL
 }
@@ -47,7 +49,7 @@ func TestProxyInjectsActiveToken(t *testing.T) {
 	base := proxyTo(t, func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		got, body = r, string(b)
-	}, func() (proxyCreds, error) { return proxyCreds{"tok-active", "a@x.io"}, nil })
+	}, func() (proxyCreds, error) { return proxyCreds{token: "tok-active", email: "a@x.io"}, nil }, nil)
 
 	req, _ := http.NewRequest("POST", base+"/v1/messages?beta=true", strings.NewReader(`{"model":"m"}`))
 	req.Header.Set("Authorization", "Bearer tok-memoized")
@@ -93,7 +95,7 @@ func TestProxyStreamsIncrementally(t *testing.T) {
 			return
 		}
 		io.WriteString(w, "data: two\n\n")
-	}, func() (proxyCreds, error) { return proxyCreds{token: "t"}, nil })
+	}, func() (proxyCreds, error) { return proxyCreds{token: "t"}, nil }, nil)
 
 	resp, err := http.Get(base + "/v1/messages")
 	if err != nil {
@@ -136,7 +138,7 @@ func TestProxy401RereadsKeychain(t *testing.T) {
 	}, func() (proxyCreds, error) {
 		reads++
 		return proxyCreds{token: fmt.Sprintf("tok-%d", reads)}, nil
-	})
+	}, nil)
 
 	for range 3 {
 		resp, err := http.Get(base + "/v1/messages")
@@ -159,7 +161,7 @@ func TestProxyFallsBackToClientCredentials(t *testing.T) {
 	var auth string
 	base := proxyTo(t, func(w http.ResponseWriter, r *http.Request) {
 		auth = r.Header.Get("Authorization")
-	}, func() (proxyCreds, error) { return proxyCreds{}, errors.New("keychain locked") })
+	}, func() (proxyCreds, error) { return proxyCreds{}, errors.New("keychain locked") }, nil)
 
 	req, _ := http.NewRequest("POST", base+"/v1/messages", nil)
 	req.Header.Set("Authorization", "Bearer tok-own")
@@ -179,7 +181,7 @@ func TestProxyFallsBackToClientCredentials(t *testing.T) {
 func TestProxyRefusesForeignHost(t *testing.T) {
 	called := false
 	base := proxyTo(t, func(http.ResponseWriter, *http.Request) { called = true },
-		func() (proxyCreds, error) { return proxyCreds{token: "t"}, nil })
+		func() (proxyCreds, error) { return proxyCreds{token: "t"}, nil }, nil)
 	req, _ := http.NewRequest("GET", base+"/v1/models", nil)
 	req.Host = "evil.example:6661"
 	resp, err := http.DefaultClient.Do(req)
@@ -189,5 +191,341 @@ func TestProxyRefusesForeignHost(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden || called {
 		t.Errorf("a DNS-rebound Host must never reach upstream with the token (status %d)", resp.StatusCode)
+	}
+}
+
+// limitedAccounts is an upstream on which tok-a has hit its weekly limit, refused the way the real
+// 429 of 31.10.2026 was, while every other token is answered with the request body it carried.
+func limitedAccounts(t *testing.T, reset time.Time) (http.HandlerFunc, func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var seen []string
+	return func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			mu.Lock()
+			seen = append(seen, tok+":"+string(b))
+			mu.Unlock()
+			if tok == "tok-a" {
+				h := w.Header()
+				h.Set("Anthropic-Ratelimit-Unified-Status", "rejected")
+				h.Set("Anthropic-Ratelimit-Unified-Reset", fmt.Sprint(reset.Unix()))
+				h.Set("Anthropic-Ratelimit-Unified-Representative-Claim", "seven_day")
+				h.Set("Anthropic-Ratelimit-Unified-Overage-Status", "rejected")
+				h.Set("Anthropic-Ratelimit-Unified-Overage-Disabled-Reason", "org_level_disabled")
+				w.WriteHeader(http.StatusTooManyRequests)
+				io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"limit"}}`)
+				return
+			}
+			w.Write(b)
+		}, func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			return append([]string(nil), seen...)
+		}
+}
+
+// switcher is the active account and a moveOn that moves it to b, counting how often it ran.
+type switcher struct {
+	mu     sync.Mutex
+	active proxyCreds
+	moves  int
+	until  time.Time
+	reason string
+	err    error // what moveOn answers instead of switching
+}
+
+func (s *switcher) read() (proxyCreds, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.active, nil
+}
+
+func (s *switcher) moveOn(limited proxyCreds, until time.Time, reason string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.moves++
+	s.until, s.reason = until, reason
+	if s.err != nil {
+		return s.err
+	}
+	if limited.uuid != s.active.uuid {
+		return fmt.Errorf("asked to move off %s while %s is active", limited.uuid, s.active.uuid)
+	}
+	s.active = proxyCreds{token: "tok-b", email: "b@x.io", uuid: "b"}
+	return nil
+}
+
+func onA() *switcher {
+	return &switcher{active: proxyCreds{token: "tok-a", email: "a@x.io", uuid: "a"}}
+}
+
+func postMessages(t *testing.T, base, body string) (*http.Response, string) {
+	t.Helper()
+	resp, err := http.Post(base+"/v1/messages", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	got, _ := io.ReadAll(resp.Body)
+	return resp, string(got)
+}
+
+func TestProxyLimitSwitchesAndSendsAgain(t *testing.T) {
+	logs := captureLog(t)
+	reset := time.Now().Add(3 * 24 * time.Hour).Truncate(time.Second)
+	upstream, seen := limitedAccounts(t, reset)
+	s := onA()
+	base := proxyTo(t, upstream, s.read, s.moveOn)
+
+	resp, got := postMessages(t, base, `{"model":"m"}`)
+	if resp.StatusCode != 200 || got != `{"model":"m"}` {
+		t.Fatalf("the session must get b's answer, not the 429: %d %s", resp.StatusCode, got)
+	}
+	if want := []string{`tok-a:{"model":"m"}`, `tok-b:{"model":"m"}`}; strings.Join(seen(), " ") != strings.Join(want, " ") {
+		t.Errorf("upstream saw %v, want %v", seen(), want)
+	}
+	if s.moves != 1 || !s.until.Equal(reset.Add(2*time.Minute)) || s.reason != "weekly limit" {
+		t.Errorf("moveOn: %d calls, until %v, reason %q", s.moves, s.until, s.reason)
+	}
+	if !strings.Contains(logs.String(), "200 as b@x.io (a@x.io: weekly limit, benched until") || !strings.Contains(logs.String(), "sent again") {
+		t.Errorf("log: %q", logs.String())
+	}
+	// The next request goes straight out on b.
+	postMessages(t, base, `{"n":2}`)
+	if last := seen()[len(seen())-1]; last != `tok-b:{"n":2}` || s.moves != 1 {
+		t.Errorf("after the switch: %s, %d moves", last, s.moves)
+	}
+}
+
+// A 429 the rate limiter did not refuse the account with (a throttle, or anything without status
+// rejected) is Claude Code's to retry; no account moves.
+func TestProxyThrottlePassesThrough(t *testing.T) {
+	for name, status := range map[string]string{"no limiter headers": "", "allowed": "allowed", "warning": "allowed_warning"} {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			s := onA()
+			base := proxyTo(t, func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				if status != "" {
+					w.Header().Set("Anthropic-Ratelimit-Unified-Status", status)
+				}
+				w.Header().Set("Retry-After", "3")
+				w.WriteHeader(http.StatusTooManyRequests)
+				io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}`)
+			}, s.read, s.moveOn)
+			resp, got := postMessages(t, base, `{}`)
+			if resp.StatusCode != 429 || !strings.Contains(got, "slow down") || resp.Header.Get("Retry-After") != "3" {
+				t.Errorf("the throttle must reach the session as sent: %d %s", resp.StatusCode, got)
+			}
+			if calls != 1 || s.moves != 0 {
+				t.Errorf("upstream calls %d, moves %d: a throttle must not switch or resend", calls, s.moves)
+			}
+		})
+	}
+}
+
+func TestProxyLimitWithNoAccountLeftPassesThe429(t *testing.T) {
+	logs := captureLog(t)
+	reset := time.Now().Add(time.Hour)
+	upstream, seen := limitedAccounts(t, reset)
+	s := onA()
+	s.err = errNoClaudeAccount
+	base := proxyTo(t, upstream, s.read, s.moveOn)
+
+	resp, got := postMessages(t, base, `{}`)
+	if resp.StatusCode != 429 || !strings.Contains(got, "rate_limit_error") ||
+		resp.Header.Get("Anthropic-Ratelimit-Unified-Status") != "rejected" ||
+		resp.Header.Get("Anthropic-Ratelimit-Unified-Reset") != fmt.Sprint(reset.Unix()) {
+		t.Errorf("the original 429 must reach the session, headers and all: %d %s %v", resp.StatusCode, got, resp.Header)
+	}
+	if len(seen()) != 1 || s.moves != 1 {
+		t.Errorf("upstream %v, moves %d", seen(), s.moves)
+	}
+	if !strings.Contains(logs.String(), "429 as a@x.io") || !strings.Contains(logs.String(), errNoClaudeAccount.Error()) {
+		t.Errorf("log: %q", logs.String())
+	}
+}
+
+// Requests refused together all carry a: the first moves off it, the others only pick up b. One
+// switch, never a walk down the order.
+func TestProxyConcurrentLimitsSwitchOnce(t *testing.T) {
+	const n = 4
+	var arrived sync.WaitGroup
+	arrived.Add(n)
+	limited, _ := limitedAccounts(t, time.Now().Add(time.Hour))
+	s := onA()
+	base := proxyTo(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer tok-a" {
+			arrived.Done()
+			arrived.Wait() // answer none of them before all of them went out on a
+		}
+		limited(w, r)
+	}, s.read, s.moveOn)
+
+	var wg sync.WaitGroup
+	statuses := make(chan int, n)
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, got := postMessages(t, base, fmt.Sprintf(`{"i":%d}`, i))
+			if got != fmt.Sprintf(`{"i":%d}`, i) {
+				t.Errorf("request %d got %s", i, got)
+			}
+			statuses <- resp.StatusCode
+		}()
+	}
+	wg.Wait()
+	close(statuses)
+	for st := range statuses {
+		if st != 200 {
+			t.Errorf("status %d, want every request answered on b", st)
+		}
+	}
+	if s.moves != 1 {
+		t.Errorf("moveOn ran %d times, want 1", s.moves)
+	}
+}
+
+// fakeTokens answers parked-account refreshes: B-REFRESH gets a fresh pair, anything else is a dead
+// grant. No test may reach the real token endpoint.
+func fakeTokens(t *testing.T) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var grant map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&grant)
+		if grant["refresh_token"] != "B-REFRESH" {
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"error":"invalid_grant"}`)
+			return
+		}
+		io.WriteString(w, `{"access_token":"B-FRESH","refresh_token":"B-REFRESH-2","expires_in":28800}`)
+	}))
+	t.Cleanup(srv.Close)
+	old := tokenURL
+	tokenURL = srv.URL
+	t.Cleanup(func() { tokenURL = old })
+}
+
+// The whole move on the sandbox's files: a is benched, the order is walked past a benched account,
+// one that needs a login and one whose refresh is refused, b's token about to expire is refreshed
+// before it goes in, and the switch keeps every other key of Claude Code's credentials.
+func TestMoveOffLimitSwitchesToTheFirstUsable(t *testing.T) {
+	_, _, _, v := switchFixture(t)
+	fakeTokens(t)
+	later := time.Now().Add(24 * time.Hour).UnixMilli()
+	v["uuid-b"].OAuth.ExpiresAt = time.Now().Add(time.Minute).UnixMilli()
+	v["uuid-c"] = &Account{UUID: "uuid-c", Email: "c@x.io", OAuth: OAuth{AccessToken: "C", RefreshToken: "C-DEAD", ExpiresAt: 1}}
+	v["uuid-d"] = &Account{UUID: "uuid-d", Email: "d@x.io", OAuth: OAuth{AccessToken: "D", ExpiresAt: later}, NeedsReauth: true}
+	v["uuid-f"] = &Account{UUID: "uuid-f", Email: "f@x.io", OAuth: OAuth{AccessToken: "F", ExpiresAt: later}}
+	v["codex:e@x.io"] = &Account{UUID: "codex:e@x.io", Email: "e@x.io", Kind: kindCodex}
+	if err := saveVault(v); err != nil {
+		t.Fatal(err)
+	}
+	if err := savePrefs(prefs{Order: []string{"uuid-f", "uuid-d", "uuid-c", "auto"}}); err != nil {
+		t.Fatal(err)
+	}
+	benchAccount("uuid-f", time.Now().Add(time.Hour), "5h limit")
+	until := time.Now().Add(72 * time.Hour).Truncate(time.Second)
+	limited := proxyCreds{token: "OLD-ACCESS", email: "a@x.io", uuid: "uuid-a"}
+
+	to, notice, err := moveOffLimit(limited, until, "weekly limit")
+	if err != nil || to == nil || to.UUID != "uuid-b" {
+		t.Fatalf("want a switch to b, got %v, %v", to, err)
+	}
+	if !strings.Contains(notice, "a@x.io hit its weekly limit") || !strings.Contains(notice, "switched to b@x.io") {
+		t.Errorf("notice: %q", notice)
+	}
+	if c, _ := activeCreds(); c.token != "B-FRESH" || c.uuid != "uuid-b" {
+		t.Errorf("Claude Code must now hold b's refreshed token: %+v", c)
+	}
+	if st := readFleet(); !st.Bench["uuid-a"].Until.Equal(until) || st.Bench["uuid-a"].Reason != "weekly limit" {
+		t.Errorf("a must be benched to its reset: %+v", st.Bench["uuid-a"])
+	}
+	blob, err := readCCBlob()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var before map[string]json.RawMessage
+	_ = json.Unmarshal([]byte(ccBlobFixture), &before)
+	var want, got bytes.Buffer
+	_ = json.Compact(&want, before["mcpOAuth"])
+	_ = json.Compact(&got, blob["mcpOAuth"])
+	if got.String() != want.String() {
+		t.Error("the switch altered mcpOAuth")
+	}
+	stored, err := loadVault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !stored["uuid-c"].NeedsReauth || stored["uuid-b"].OAuth.RefreshToken != "B-REFRESH-2" || stored["uuid-a"].OAuth.AccessToken != "OLD-ACCESS" {
+		t.Errorf("vault after the move: c reauth %v, b refresh %q, a re-captured %q",
+			stored["uuid-c"].NeedsReauth, stored["uuid-b"].OAuth.RefreshToken, stored["uuid-a"].OAuth.AccessToken)
+	}
+
+	// A request refused on a that arrives after the move (another process moved first) changes nothing.
+	if to, notice, err := moveOffLimit(limited, until, "weekly limit"); to != nil || notice != "" || err != nil {
+		t.Errorf("a stale limit moved again: %v %q %v", to, notice, err)
+	}
+	if _, ok := readFleet().Bench["uuid-b"]; ok {
+		t.Error("b was benched for a's limit")
+	}
+
+	// b runs out too, and nothing is left: the 429 goes back and Claude Code keeps b.
+	to, notice, err = moveOffLimit(proxyCreds{token: "B-FRESH", email: "b@x.io", uuid: "uuid-b"}, until, "5h limit")
+	if !errors.Is(err, errNoClaudeAccount) || to != nil || !strings.Contains(notice, "b@x.io hit its 5h limit") {
+		t.Errorf("want no account left, got %v %q %v", to, notice, err)
+	}
+	if c, _ := activeCreds(); c.token != "B-FRESH" {
+		t.Errorf("a failed move must leave Claude Code as it was: %+v", c)
+	}
+}
+
+// A login vibemon never captured is never switched away from: its refresh token exists nowhere else.
+func TestMoveOffLimitKeepsAnUncapturedLogin(t *testing.T) {
+	_, _, claudeJSON, _ := switchFixture(t)
+	if err := os.WriteFile(claudeJSON, []byte(`{"oauthAccount":{"accountUuid":"uuid-z","emailAddress":"z@x.io"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	to, notice, err := moveOffLimit(proxyCreds{token: "OLD-ACCESS", email: "z@x.io", uuid: "uuid-z"}, time.Now().Add(time.Hour), "weekly limit")
+	if err == nil || to != nil || !strings.Contains(notice, "vibemon capture") {
+		t.Errorf("want a refusal, got %v %q %v", to, notice, err)
+	}
+	if c, _ := activeCreds(); c.token != "OLD-ACCESS" {
+		t.Errorf("the uncaptured login was replaced: %+v", c)
+	}
+}
+
+func TestClaudeLimit(t *testing.T) {
+	now := time.Date(2026, 10, 31, 18, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name    string
+		status  int
+		headers map[string]string
+		limited bool
+		until   time.Time
+		reason  string
+	}{
+		{"weekly, as recorded", 429, map[string]string{"Status": "rejected", "Reset": "1793718000", "Representative-Claim": "seven_day"},
+			true, time.Unix(1793718000, 0).Add(2 * time.Minute), "weekly limit"},
+		{"5h window", 429, map[string]string{"Status": "rejected", "Reset": "1793700000.4", "Representative-Claim": "five_hour"},
+			true, time.Unix(1793700000, 0).Add(2 * time.Minute), "5h limit"},
+		{"per-model window", 429, map[string]string{"Status": "rejected", "Reset": "1793718000", "Representative-Claim": "seven_day_opus"},
+			true, time.Unix(1793718000, 0).Add(2 * time.Minute), "seven_day_opus limit"},
+		{"no reset: an hour", 429, map[string]string{"Status": "rejected"}, true, now.Add(time.Hour), "usage limit"},
+		{"throttle", 429, map[string]string{}, false, time.Time{}, ""},
+		{"not refused", 429, map[string]string{"Status": "allowed_warning", "Representative-Claim": "seven_day"}, false, time.Time{}, ""},
+		{"not a 429", 200, map[string]string{"Status": "rejected"}, false, time.Time{}, ""},
+	}
+	for _, tc := range cases {
+		resp := &http.Response{StatusCode: tc.status, Header: http.Header{}}
+		for k, v := range tc.headers {
+			resp.Header.Set("Anthropic-Ratelimit-Unified-"+k, v)
+		}
+		until, reason, limited := claudeLimit(resp, now)
+		if limited != tc.limited || !until.Equal(tc.until) || reason != tc.reason {
+			t.Errorf("%s: %v %v %q, want %v %v %q", tc.name, limited, until, reason, tc.limited, tc.until, tc.reason)
+		}
 	}
 }
