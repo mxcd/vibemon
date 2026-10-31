@@ -25,8 +25,11 @@ On Linux it runs headless: the same CLI, proxies, usage monitor and dashboard, w
   follow on their next request; any other picks up the new account on its next start.
 - **Your own codex on pooled ChatGPT accounts** through the [Codex proxy](#your-own-codex-on-the-pooled-accounts-the-codex-proxy),
   moving to the next account when a limit hits, mid-session.
-- **Auto-rotation** (optional) moves you off an account that is nearly spent, and comes back to your
-  preferred account once it recovers.
+- **Limits handled in flight.** When an account hits a usage limit on the auth proxy, vibemon benches
+  it and moves Claude Code to the next account in your order, and the refused request goes out again
+  on that one before the session sees it.
+- **Auto-switch** (optional) keeps Claude Code on the first account in that order, which can drain
+  the accounts whose weekly window resets first (the `auto` slot).
 - **Re-auth warnings** when an account's refresh token dies.
 
 ### Dashboard
@@ -116,10 +119,11 @@ export ANTHROPIC_BASE_URL=http://127.0.0.1:6661
 `ssh -L 6660:127.0.0.1:6660 <box>` and <http://localhost:6660>.
 
 What the menu bar's windows set lives in `~/.config/vibemon/prefs.json` instead, edited by hand:
-`autoSwitch` and `preferred` (restart the unit after changing those two), `order`, `codexOrder` and
-`projects` (`[{"path": "~/github.com/org/repo", "accounts": [...]}]`, read on every poll). Accounts
-are named by their vault key, which `jq 'map_values(.email)' ~/.config/vibemon/vault.json` lists.
-Headless tokens go in with `vibemon add-token`.
+`autoSwitch` (restart the unit after changing it), `order`, `codexOrder` and `projects`
+(`[{"path": "~/github.com/org/repo", "accounts": [...]}]`, read on every poll). Accounts are named by
+their vault key, which `jq 'map_values(.email)' ~/.config/vibemon/vault.json` lists, and a Claude
+list may hold `"auto"` (see [Account order](#account-order-and-the-auto-slot)). Headless tokens go in
+with `vibemon add-token`.
 
 ## Getting your accounts in
 
@@ -163,6 +167,25 @@ fails, the session's own credentials go through unchanged. `/status` inside a se
 the email it started with, because Claude Code reads the profile once at startup. `vibemon exec`
 strips this base URL from its children, which run under their own account on purpose.
 
+**A usage limit moves the session on.** When upstream refuses the active account with a usage
+limit (a 429 whose `anthropic-ratelimit-unified-status` is `rejected`, the 5-hour, weekly or a
+per-model window), the proxy
+
+1. benches that account in `fleet.json` until the reset the response names (plus two minutes), so
+   `exec`, `pick` and the panel see it too;
+2. switches Claude Code to the first account the [order](#account-order-and-the-auto-slot) ranks
+   usable: a captured login that does not need re-auth, not benched, not at 100% on any window; a
+   parked token about to expire is refreshed first;
+3. sends the refused request again on that account, once, before the session sees anything.
+
+This runs whether or not auto-switch is on: a refused account is of no use until its reset. Requests
+refused together cause one switch, not a walk through every account. A 429 without that status (a
+plain throttle) passes through for Claude Code to retry. With no usable account left, the original
+429 goes back and the panel (the journal on Linux, the log under `vibemon proxy`) says why. A login
+vibemon has not captured is never switched away from, because its refresh token exists nowhere
+else. A per-model limit benches the whole account. Request bodies above 32 MiB are not kept for the
+second attempt.
+
 ## Several projects, several accounts: `vibemon exec`
 
 Switching the global login is the wrong tool when you work on three projects at once with three
@@ -183,7 +206,8 @@ Which accounts a project may use, and in which order, is set on the **Settings**
 or the panel's Settings button): a default order, plus one ordered list per project path. The
 longest matching path wins, so git worktrees under a project inherit its accounts. Order is
 priority, not a pool: exec takes the first account that is neither benched by a limit nor over the
-usage ceiling (90%, `--ceiling`), and moves down the list only when that one is out.
+usage ceiling (90%, `--ceiling`), and moves down the list only when that one is out. A list may hold
+the `auto` slot, below.
 
 Headless (`-p`) runs get the runner logic that a 27-hour multi-agent build once had to reinvent in
 bash:
@@ -204,8 +228,9 @@ bash:
   account, model, session and every attempt.
 
 Every turn lands in `~/Library/Application Support/vibemon/fleet.json`, so the panel shows how many
-headless turns each account ran in the last hour and which ones a limit has benched. Auto-rotation
-of the interactive login never moves onto an account the fleet has benched.
+headless turns each account ran in the last hour and which ones a limit has benched. Neither
+auto-switch nor the auth proxy ever moves the interactive login onto an account the fleet has
+benched.
 
 **What a setup-token cannot do.** Those tokens carry the `user:inference` scope only, so the usage
 and profile endpoints answer 403. vibemon therefore identifies a token by the email you type, and
@@ -296,19 +321,50 @@ them:
  "skipped":  [{"kind": "codex", "email": "old@example.com", "reason": "Weekly at 100%", "until": "2026-09-15T19:59:30+02:00"}]}
 ```
 
-## Auto-rotation
+## Account order and the `auto` slot
 
-Off by default — enable *Auto-switch when exhausted* in the tray menu. When the active account
-crosses 95% on either window, vibemon moves to the account with the most headroom. Mark one account
-as **Preferred** and vibemon will favour it whenever it has room, and return to it after rotating
-away. Switching accounts by hand clears that intent until you rotate again.
+One ranking decides which Claude account comes next everywhere: `exec` and `pick` (on headless
+tokens, stopping at the 90% ceiling), the auth proxy on a limit and auto-switch (on captured logins,
+draining an account to its limit). The order is the default Claude list on the Settings page, or a
+project's list for `exec` in that project.
 
-Two honest limits: rotation only reaches sessions started *after* it or running through the auth
-proxy, so it cannot rescue any other session that is already blocked; and the 95% trigger is a
-constant in `monitor.go` if you want to run closer to the edge.
+A list may hold one `auto` entry (the **AUTO** row in Settings):
 
-On Linux there is no tray menu: set `"autoSwitch": true` (and `"preferred"`) in `prefs.json` and
-restart the unit.
+- accounts listed **before** it are tried first, in their order;
+- the slot holds **every Claude account the list does not name**, the one whose weekly window
+  resets first ahead, because whatever a window still holds at its reset is lost. A newly captured
+  account lands in it by itself;
+- accounts listed **after** it are reserves, tried last, in their order.
+
+```json
+"order": ["auto", "<shared account's uuid>", "<the Claude app's account uuid>"]
+```
+
+drains whatever expires first and only then touches the shared account, and the app's account last.
+The slot is ranked by reset time, never by percentage, so the order does not change with every
+request: only when a window resets (that account goes to the back of the slot), or when an account
+is benched or spent and drops out until it is back. A list without `auto` works exactly as before:
+those accounts in that order, nothing else. Settings shows the accounts the slot holds right under
+it, numbered in the order they are tried; the panel and the dashboard number each Claude account by
+its place in the default order.
+
+## Auto-switch
+
+Off by default: enable *Auto-switch to the first in the order* in the tray menu. Each poll (every 3
+minutes) then moves Claude Code to the first usable account in the default order whenever it is on
+another one: when the active account runs out or is benched, when one listed ahead of it comes back,
+and when its weekly window resets and sends it to the back of the `auto` slot. At most one switch
+per 5 minutes; each costs running sessions their prompt cache. A switch you make by hand (panel,
+tray or `vibemon switch`) holds until that account is no longer usable; turning auto-switch on hands
+the choice back to the order.
+
+The hard case, an account refused mid-session, does not wait for a poll: the auth proxy handles it
+on the spot, auto-switch or not. Only sessions on the auth proxy follow a switch at once; any other
+keeps its account until it restarts.
+
+On Linux there is no tray menu: set `"autoSwitch": true` in `prefs.json` and restart the unit. The
+preferred account of earlier versions is gone: put that account first in the order instead (a
+leftover `"preferred"` in `prefs.json` is ignored).
 
 ## How it works
 

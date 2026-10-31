@@ -22,7 +22,9 @@ at 128 bytes without complaint — it once stored a 1562-byte vault as 128 bytes
 **3. Never refresh the active account's token.**
 Claude Code owns those tokens and keeps them fresh. If Anthropic rotates refresh tokens, refreshing
 from here invalidates the running session's token and logs the user out. `usageFor` reads the active
-account's token straight from the keychain and only ever refreshes *parked* accounts.
+account's token straight from the keychain and only ever refreshes *parked* accounts. `takeOver`
+(the auth proxy on a limit, auto-switch) refreshes the account it is about to switch to while that
+one is still parked, under `vault.lock`, and never the one it leaves.
 
 **4. Classify HTTP failures before acting on them.**
 `/api/oauth/usage` rate limits per account. A 429 means "ask later"; only 400/401/403 mean the grant
@@ -123,15 +125,15 @@ ChatGPT logins are a second account kind and share none of the Claude machinery.
 | `accounts.go` | vault, account kinds, Claude Code state, switch/capture/forget, plan labels |
 | `api.go` | `/api/oauth/usage`, `/api/oauth/profile`, token refresh |
 | `codex.go` | Codex homes, `auth.json` read and refresh, wham usage, the `codex login` wrapper, child env |
-| `monitor.go` | the poll loop, auto-rotation, backoff and the state every view renders |
+| `monitor.go` | the poll loop, auto-switch (first usable in the order, a switch by hand holds), backoff and the state every view renders |
 | `gui.go` | macOS only: systray, panel and settings windows around a monitor |
 | `headless_linux.go` | a bare `vibemon` on Linux: proxies, monitor and dashboard in the foreground |
-| `prefs.go` | prefs.json: display, auto-switch, exec order and per-project account policies |
+| `prefs.go` | prefs.json: display, auto-switch, the account orders and per-project policies; `rankAccounts` expands the `auto` slot (soonest weekly reset first, never by percentage) |
 | `exec.go` | `vibemon exec`: interactive pass-through or the headless limit-and-resume loop |
-| `fleet.go` | `fleet.json` ledger (turns, benches, usage cache), flock-based locks, account ranking |
+| `fleet.go` | `fleet.json` ledger (turns, benches, usage cache), flock-based locks, account ranking (`rank`, one function for exec, pick, auto-switch and the auth proxy; `switchPick` is the latter two) |
 | `history.go` | `history.jsonl`: one usage sample per account per poll, feeds the dashboard charts |
 | `web.go` | the dashboard on `127.0.0.1:6660`: columns, rundown charts as server-side SVG, htmx swaps |
-| `proxy.go` | the auth proxy on `127.0.0.1:6661`: every request to Anthropic leaves with the active account's token (read-only, 5 s cache, dropped on a 401) |
+| `proxy.go` | the auth proxy on `127.0.0.1:6661`: every request to Anthropic leaves with the active account's token (read-only, 5 s cache, dropped on a 401); a usage-limit 429 (`anthropic-ratelimit-unified-status: rejected`) benches the account, switches to the first usable one in the order (`moveOffLimit`, one switch per burst) and sends the request again; the replay pieces both proxies share |
 | `codexproxy.go` | the Codex auth proxy on `127.0.0.1:6662`: codex's model traffic leaves with a pooled ChatGPT account (exec's Codex order, sticky until a limit or a dead login), a limit benches and sends the request again on the next account, WebSockets get 426 |
 | `limits.go` | limit message classifier and reset-time parser |
 | `icon.go` | macOS only: the CRT tray glyph, drawn in code |
@@ -213,6 +215,12 @@ that account back over a switch: read from the code, not observed, it should not
 2.1.312 bundle the refresh save, the function that logs `OAuth refresh CAS save failed` and takes
 `postedRefreshToken`, writes only while the stored `claudeAiOauth.refreshToken` is empty or still
 the one it posted, and otherwise keeps what is stored);
+the auth proxy's limit handling against a real limit: the classifier reads the headers the way the
+2.1.316 bundle does (`shouldRetry`, the unified-header parser) and matches one real 429 as a session
+recorded it on 31.10.2026 (status rejected, reset, claim seven_day), but the switch and the resend
+onto the next account have only run against local stand-ins, and so has a per-model or 5h refusal
+(assumed to carry status rejected too); the `auto` slot's tie handling, which assumes the API's
+jitter in a reset time stays sub-second (seen so, not documented);
 and the Codex proxy against the real API. Its routing was checked
 with codex 0.163.0 against local stand-ins only (`openai_base_url` sends `/models` and `/responses`
 to the proxy, `chatgpt_base_url` traffic stays on the own login, a 426 moves codex to HTTP for the
