@@ -83,23 +83,6 @@ func claudeIdentity() identity {
 	return id
 }
 
-// same reports whether two reads name the same account. Without ~/.claude.json to say which one,
-// the token has to do, and a refresh then looks like a switch.
-func (c proxyCreds) same(o proxyCreds) bool {
-	if c.uuid != "" && o.uuid != "" {
-		return c.uuid == o.uuid
-	}
-	return c.token == o.token
-}
-
-// key names the account for one request's list of accounts already tried.
-func (c proxyCreds) key() string {
-	if c.uuid != "" {
-		return c.uuid
-	}
-	return c.token
-}
-
 type tokenCache struct {
 	read func() (proxyCreds, error)
 	mu   sync.Mutex
@@ -131,8 +114,9 @@ func (t *tokenCache) invalidate() {
 
 // moveOnFunc is what the proxy does once upstream refuses limited, the active account, for a usage
 // limit: bench it until the reset and make another account the active one (moveOffLimit), or say
-// why not.
-type moveOnFunc func(limited proxyCreds, until time.Time, reason string) error
+// why not. earlier are the accounts this request was refused on before; they are not switched to
+// again, whatever their benches say by now.
+type moveOnFunc func(limited proxyCreds, earlier []proxyCreds, until time.Time, reason string) error
 
 type authProxy struct {
 	cache  *tokenCache
@@ -168,9 +152,15 @@ func newAuthProxy(upstream *url.URL, read func() (proxyCreds, error), moveOn mov
 // RoundTrip sends one request with the active account's token and, each time upstream refuses that
 // account for a usage limit, again on the account that replaces it, until one answers or none is
 // left. Every pass benches one account and an account refused once is not tried again, so there are
-// at most as many passes as accounts. The decision is made on the status line, before the response
-// goes back to the ReverseProxy, so nothing has reached the session yet. When the keychain read
-// fails, the client's own credentials go out and nothing is retried.
+// at most as many passes as accounts (moveOffLimit stops at that count as well). The decision is
+// made on the status line, before the response goes back to the ReverseProxy, so nothing has
+// reached the session yet. When the keychain read fails, the client's own credentials go out and
+// nothing is retried.
+//
+// Inside the proxy an account is its token, never the uuid ~/.claude.json gives it: a read can pair
+// the keychain's new token with the identity of the account before (activeCreds), and only the
+// token says what upstream refused. A token Claude Code refreshed meanwhile then reads as another
+// account, which the next pass attributes by token again.
 func (p *authProxy) RoundTrip(req *http.Request) (*http.Response, error) {
 	body, replay, err := keepBody(req)
 	if err != nil {
@@ -182,7 +172,7 @@ func (p *authProxy) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	note := ""
-	refused := map[string]bool{}
+	var refused []proxyCreds
 	for readErr == nil {
 		until, reason, limited := claudeLimit(resp, time.Now())
 		if !limited {
@@ -191,10 +181,10 @@ func (p *authProxy) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 			break
 		}
-		refused[c.key()] = true
 		note += fmt.Sprintf("; %s: %s, benched until %s", c.email, reason, until.Local().Format("02.01. 15:04"))
-		next, err := p.afterLimit(c, until, reason)
-		if err == nil && refused[next.key()] {
+		next, err := p.afterLimit(c, refused, until, reason)
+		refused = append(refused, c)
+		if err == nil && slices.ContainsFunc(refused, func(r proxyCreds) bool { return r.token == next.token }) {
 			err = fmt.Errorf("%s was refused already", next.email)
 		}
 		var again string
@@ -235,18 +225,18 @@ func (p *authProxy) send(req *http.Request, body []byte, replay bool, c proxyCre
 // whether limited is still Claude Code's account: the first request moves off it, the rest find it
 // moved already and only bench it again, so a burst costs one switch, not a walk through every
 // account.
-func (p *authProxy) afterLimit(limited proxyCreds, until time.Time, reason string) (proxyCreds, error) {
+func (p *authProxy) afterLimit(limited proxyCreds, earlier []proxyCreds, until time.Time, reason string) (proxyCreds, error) {
 	p.moving.Lock()
 	defer p.moving.Unlock()
 	if p.moveOn == nil {
 		return proxyCreds{}, errNoClaudeAccount
 	}
-	if err := p.moveOn(limited, until, reason); err != nil {
+	if err := p.moveOn(limited, earlier, until, reason); err != nil {
 		return proxyCreds{}, err
 	}
 	p.cache.invalidate()
 	cur, err := p.cache.get()
-	if err == nil && cur.same(limited) {
+	if err == nil && cur.token == limited.token {
 		err = errors.New("the switch did not reach Claude Code's credentials")
 	}
 	return cur, err
@@ -294,10 +284,17 @@ func limitName(claim string) string {
 // that token (switchTo re-captured it when it moved off), else the account limited names. Only the
 // first is still active; the others were moved off already and are benched all the same, so the
 // order does not offer them again before the next poll shows them spent.
-func moveOffLimit(limited proxyCreds, until time.Time, reason string) (to *Account, notice string, err error) {
-	until = benchFloor(until, time.Now())
+//
+// This token decision is what catches the read activeCreds cannot: the keychain's new token with
+// ~/.claude.json still naming the account before. It is not redundant with the uuid.
+//
+// earlier, the accounts the same request was refused on before, are never switched to again. A
+// request refused on as many accounts as there are stops here even when the tokens it saw were
+// all different (Claude Code refreshing in between), which keeps the proxy's loop bounded.
+func moveOffLimit(limited proxyCreds, earlier []proxyCreds, until time.Time, reason string) (to *Account, notice string, err error) {
 	unlock := lockVault()
 	defer unlock()
+	until = benchFloor(until, time.Now()) // after the wait for the lock, which a poll can hold for long
 	v, err := loadVault()
 	if err != nil {
 		return nil, "", err
@@ -306,17 +303,20 @@ func moveOffLimit(limited proxyCreds, until time.Time, reason string) (to *Accou
 	if err != nil {
 		return nil, "", err
 	}
-	active := activeUUID(v)
-	refused := limited.uuid
-	for k, a := range v {
-		if a.OAuth.AccessToken == limited.token {
-			refused = k
-		}
-	}
+	active, refused := activeUUID(v), holder(v, limited)
 	switch {
 	case limited.token != cc.AccessToken && (refused == "" || refused != active):
-		if v[refused] != nil {
+		if refused != "" {
 			benchAccount(refused, until, reason)
+		}
+		claude := 0
+		for _, a := range v {
+			if a.kind() == kindClaude {
+				claude++
+			}
+		}
+		if len(earlier) >= claude {
+			return nil, "", errNoClaudeAccount
 		}
 		return nil, "", nil
 	case active == "":
@@ -326,8 +326,14 @@ func moveOffLimit(limited proxyCreds, until time.Time, reason string) (to *Accou
 	from := v[active]
 	benchAccount(active, until, reason)
 	head := fmt.Sprintf("%s hit its %s (benched until %s)", from.Email, reason, until.Local().Format("02.01. 15:04"))
+	o := switchPick
+	for _, c := range earlier {
+		if k := holder(v, c); k != "" {
+			o.Exclude = append(o.Exclude, v[k].Email)
+		}
+	}
 	st := readFleet()
-	ranked, _, _ := rank(v, loadPrefs(), &st, switchPick)
+	ranked, _, _ := rank(v, loadPrefs(), &st, o)
 	// The refused account never takes over from itself, whatever the ledger write did.
 	run := slices.DeleteFunc(ranked, func(c candidate) bool { return c.Account.UUID == active })
 	if to, err = takeOver(v, active, run); err == nil && to == nil {
@@ -339,10 +345,24 @@ func moveOffLimit(limited proxyCreds, until time.Time, reason string) (to *Accou
 	return to, fmt.Sprintf("%s: switched to %s. %s", head, to.Email, switchHint), nil
 }
 
+// holder is the vault account a request's credentials belong to: the one holding that token
+// (switchTo re-captured it when it moved off), else the one c names, else none.
+func holder(v Vault, c proxyCreds) string {
+	for k, a := range v {
+		if a.OAuth.AccessToken == c.token {
+			return k
+		}
+	}
+	if _, ok := v[c.uuid]; ok {
+		return c.uuid
+	}
+	return ""
+}
+
 // moveOnLimit is moveOffLimit for a proxy with no monitor in the process (vibemon proxy): the
 // notice goes to the log.
-func moveOnLimit(limited proxyCreds, until time.Time, reason string) error {
-	_, notice, err := moveOffLimit(limited, until, reason)
+func moveOnLimit(limited proxyCreds, earlier []proxyCreds, until time.Time, reason string) error {
+	_, notice, err := moveOffLimit(limited, earlier, until, reason)
 	if notice != "" {
 		log.Printf("vibemon proxy: %s", notice)
 	}

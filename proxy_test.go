@@ -249,7 +249,7 @@ func (s *switcher) read() (proxyCreds, error) {
 	return s.active, nil
 }
 
-func (s *switcher) moveOn(limited proxyCreds, until time.Time, reason string) error {
+func (s *switcher) moveOn(limited proxyCreds, _ []proxyCreds, until time.Time, reason string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls++
@@ -430,6 +430,18 @@ func TestProxyLimitMovesOnUntilAnAccountAnswers(t *testing.T) {
 	}
 }
 
+// A read can pair the keychain's new token with the identity of the account before (b's token, a's
+// uuid). b is refused and the switch goes to a: inside the proxy only the token says that is another
+// account, so the request goes out again on a instead of passing b's 429 on.
+func TestProxyKeysAccountsByToken(t *testing.T) {
+	upstream, seen := limitedAccounts(t, time.Now().Add(time.Hour), "tok-b")
+	s := &switcher{active: proxyCreds{token: "tok-b", email: "a@x.io", uuid: "a"}, chain: []proxyCreds{account("a")}}
+	base := proxyTo(t, upstream, s.read, s.moveOn)
+	if resp, got := postMessages(t, base, `{"m":1}`); resp.StatusCode != 200 || got != `{"m":1}` || len(seen()) != 2 {
+		t.Errorf("status %d %s, upstream %v", resp.StatusCode, got, seen())
+	}
+}
+
 // The real path on the sandbox's files: activeCreds, moveOnLimit, switchTo. a and b are both
 // refused; both end up benched and the session gets c's answer.
 func TestProxyLimitOnTheSandboxBenchesEveryRefusedAccount(t *testing.T) {
@@ -507,7 +519,7 @@ func TestMonitorMoveOnLimit(t *testing.T) {
 	m := &monitor{switched: make(chan struct{}, 1)}
 	limited := proxyCreds{token: "OLD-ACCESS", email: "a@x.io", uuid: "uuid-a"}
 
-	if err := m.moveOnLimit(limited, time.Now().Add(-time.Hour), "weekly limit"); err != nil {
+	if err := m.moveOnLimit(limited, nil, time.Now().Add(-time.Hour), "weekly limit"); err != nil {
 		t.Fatal(err)
 	}
 	if !m.mu.TryLock() {
@@ -519,7 +531,7 @@ func TestMonitorMoveOnLimit(t *testing.T) {
 	}
 
 	// b is refused too and nothing is left: an error, a notice, and the lock free again.
-	err := m.moveOnLimit(proxyCreds{token: "B-ACCESS", email: "b@x.io", uuid: "uuid-b"}, time.Now().Add(time.Hour), "5h limit")
+	err := m.moveOnLimit(proxyCreds{token: "B-ACCESS", email: "b@x.io", uuid: "uuid-b"}, nil, time.Now().Add(time.Hour), "5h limit")
 	if !errors.Is(err, errNoClaudeAccount) || !strings.Contains(m.state.Notice, "b@x.io hit its 5h limit") {
 		t.Errorf("err %v, notice %q", err, m.state.Notice)
 	}
@@ -571,7 +583,7 @@ func TestMoveOffLimitSwitchesToTheFirstUsable(t *testing.T) {
 	until := time.Now().Add(72 * time.Hour).Truncate(time.Second)
 	limited := proxyCreds{token: "OLD-ACCESS", email: "a@x.io", uuid: "uuid-a"}
 
-	to, notice, err := moveOffLimit(limited, until, "weekly limit")
+	to, notice, err := moveOffLimit(limited, nil, until, "weekly limit")
 	if err != nil || to == nil || to.UUID != "uuid-b" {
 		t.Fatalf("want a switch to b, got %v, %v", to, err)
 	}
@@ -606,7 +618,7 @@ func TestMoveOffLimitSwitchesToTheFirstUsable(t *testing.T) {
 	}
 
 	// A request refused on a that arrives after the move (another process moved first) changes nothing.
-	if to, notice, err := moveOffLimit(limited, until, "weekly limit"); to != nil || notice != "" || err != nil {
+	if to, notice, err := moveOffLimit(limited, nil, until, "weekly limit"); to != nil || notice != "" || err != nil {
 		t.Errorf("a stale limit moved again: %v %q %v", to, notice, err)
 	}
 	if _, ok := readFleet().Bench["uuid-b"]; ok {
@@ -614,7 +626,7 @@ func TestMoveOffLimitSwitchesToTheFirstUsable(t *testing.T) {
 	}
 
 	// b runs out too, and nothing is left: the 429 goes back and Claude Code keeps b.
-	to, notice, err = moveOffLimit(proxyCreds{token: "B-FRESH", email: "b@x.io", uuid: "uuid-b"}, until, "5h limit")
+	to, notice, err = moveOffLimit(proxyCreds{token: "B-FRESH", email: "b@x.io", uuid: "uuid-b"}, nil, until, "5h limit")
 	if !errors.Is(err, errNoClaudeAccount) || to != nil || !strings.Contains(notice, "b@x.io hit its 5h limit") {
 		t.Errorf("want no account left, got %v %q %v", to, notice, err)
 	}
@@ -636,7 +648,7 @@ func TestMoveOffLimitWithAResetAlreadyPast(t *testing.T) {
 		t.Fatal(err)
 	}
 	until := time.Now().Add(-time.Minute)
-	to, _, err := moveOffLimit(proxyCreds{token: "OLD-ACCESS", email: "a@x.io", uuid: "uuid-a"}, until, "weekly limit")
+	to, _, err := moveOffLimit(proxyCreds{token: "OLD-ACCESS", email: "a@x.io", uuid: "uuid-a"}, nil, until, "weekly limit")
 	if err != nil || to == nil || to.UUID != "uuid-b" {
 		t.Fatalf("want a switch to b, got %v, %v", to, err)
 	}
@@ -648,13 +660,42 @@ func TestMoveOffLimitWithAResetAlreadyPast(t *testing.T) {
 	}
 }
 
+// The accounts a request was refused on before are not switched to again, even once their benches
+// have run out, and a request refused on as many accounts as there are stops.
+func TestMoveOffLimitSkipsWhatTheRequestWasRefusedOn(t *testing.T) {
+	_, _, _, v := switchFixture(t)
+	later := time.Now().Add(24 * time.Hour).UnixMilli()
+	v["uuid-c"] = &Account{UUID: "uuid-c", Email: "c@x.io", OAuth: OAuth{AccessToken: "C-ACCESS", ExpiresAt: later},
+		OAuthAccount: json.RawMessage(`{"accountUuid":"uuid-c","emailAddress":"c@x.io"}`)}
+	if err := switchTo(v, "uuid-b"); err != nil { // a's live token is re-captured into the vault
+		t.Fatal(err)
+	}
+	if err := savePrefs(prefs{Order: []string{"uuid-a", "uuid-b", "uuid-c"}}); err != nil {
+		t.Fatal(err)
+	}
+	a := proxyCreds{token: "OLD-ACCESS", email: "a@x.io", uuid: "uuid-a"} // refused before, no bench left
+	to, _, err := moveOffLimit(proxyCreds{token: "B-ACCESS", email: "b@x.io", uuid: "uuid-b"}, []proxyCreds{a}, time.Now().Add(time.Hour), "weekly limit")
+	if err != nil || to == nil || to.UUID != "uuid-c" {
+		t.Fatalf("want c, not a again: %v, %v", to, err)
+	}
+
+	stale := proxyCreds{token: "REFRESHED-SINCE", email: "?"}
+	if _, _, err := moveOffLimit(stale, []proxyCreds{a}, time.Now().Add(time.Hour), "weekly limit"); err != nil {
+		t.Errorf("an unknown token with accounts left: %v", err)
+	}
+	three := []proxyCreds{a, {token: "x"}, {token: "y"}}
+	if _, _, err := moveOffLimit(stale, three, time.Now().Add(time.Hour), "weekly limit"); !errors.Is(err, errNoClaudeAccount) {
+		t.Errorf("refused on all three accounts: %v, want errNoClaudeAccount", err)
+	}
+}
+
 // A login vibemon never captured is never switched away from: its refresh token exists nowhere else.
 func TestMoveOffLimitKeepsAnUncapturedLogin(t *testing.T) {
 	_, _, claudeJSON, _ := switchFixture(t)
 	if err := os.WriteFile(claudeJSON, []byte(`{"oauthAccount":{"accountUuid":"uuid-z","emailAddress":"z@x.io"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	to, notice, err := moveOffLimit(proxyCreds{token: "OLD-ACCESS", email: "z@x.io", uuid: "uuid-z"}, time.Now().Add(time.Hour), "weekly limit")
+	to, notice, err := moveOffLimit(proxyCreds{token: "OLD-ACCESS", email: "z@x.io", uuid: "uuid-z"}, nil, time.Now().Add(time.Hour), "weekly limit")
 	if err == nil || to != nil || !strings.Contains(notice, "vibemon capture") {
 		t.Errorf("want a refusal, got %v %q %v", to, notice, err)
 	}

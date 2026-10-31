@@ -217,10 +217,10 @@ func (m *monitor) repoll() {
 // the auto-switch toggle says: a refused account is of no use to anyone until its reset.
 //
 // m.mu is held across the move, so the next poll cannot mistake the switch for one made by hand.
-func (m *monitor) moveOnLimit(limited proxyCreds, until time.Time, reason string) error {
+func (m *monitor) moveOnLimit(limited proxyCreds, earlier []proxyCreds, until time.Time, reason string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock() // a panic in here must not leave every poll and every later limit waiting
-	to, notice, err := moveOffLimit(limited, until, reason)
+	to, notice, err := moveOffLimit(limited, earlier, until, reason)
 	if notice != "" {
 		m.state.Notice = notice
 		m.publish()
