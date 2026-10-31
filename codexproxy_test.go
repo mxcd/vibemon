@@ -258,9 +258,9 @@ func TestCodexProxyDoesNotRetryWhatCannotBeSentAgain(t *testing.T) {
 	})
 	t.Run("body above the cap", func(t *testing.T) {
 		logs := captureLog(t)
-		old := codexRetryBodyMax
-		codexRetryBodyMax = 4
-		t.Cleanup(func() { codexRetryBodyMax = old })
+		old := retryBodyMax
+		retryBodyMax = 4
+		t.Cleanup(func() { retryBodyMax = old })
 		calls := map[string]int{}
 		var body string
 		base := codexProxyTo(t, func(w http.ResponseWriter, r *http.Request) {

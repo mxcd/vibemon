@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -158,4 +160,75 @@ func serveProxy() error {
 		return fmt.Errorf("auth proxy stopped: %w", err)
 	}
 	return nil
+}
+
+// --- shared by both proxies: one request sent again on another account --------------------------
+
+// A request body up to this size is kept for a second attempt on another account. codex sends its
+// context zstd-compressed, and the Messages API refuses a request above 32 MB, so a body beyond it
+// is rare. A var for tests.
+var retryBodyMax int64 = 32 << 20
+
+// keepBody reads a request body into memory so it can be sent a second time. Above retryBodyMax it
+// puts back a reader that streams the rest instead, and replay is false.
+func keepBody(req *http.Request) (body []byte, replay bool, err error) {
+	if req.Body == nil || req.Body == http.NoBody {
+		return nil, true, nil
+	}
+	body, err = io.ReadAll(io.LimitReader(req.Body, retryBodyMax+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(len(body)) > retryBodyMax {
+		req.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(body), req.Body), req.Body}
+		return nil, false, nil
+	}
+	req.Body.Close()
+	return body, true, nil
+}
+
+// outgoing is one attempt at req: a copy carrying the kept body, so the same request can go out
+// twice.
+func outgoing(req *http.Request, body []byte, replay bool) *http.Request {
+	out := req.Clone(req.Context())
+	if replay {
+		out.Body, out.ContentLength, out.TransferEncoding = nil, int64(len(body)), nil
+		if body != nil {
+			out.Body = io.NopCloser(bytes.NewReader(body))
+		}
+	}
+	return out
+}
+
+// sendAgain replaces first, an answer nothing has read yet, with a second attempt when there can be
+// one: the body was kept, and err, the search for what to send it with, came back empty. again is
+// what happened, for the log line; sent says whether the second answer is the one going back.
+func sendAgain(first *http.Response, replay bool, err error, send func() (*http.Response, error)) (resp *http.Response, again string, sent bool) {
+	switch {
+	case !replay:
+		return first, "; body too large to send again", false
+	case err != nil:
+		return first, "; " + err.Error(), false
+	}
+	retry, err := send()
+	if err != nil {
+		return first, "; sending again failed: " + err.Error(), false
+	}
+	first.Body.Close()
+	return retry, "; sent again", true
+}
+
+// limitBench is when an account a usage limit refused may be tried again: the reset upstream names
+// (unix seconds) plus exec's two minutes of slack for clock skew, else Retry-After, else exec's hour.
+func limitBench(reset int64, resp *http.Response, now time.Time) time.Time {
+	switch ra := retryAfter(resp); {
+	case reset > 0:
+		return time.Unix(reset, 0).Add(2 * time.Minute)
+	case ra > 0:
+		return now.Add(ra)
+	}
+	return now.Add(time.Hour)
 }

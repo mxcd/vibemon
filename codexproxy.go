@@ -34,10 +34,6 @@ func codexProxyAddr() string {
 
 var chatgptAPI = &url.URL{Scheme: "https", Host: "chatgpt.com"}
 
-// A request body up to this size is kept for a retry on the next account. codex sends its context
-// zstd-compressed, so even a long session stays far below it. A var for tests.
-var codexRetryBodyMax int64 = 32 << 20
-
 var errNoCodexAccount = errors.New("no pooled Codex account is usable (vibemon pick --kind codex)")
 
 // codexAccount is one pooled login the proxy may send with.
@@ -160,37 +156,21 @@ func (p *codexProxy) RoundTrip(req *http.Request) (*http.Response, error) {
 		note = c.Email + ": token rejected"
 		next, err = p.creds(c)
 	}
-	switch {
-	case note == "":
-	case !replay:
-		note += "; body too large to send again"
-	case err != nil:
-		note += "; " + err.Error()
-	default:
-		retry, err := p.send(req, body, replay, next)
-		if err != nil {
-			note += "; sending again failed: " + err.Error()
-			break
-		}
-		resp.Body.Close()
-		resp, c = retry, next
-		note += "; sent again"
-	}
 	if note != "" {
-		note = " (" + note + ")"
+		var again string
+		var sent bool
+		resp, again, sent = sendAgain(resp, replay, err, func() (*http.Response, error) { return p.send(req, body, replay, next) })
+		if sent {
+			c = next
+		}
+		note = " (" + note + again + ")"
 	}
 	log.Printf("vibemon codex proxy: %s %s %d as %s%s", req.Method, req.URL.Path, resp.StatusCode, c.Email, note)
 	return resp, nil
 }
 
 func (p *codexProxy) send(req *http.Request, body []byte, replay bool, c codexCreds) (*http.Response, error) {
-	out := req.Clone(req.Context())
-	if replay {
-		out.Body, out.ContentLength, out.TransferEncoding = nil, int64(len(body)), nil
-		if body != nil {
-			out.Body = io.NopCloser(bytes.NewReader(body))
-		}
-	}
+	out := outgoing(req, body, replay)
 	out.Header.Set("Authorization", "Bearer "+c.token)
 	out.Header.Set("ChatGPT-Account-Id", c.accountID)
 	return p.next.RoundTrip(out)
@@ -281,8 +261,7 @@ func (p *codexProxy) benchLocked(a codexAccount, until time.Time, reason string)
 // codexLimit reads a 429 the way codex does (codex-api/src/api_bridge.rs, codex 0.163.0): an error
 // of type usage_limit_reached names its reset as resets_at in unix seconds. Any 429 is a limit
 // except a plain throttle, which codex backs off from by itself and which says nothing about the
-// account's headroom. The bench runs to the reset plus exec's two minutes of slack, else to
-// Retry-After, else for exec's hour.
+// account's headroom. The bench runs as limitBench says.
 func codexLimit(resp *http.Response, body []byte, now time.Time) (until time.Time, reason string, ok bool) {
 	if resp.StatusCode != http.StatusTooManyRequests {
 		return time.Time{}, "", false
@@ -306,36 +285,7 @@ func codexLimit(resp *http.Response, body []byte, now time.Time) (until time.Tim
 			break
 		}
 	}
-	switch ra := retryAfter(resp); {
-	case e.Error.ResetsAt > 0:
-		until = time.Unix(e.Error.ResetsAt, 0).Add(2 * time.Minute)
-	case ra > 0:
-		until = now.Add(ra)
-	default:
-		until = now.Add(time.Hour)
-	}
-	return until, reason, true
-}
-
-// keepBody reads a request body into memory so it can be sent a second time. Above
-// codexRetryBodyMax it puts back a reader that streams the rest instead, and replay is false.
-func keepBody(req *http.Request) (body []byte, replay bool, err error) {
-	if req.Body == nil || req.Body == http.NoBody {
-		return nil, true, nil
-	}
-	body, err = io.ReadAll(io.LimitReader(req.Body, codexRetryBodyMax+1))
-	if err != nil {
-		return nil, false, err
-	}
-	if int64(len(body)) > codexRetryBodyMax {
-		req.Body = struct {
-			io.Reader
-			io.Closer
-		}{io.MultiReader(bytes.NewReader(body), req.Body), req.Body}
-		return nil, false, nil
-	}
-	req.Body.Close()
-	return body, true, nil
+	return limitBench(e.Error.ResetsAt, resp, now), reason, true
 }
 
 // peekBody reads the start of a response body for classification and leaves the whole body in
