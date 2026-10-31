@@ -546,10 +546,13 @@ func refreshParked(v Vault, a *Account) error {
 	}
 	refreshed, err := refreshToken(a.OAuth.RefreshToken)
 	if err != nil {
-		// Only a rejected grant flips this on. A throttle or a network blip says nothing about
-		// whether the account is still good, and must not clear a flag already raised.
+		// Only a rejected grant flips this on, and it is stored at once, so a switch that passes
+		// the account over does not ask the token endpoint again on every poll. A throttle or a
+		// network blip says nothing about whether the account is still good, and must not clear a
+		// flag already raised.
 		if errors.Is(err, errNeedsReauth) {
 			a.NeedsReauth = true
+			_ = saveVault(v)
 		}
 		return err
 	}

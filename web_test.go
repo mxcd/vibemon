@@ -20,7 +20,7 @@ func webFixture(t *testing.T) *monitor {
 			Usage: &Usage{Session: Gauge{Label: "Session", Percent: 46, Severity: "normal", ResetsAt: &in5h},
 				Weekly: Gauge{Label: "Weekly", Percent: 63, Severity: "normal", ResetsAt: &in3d},
 				Scoped: &Gauge{Label: "Fable", Percent: 97, Severity: "critical", ResetsAt: &in3d}, FetchedAt: now}},
-		{UUID: "b", Kind: kindClaude, Email: "b@x.io", Plan: "Pro", HasLogin: true, Preferred: true,
+		{UUID: "b", Kind: kindClaude, Email: "b@x.io", Plan: "Pro", HasLogin: true, Rank: 2,
 			Usage: &Usage{Session: Gauge{Label: "Session"}, Weekly: Gauge{Label: "Weekly", Percent: 82, ResetsAt: &in3d}, FetchedAt: now}},
 		{UUID: "codex:c@x.io", Kind: kindCodex, Email: "c@x.io", Plan: "ChatGPT · pro", HasLogin: true, HasToken: true,
 			Usage: &Usage{Session: Gauge{Label: "Session"}, Weekly: Gauge{Label: "Weekly", Percent: 8, ResetsAt: &in3d},
@@ -97,7 +97,7 @@ func TestWebColumnsPersist(t *testing.T) {
 func TestWebRendersState(t *testing.T) {
 	m := webFixture(t)
 	body := get(t, m.webHandler(), "/")
-	for _, want := range []string{`class="email">a@x.io`, "★ b@x.io", "<th>Fable</th>", `<span class="pct">97%</span>`, `class="gauge warning"`, "Codex · ChatGPT", "polled "} {
+	for _, want := range []string{`class="email">a@x.io`, `<span class="rank" title="place in the order auto-switch and the auth proxy move in">2</span>b@x.io`, "<th>Fable</th>", `<span class="pct">97%</span>`, `class="gauge warning"`, "Codex · ChatGPT", "polled "} {
 		if !strings.Contains(body, want) {
 			t.Errorf("page lacks %q", want)
 		}

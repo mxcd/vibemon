@@ -82,6 +82,7 @@
   tr.group td { font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); padding: 8px 16px; background: var(--bg); }
   tr.active td { background: var(--active); }
   td.email { font-weight: 600; }
+  td.email .rank { color: var(--muted); font-weight: 400; margin-right: 8px; font-variant-numeric: tabular-nums; }
   td.email .tag { display: inline-block; margin-left: 8px; font-size: 11px; font-weight: 600; color: var(--ok); border: 1px solid currentColor; border-radius: 999px; padding: 0 7px; vertical-align: 1px; }
   td.dim, .dim { color: var(--muted); }
   td.gauge { min-width: 170px; }
@@ -171,7 +172,7 @@
   {{if ne .Kind $kind}}{{$kind = .Kind}}<tr class="group"><td colspan="{{colspan $.Shown}}">{{if eq .Kind "codex"}}Codex · ChatGPT{{else}}Claude{{end}}</td></tr>{{end}}
   <tr class="{{if .Active}}active{{end}}">
     {{range $.Columns}}{{if index $.Shown .ID}}
-      {{if eq .ID "email"}}<td class="email">{{if $a.Preferred}}★ {{end}}{{$a.Email}}{{if $a.Active}}<span class="tag">active</span>{{end}}</td>
+      {{if eq .ID "email"}}<td class="email">{{if $a.Rank}}<span class="rank" title="place in the order auto-switch and the auth proxy move in">{{$a.Rank}}</span>{{end}}{{$a.Email}}{{if $a.Active}}<span class="tag">active</span>{{end}}</td>
       {{else if eq .ID "plan"}}<td class="dim">{{$a.Plan}}</td>
       {{else if eq .ID "org"}}<td class="dim">{{$a.OrgName}}</td>
       {{else if eq .ID "status"}}<td>

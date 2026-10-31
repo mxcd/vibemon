@@ -38,7 +38,6 @@ type projectPolicy struct {
 type prefs struct {
 	Density    density         `json:"density"`
 	AutoSwitch bool            `json:"autoSwitch"`
-	Preferred  string          `json:"preferred,omitempty"`  // account UUID to come home to
 	Order      []string        `json:"order,omitempty"`      // default priority for Claude accounts, may hold autoSlot
 	CodexOrder []string        `json:"codexOrder,omitempty"` // the same, for ChatGPT (Codex) accounts
 	Projects   []projectPolicy `json:"projects,omitempty"`
@@ -73,7 +72,6 @@ func loadPrefs() prefs {
 		p.Density = stored.Density
 	}
 	p.AutoSwitch = stored.AutoSwitch
-	p.Preferred = stored.Preferred
 	p.Order = stored.Order
 	p.CodexOrder = stored.CodexOrder
 	p.Projects = stored.Projects

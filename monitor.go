@@ -4,7 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math"
+	"slices"
 	"sync"
 	"time"
 )
@@ -23,11 +23,8 @@ const (
 	backoffBase = 2 * time.Minute
 	backoffCap  = 30 * time.Minute
 
-	// Auto-rotation thresholds. 95 rather than 99 on purpose: at 99% the next turn is likely to be
-	// refused mid-flight, and the switch only helps sessions started after it or running through
-	// the auth proxy. Raise it here if you would rather squeeze the last few percent out of an account.
-	autoSwitchAt       = 95.0
-	autoSwitchHeadroom = 80.0 // a candidate must be below this on both windows to be worth moving to
+	// The least time between two automatic switches. Each one costs the sessions on the auth proxy
+	// their prompt cache.
 	autoSwitchCooldown = 5 * time.Minute
 
 	// Appended to every switch notice: only sessions outside the auth proxy hold their token.
@@ -35,14 +32,16 @@ const (
 )
 
 type panelAccount struct {
-	UUID        string `json:"uuid"`
-	Kind        string `json:"kind"`
-	Email       string `json:"email"`
-	Label       string `json:"label"`
-	OrgName     string `json:"orgName,omitempty"`
-	Plan        string `json:"plan,omitempty"`
-	Active      bool   `json:"active"`
-	Preferred   bool   `json:"preferred"`
+	UUID    string `json:"uuid"`
+	Kind    string `json:"kind"`
+	Email   string `json:"email"`
+	Label   string `json:"label"`
+	OrgName string `json:"orgName,omitempty"`
+	Plan    string `json:"plan,omitempty"`
+	Active  bool   `json:"active"`
+	// Rank is the account's place in the order auto-switch and the auth proxy pick from
+	// (switchPick), from 1; 0 for one they would not switch to now.
+	Rank        int    `json:"rank,omitempty"`
 	NeedsReauth bool   `json:"needsReauth"`
 	Usage       *Usage `json:"usage,omitempty"`
 	Error       string `json:"error,omitempty"`
@@ -86,14 +85,14 @@ type monitor struct {
 	lastParkedPoll time.Time
 	density        density
 	autoSwitch     bool
-	preferred      string
 	order          []string
 	codexOrder     []string
 	projects       []projectPolicy
 	lastAutoSwitch time.Time
-	// Set when rotation moved off the preferred account, so vibemon knows it may come home later.
-	// A manual switch clears it: an explicit choice outranks the preference.
-	roamed bool
+	// lastActive is the account this monitor last saw active or made active. When the next poll
+	// finds another one, a switch was made by hand (panel, tray, vibemon switch), and held keeps
+	// auto-switch off it until it is no longer usable: an explicit choice outranks the order.
+	lastActive, held string
 	// Per-account "do not call before" state, so one failing account cannot keep hammering the API.
 	backoff map[string]backoffState
 }
@@ -145,13 +144,13 @@ func (m *monitor) benched(uuid string) (backoffState, bool) {
 // Caller must hold m.mu.
 func (m *monitor) prefs() prefs {
 	p := loadPrefs()
-	p.Density, p.AutoSwitch, p.Preferred = m.density, m.autoSwitch, m.preferred
+	p.Density, p.AutoSwitch = m.density, m.autoSwitch
 	return p
 }
 
 func newMonitor() *monitor {
 	saved := loadPrefs()
-	return &monitor{density: saved.Density, autoSwitch: saved.AutoSwitch, preferred: saved.Preferred,
+	return &monitor{density: saved.Density, autoSwitch: saved.AutoSwitch,
 		order: saved.Order, codexOrder: saved.CodexOrder, projects: saved.Projects}
 }
 
@@ -212,7 +211,7 @@ func (m *monitor) moveOnLimit(limited proxyCreds, until time.Time, reason string
 		m.publish()
 	}
 	if to != nil {
-		m.lastAutoSwitch = time.Now()
+		m.lastAutoSwitch, m.lastActive = time.Now(), to.UUID
 	}
 	m.mu.Unlock()
 	if to != nil {
@@ -265,8 +264,7 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 		pa := panelAccount{
 			UUID: a.UUID, Kind: a.kind(), Email: a.Email, Label: a.Label, OrgName: a.OrgName,
 			Plan: a.planLabel(), Active: isActive, NeedsReauth: a.NeedsReauth,
-			Preferred: a.UUID == m.preferred,
-			HasToken:  a.HeadlessToken != "", HasLogin: a.OAuth.AccessToken != "",
+			HasToken: a.HeadlessToken != "", HasLogin: a.OAuth.AccessToken != "",
 			Turns: fleet.turnsLastHour(a.UUID),
 		}
 		if a.kind() == kindCodex {
@@ -309,104 +307,62 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 		accounts = append(accounts, pa)
 	}
 	cacheUsage(polled)
+	for k, u := range polled {
+		fleet.Usage[k] = u
+	}
+	ranked, _, _ := rank(v, saved, &fleet, switchPick)
+	for i, c := range ranked {
+		for j := range accounts {
+			if accounts[j].UUID == c.Account.UUID {
+				accounts[j].Rank = i + 1
+			}
+		}
+	}
 
 	m.state = panelState{Accounts: accounts, UpdatedAt: time.Now(), Order: m.order,
 		CodexOrder: m.codexOrder, Projects: m.projects}
 	if err := saveVault(v); err != nil {
 		m.state.Notice = "vault save failed: " + err.Error()
 	}
-	switched = m.autoRotate()
+	switched = m.autoRotate(active, ranked)
 	m.publish()
 	return switched
 }
 
-// worstOf is the number that decides whether an account is usable: whichever limit bites first.
-func worstOf(u *Usage) float64 {
-	if u == nil {
-		return 0
-	}
-	return math.Max(u.Session.Percent, u.Weekly.Percent)
-}
-
-// autoRotate moves to a fresher account once the active one is nearly spent. Caller must hold m.mu.
+// autoRotate keeps Claude Code on the first account the order ranks usable (ranked, a switchPick)
+// while auto-switch is armed. That covers the active account running out or being benched, one
+// listed ahead of it coming back, and its weekly window resetting, which sends it to the back of the
+// auto slot. Nothing else moves the ranking, so this does not switch back and forth. A switch made by
+// hand holds until that account is no longer usable. Caller must hold m.mu.
 //
-// This only changes which account the *next* Claude Code start uses: running sessions hold their
-// token in memory and are unaffected, so rotation cannot rescue a session that is already blocked.
-func (m *monitor) autoRotate() bool {
-	if !m.autoSwitch || time.Since(m.lastAutoSwitch) < autoSwitchCooldown {
+// Sessions on the auth proxy follow at once; any other keeps its token until it restarts.
+func (m *monitor) autoRotate(active string, ranked []candidate) bool {
+	if m.lastActive != "" && active != m.lastActive {
+		m.held = active
+	}
+	m.lastActive = active
+	// An account vibemon has not captured is never switched away from: its login exists nowhere else.
+	if !m.autoSwitch || active == "" || time.Since(m.lastAutoSwitch) < autoSwitchCooldown {
 		return false
 	}
-	var active *panelAccount
-	for i := range m.state.Accounts {
-		if m.state.Accounts[i].Active {
-			active = &m.state.Accounts[i]
-		}
-	}
-	if active == nil {
+	if len(ranked) == 0 {
+		m.state.Notice = "No Claude account is usable: each one is benched, spent or needs a login."
 		return false
 	}
-
-	// Come home first: if rotation moved off the preferred account and it has recovered, go back
-	// before considering anything else.
-	if m.roamed && m.preferred != "" && active.UUID != m.preferred {
-		for _, a := range m.state.Accounts {
-			if a.UUID != m.preferred || a.Kind == kindCodex || a.NeedsReauth || a.Usage == nil || a.BenchedUntil != nil {
-				continue
-			}
-			if worstOf(a.Usage) < autoSwitchHeadroom {
-				if err := switchTo(m.vault, m.preferred); err != nil {
-					m.state.Notice = "auto-switch failed: " + err.Error()
-					return false
-				}
-				m.lastAutoSwitch, m.roamed = time.Now(), false
-				m.state.Notice = fmt.Sprintf("Back on %s (%.0f%% used). %s",
-					a.Email, worstOf(a.Usage), switchHint)
-				return true
-			}
-		}
-	}
-
-	if active.Usage == nil || worstOf(active.Usage) < autoSwitchAt {
+	if m.held == active && slices.ContainsFunc(ranked, func(c candidate) bool { return c.Account.UUID == active }) {
 		return false
 	}
-
-	best, bestScore := "", autoSwitchHeadroom
-	for _, a := range m.state.Accounts {
-		// An account a headless runner just drove into a limit is not a refuge, whatever its
-		// last polled numbers say. Claude Code cannot log into a ChatGPT account at all.
-		if a.Active || a.Kind == kindCodex || a.NeedsReauth || a.Usage == nil || a.BenchedUntil != nil {
-			continue
-		}
-		score := worstOf(a.Usage)
-		if score >= autoSwitchHeadroom {
-			continue
-		}
-		// The preferred account wins outright whenever it has room; otherwise take the freshest.
-		if a.UUID == m.preferred {
-			best, bestScore = a.UUID, score
-			break
-		}
-		if best == "" || score < bestScore {
-			best, bestScore = a.UUID, score
-		}
-	}
-	if best == "" {
-		m.state.Notice = fmt.Sprintf("%s is at %.0f%% and no other account has headroom.",
-			active.Email, worstOf(active.Usage))
-		return false
-	}
-
-	target := m.vault[best]
-	if err := switchTo(m.vault, best); err != nil {
+	m.held = ""
+	to, err := takeOver(m.vault, active, ranked)
+	if err != nil {
 		m.state.Notice = "auto-switch failed: " + err.Error()
 		return false
 	}
-	m.lastAutoSwitch = time.Now()
-	if m.preferred != "" && active.UUID == m.preferred {
-		m.roamed = true
+	if to == nil {
+		return false
 	}
-	m.state.Notice = fmt.Sprintf("Auto-switched to %s (%.0f%% used). %s",
-		target.Email, bestScore, switchHint)
+	m.lastAutoSwitch, m.lastActive = time.Now(), to.UUID
+	m.state.Notice = fmt.Sprintf("Auto-switched to %s, first in the order. %s", to.Email, switchHint)
 	return true
 }
 

@@ -70,6 +70,7 @@
   .acct.active .dot { background: var(--phosphor); box-shadow: 0 0 6px var(--phosphor); border-color: var(--phosphor); }
   .acct .who { min-width: 0; flex: 1; display: flex; flex-direction: column; }
   .acct .mail { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .acct .rank { color: var(--phosphor-dim); margin-right: 6px; font-variant-numeric: tabular-nums; }
   .acct .sub { color: var(--phosphor-dim); font-size: 10px; font-variant-numeric: tabular-nums; }
   .acct .nums { color: var(--phosphor-dim); font-variant-numeric: tabular-nums; flex: none; align-self: flex-start; }
   .acct .badge { color: var(--warning); font-size: 10px; flex: none; align-self: flex-start; }
@@ -216,7 +217,7 @@ function render() {
     const title = [a.plan, a.orgName].filter(Boolean).join(' — ');
     return `<div class="acct ${a.active ? 'active' : ''} ${codex ? 'codex' : ''}" data-uuid="${esc(a.uuid)}" data-kind="${esc(a.kind || 'claude')}" title="${esc(title)}">
       <span class="dot"></span>
-      <span class="who"><span class="mail">${a.preferred ? '★ ' : ''}${esc(a.email)}</span>${sub ? `<span class="sub">${sub}</span>` : ''}</span>
+      <span class="who"><span class="mail">${a.rank ? `<span class="rank" title="place in the switch order">${a.rank}</span>` : ''}${esc(a.email)}</span>${sub ? `<span class="sub">${sub}</span>` : ''}</span>
       ${right}
       <span class="kill" data-kill="${esc(a.uuid)}" title="Forget this account">×</span>
     </div>`;

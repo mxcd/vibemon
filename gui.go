@@ -131,24 +131,11 @@ func firstString(data any) (string, bool) {
 	return "", false
 }
 
+// setAutoSwitch arms or disarms auto-switch. Arming it hands the choice to the order, so a switch
+// made by hand earlier no longer holds.
 func (m *monitor) setAutoSwitch(on bool) {
 	m.mu.Lock()
-	m.autoSwitch = on
-	p := m.prefs()
-	m.mu.Unlock()
-	if err := savePrefs(p); err != nil {
-		m.notify("could not save preference: " + err.Error())
-		return
-	}
-	m.poll(true)
-}
-
-func (m *monitor) setPreferred(uuid string) {
-	m.mu.Lock()
-	if m.preferred == uuid {
-		uuid = "" // clicking the current preference clears it
-	}
-	m.preferred, m.roamed = uuid, false
+	m.autoSwitch, m.held, m.lastActive = on, "", ""
 	p := m.prefs()
 	m.mu.Unlock()
 	if err := savePrefs(p); err != nil {
@@ -192,8 +179,7 @@ func (m *monitor) switchTo(uuid string) {
 		return
 	}
 	running := claudeSessionsRunning()
-	err = switchTo(v, uuid)
-	m.roamed = false // an explicit choice outranks the preferred-account preference
+	err = switchTo(v, uuid) // the next poll sees a switch it did not make and holds it (autoRotate)
 	unlock()
 	m.mu.Unlock()
 
@@ -375,19 +361,8 @@ func (m *menuBar) buildMenu() *application.Menu {
 	}
 
 	if switchable > 1 {
-		menu.AddCheckbox("Auto-switch when exhausted", m.autoSwitch).
+		menu.AddCheckbox("Auto-switch to the first in the order", m.autoSwitch).
 			OnClick(func(*application.Context) { go m.setAutoSwitch(!m.autoSwitch) })
-		preferred := menu.AddSubmenu("Preferred account")
-		preferred.AddRadio("None", m.preferred == "").
-			OnClick(func(*application.Context) { go m.setPreferred("") })
-		for _, a := range m.state.Accounts {
-			if a.Kind == kindCodex {
-				continue
-			}
-			uuid, email := a.UUID, a.Email
-			preferred.AddRadio(email, uuid == m.preferred).
-				OnClick(func(*application.Context) { go m.setPreferred(uuid) })
-		}
 	}
 	menu.AddSeparator()
 	menu.Add("Settings…").OnClick(func(*application.Context) { m.showSettings() })

@@ -132,7 +132,7 @@ func TestMonitorPrefsKeepsOrdersWrittenBehindItsBack(t *testing.T) {
 		Projects: []projectPolicy{{Path: "/p", Accounts: []string{"a"}}}}); err != nil {
 		t.Fatal(err)
 	}
-	m := &monitor{density: densityFull, autoSwitch: true, preferred: "a"}
+	m := &monitor{density: densityFull, autoSwitch: true}
 	p := m.prefs()
 	if len(p.CodexOrder) != 1 || p.CodexOrder[0] != "codex:x@x.io" {
 		t.Errorf("the codex order written by the CLI was lost: %+v", p.CodexOrder)
@@ -140,7 +140,7 @@ func TestMonitorPrefsKeepsOrdersWrittenBehindItsBack(t *testing.T) {
 	if len(p.Order) != 1 || len(p.Projects) != 1 {
 		t.Errorf("order and projects must survive too: %+v", p)
 	}
-	if p.Density != densityFull || !p.AutoSwitch || p.Preferred != "a" {
+	if p.Density != densityFull || !p.AutoSwitch {
 		t.Errorf("the monitor's own preferences must win: %+v", p)
 	}
 }
