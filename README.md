@@ -171,20 +171,23 @@ strips this base URL from its children, which run under their own account on pur
 limit (a 429 whose `anthropic-ratelimit-unified-status` is `rejected`, the 5-hour, weekly or a
 per-model window), the proxy
 
-1. benches that account in `fleet.json` until the reset the response names (plus two minutes), so
-   `exec`, `pick` and the panel see it too;
+1. benches that account in `fleet.json` until the reset the response names (plus two minutes, and
+   at least a minute ahead), so `exec`, `pick` and the panel see it too;
 2. switches Claude Code to the first account the [order](#account-order-and-the-auto-slot) ranks
    usable: a captured login that does not need re-auth, not benched, not at 100% on any window; a
    parked token about to expire is refreshed first;
-3. sends the refused request again on that account, once, before the session sees anything.
+3. sends the refused request again on that account before the session sees anything. When that one
+   is refused too (a parked account's numbers can be 20 minutes old), it goes back to step 1, each
+   account at most once per request.
 
 This runs whether or not auto-switch is on: a refused account is of no use until its reset. Requests
-refused together cause one switch, not a walk through every account. A 429 without that status (a
-plain throttle) passes through for Claude Code to retry. With no usable account left, the original
-429 goes back and the panel (the journal on Linux, the log under `vibemon proxy`) says why. A login
-vibemon has not captured is never switched away from, because its refresh token exists nowhere
-else. A per-model limit benches the whole account. Request bodies above 32 MiB are not kept for the
-second attempt.
+refused together cause one switch, not a walk through every account: the first moves off the
+account, the rest find it moved and bench it again. A 429 without that status (a plain throttle)
+passes through for Claude Code to retry. With no usable account left, the last 429 goes back and
+the panel (the journal on Linux, the log under `vibemon proxy`) says why. A login vibemon has not
+captured is never switched away from, because its refresh token exists nowhere else. A per-model
+limit benches the whole account, and an account whose per-model window is spent is not switched to,
+whatever model the request asks for. Request bodies above 32 MiB are not kept for a second attempt.
 
 ## Several projects, several accounts: `vibemon exec`
 
@@ -355,8 +358,10 @@ minutes) then moves Claude Code to the first usable account in the default order
 another one: when the active account runs out or is benched, when one listed ahead of it comes back,
 and when its weekly window resets and sends it to the back of the `auto` slot. At most one switch
 per 5 minutes; each costs running sessions their prompt cache. A switch you make by hand (panel,
-tray or `vibemon switch`) holds until that account is no longer usable; turning auto-switch on hands
-the choice back to the order.
+tray or `vibemon switch`) holds until that account is no longer usable, listed in the order or not;
+turning auto-switch on hands the choice back to the order. (Any switch the app did not make counts as
+one by hand, including one by a separate `vibemon proxy`, which only happens when the app's own
+proxy could not take the port.)
 
 The hard case, an account refused mid-session, does not wait for a poll: the auth proxy handles it
 on the spot, auto-switch or not. Only sessions on the auth proxy follow a switch at once; any other
