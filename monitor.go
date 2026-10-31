@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"slices"
 	"sync"
 	"time"
 )
@@ -96,6 +95,9 @@ type monitor struct {
 	// finds another one, a switch was made by hand (panel, tray, vibemon switch), and held keeps
 	// auto-switch off it until it is no longer usable: an explicit choice outranks the order.
 	lastActive, held string
+	// switched wakes the poll loop for a re-poll after the auth proxy moved accounts. nil in a
+	// monitor no loop runs for (tests), where the wake-up is dropped.
+	switched chan struct{}
 	// Per-account "do not call before" state, so one failing account cannot keep hammering the API.
 	backoff map[string]backoffState
 }
@@ -154,7 +156,8 @@ func (m *monitor) prefs() prefs {
 func newMonitor() *monitor {
 	saved := loadPrefs()
 	return &monitor{density: saved.Density, autoSwitch: saved.AutoSwitch,
-		order: saved.Order, codexOrder: saved.CodexOrder, projects: saved.Projects}
+		order: saved.Order, codexOrder: saved.CodexOrder, projects: saved.Projects,
+		switched: make(chan struct{}, 1)}
 }
 
 // run is everything the app does besides showing itself: the dashboard, both auth proxies and the
@@ -175,8 +178,14 @@ func (m *monitor) run() {
 
 func (m *monitor) loop() {
 	m.poll(true)
-	for range time.Tick(activePollInterval) {
-		m.poll(false)
+	tick := time.NewTicker(activePollInterval)
+	for {
+		select {
+		case <-tick.C:
+			m.poll(false)
+		case <-m.switched:
+			m.repoll()
+		}
 	}
 }
 
@@ -206,8 +215,11 @@ func (m *monitor) repoll() {
 // moveOnLimit is what the auth proxy in this process does about a usage limit: moveOffLimit, with
 // the notice in the panel (or the journal) at once and a re-poll after a switch. It runs whatever
 // the auto-switch toggle says: a refused account is of no use to anyone until its reset.
+//
+// m.mu is held across the move, so the next poll cannot mistake the switch for one made by hand.
 func (m *monitor) moveOnLimit(limited proxyCreds, until time.Time, reason string) error {
 	m.mu.Lock()
+	defer m.mu.Unlock() // a panic in here must not leave every poll and every later limit waiting
 	to, notice, err := moveOffLimit(limited, until, reason)
 	if notice != "" {
 		m.state.Notice = notice
@@ -215,10 +227,10 @@ func (m *monitor) moveOnLimit(limited proxyCreds, until time.Time, reason string
 	}
 	if to != nil {
 		m.lastAutoSwitch, m.lastActive = time.Now(), to.UUID
-	}
-	m.mu.Unlock()
-	if to != nil {
-		go m.repoll()
+		select {
+		case m.switched <- struct{}{}: // the loop re-polls
+		default:
+		}
 	}
 	return err
 }
@@ -328,7 +340,18 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 	if err := saveVault(v); err != nil {
 		m.state.Notice = "vault save failed: " + err.Error()
 	}
-	switched = m.autoRotate(active, ranked)
+	// One account judged as the switch pick would, listed in the order or not.
+	usable := func(uuid string) bool {
+		a, ok := v[uuid]
+		if !ok {
+			return false
+		}
+		o := switchPick
+		o.Only = a.Email
+		run, _, _ := rank(v, saved, &fleet, o)
+		return len(run) == 1
+	}
+	switched = m.autoRotate(active, ranked, usable)
 	m.publish()
 	return switched
 }
@@ -337,10 +360,15 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 // while auto-switch is armed. That covers the active account running out or being benched, one
 // listed ahead of it coming back, and its weekly window resetting, which sends it to the back of the
 // auto slot. Nothing else moves the ranking, so this does not switch back and forth. A switch made by
-// hand holds until that account is no longer usable. Caller must hold m.mu.
+// hand holds until that account is no longer usable (usable, the same judgement, whether the order
+// lists the account or not). Caller must hold m.mu.
 //
 // Sessions on the auth proxy follow at once; any other keeps its token until it restarts.
-func (m *monitor) autoRotate(active string, ranked []candidate) bool {
+//
+// ponytail: "made by hand" is every switch this monitor did not make, so a switch by a separate
+// `vibemon proxy` (only when the app's own proxy could not take the port) is held too. Upgrade path:
+// record each switch's origin in fleet.json.
+func (m *monitor) autoRotate(active string, ranked []candidate, usable func(uuid string) bool) bool {
 	if m.lastActive != "" && active != m.lastActive {
 		m.held = active
 	}
@@ -349,14 +377,14 @@ func (m *monitor) autoRotate(active string, ranked []candidate) bool {
 	if !m.autoSwitch || active == "" || time.Since(m.lastAutoSwitch) < autoSwitchCooldown {
 		return false
 	}
+	if m.held == active && usable(active) {
+		return false
+	}
+	m.held = ""
 	if len(ranked) == 0 {
 		m.state.Notice = "No Claude account is usable: each one is benched, spent or needs a login."
 		return false
 	}
-	if m.held == active && slices.ContainsFunc(ranked, func(c candidate) bool { return c.Account.UUID == active }) {
-		return false
-	}
-	m.held = ""
 	to, err := takeOver(m.vault, active, ranked)
 	if err != nil {
 		m.state.Notice = "auto-switch failed: " + err.Error()

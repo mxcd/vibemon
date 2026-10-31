@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -194,10 +195,14 @@ func TestProxyRefusesForeignHost(t *testing.T) {
 	}
 }
 
-// limitedAccounts is an upstream on which tok-a has hit its weekly limit, refused the way the real
-// 429 of 31.10.2026 was, while every other token is answered with the request body it carried.
-func limitedAccounts(t *testing.T, reset time.Time) (http.HandlerFunc, func() []string) {
+// limitedAccounts is an upstream on which the refused tokens (tok-a when none are named) have hit
+// their weekly limit, refused the way the real 429 of 31.10.2026 was, while every other token is
+// answered with the request body it carried.
+func limitedAccounts(t *testing.T, reset time.Time, refused ...string) (http.HandlerFunc, func() []string) {
 	t.Helper()
+	if len(refused) == 0 {
+		refused = []string{"tok-a"}
+	}
 	var mu sync.Mutex
 	var seen []string
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -206,7 +211,7 @@ func limitedAccounts(t *testing.T, reset time.Time) (http.HandlerFunc, func() []
 			mu.Lock()
 			seen = append(seen, tok+":"+string(b))
 			mu.Unlock()
-			if tok == "tok-a" {
+			if slices.Contains(refused, tok) {
 				h := w.Header()
 				h.Set("Anthropic-Ratelimit-Unified-Status", "rejected")
 				h.Set("Anthropic-Ratelimit-Unified-Reset", fmt.Sprint(reset.Unix()))
@@ -225,11 +230,14 @@ func limitedAccounts(t *testing.T, reset time.Time) (http.HandlerFunc, func() []
 		}
 }
 
-// switcher is the active account and a moveOn that moves it to b, counting how often it ran.
+// switcher is the active account and a moveOn that behaves like moveOffLimit: a limit on the active
+// account moves it to the next one in the chain, a limit on one moved off already changes nothing.
 type switcher struct {
 	mu     sync.Mutex
 	active proxyCreds
-	moves  int
+	chain  []proxyCreds // the accounts after the active one, in order
+	calls  int
+	moved  []string // the accounts moved off, in order
 	until  time.Time
 	reason string
 	err    error // what moveOn answers instead of switching
@@ -244,20 +252,27 @@ func (s *switcher) read() (proxyCreds, error) {
 func (s *switcher) moveOn(limited proxyCreds, until time.Time, reason string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.moves++
+	s.calls++
 	s.until, s.reason = until, reason
-	if s.err != nil {
+	switch {
+	case s.err != nil:
 		return s.err
+	case limited.token != s.active.token:
+		return nil // moved off already
+	case len(s.chain) == 0:
+		return errNoClaudeAccount
 	}
-	if limited.uuid != s.active.uuid {
-		return fmt.Errorf("asked to move off %s while %s is active", limited.uuid, s.active.uuid)
-	}
-	s.active = proxyCreds{token: "tok-b", email: "b@x.io", uuid: "b"}
+	s.moved = append(s.moved, limited.uuid)
+	s.active, s.chain = s.chain[0], s.chain[1:]
 	return nil
 }
 
+func account(name string) proxyCreds {
+	return proxyCreds{token: "tok-" + name, email: name + "@x.io", uuid: name}
+}
+
 func onA() *switcher {
-	return &switcher{active: proxyCreds{token: "tok-a", email: "a@x.io", uuid: "a"}}
+	return &switcher{active: account("a"), chain: []proxyCreds{account("b"), account("c")}}
 }
 
 func postMessages(t *testing.T, base, body string) (*http.Response, string) {
@@ -285,16 +300,16 @@ func TestProxyLimitSwitchesAndSendsAgain(t *testing.T) {
 	if want := []string{`tok-a:{"model":"m"}`, `tok-b:{"model":"m"}`}; strings.Join(seen(), " ") != strings.Join(want, " ") {
 		t.Errorf("upstream saw %v, want %v", seen(), want)
 	}
-	if s.moves != 1 || !s.until.Equal(reset.Add(2*time.Minute)) || s.reason != "weekly limit" {
-		t.Errorf("moveOn: %d calls, until %v, reason %q", s.moves, s.until, s.reason)
+	if len(s.moved) != 1 || !s.until.Equal(reset.Add(2*time.Minute)) || s.reason != "weekly limit" {
+		t.Errorf("moveOn: %d calls, until %v, reason %q", s.calls, s.until, s.reason)
 	}
 	if !strings.Contains(logs.String(), "200 as b@x.io (a@x.io: weekly limit, benched until") || !strings.Contains(logs.String(), "sent again") {
 		t.Errorf("log: %q", logs.String())
 	}
 	// The next request goes straight out on b.
 	postMessages(t, base, `{"n":2}`)
-	if last := seen()[len(seen())-1]; last != `tok-b:{"n":2}` || s.moves != 1 {
-		t.Errorf("after the switch: %s, %d moves", last, s.moves)
+	if last := seen()[len(seen())-1]; last != `tok-b:{"n":2}` || len(s.moved) != 1 {
+		t.Errorf("after the switch: %s, moved %v", last, s.moved)
 	}
 }
 
@@ -318,8 +333,8 @@ func TestProxyThrottlePassesThrough(t *testing.T) {
 			if resp.StatusCode != 429 || !strings.Contains(got, "slow down") || resp.Header.Get("Retry-After") != "3" {
 				t.Errorf("the throttle must reach the session as sent: %d %s", resp.StatusCode, got)
 			}
-			if calls != 1 || s.moves != 0 {
-				t.Errorf("upstream calls %d, moves %d: a throttle must not switch or resend", calls, s.moves)
+			if calls != 1 || s.calls != 0 {
+				t.Errorf("upstream calls %d, moveOn calls %d: a throttle must not switch or resend", calls, s.calls)
 			}
 		})
 	}
@@ -339,8 +354,8 @@ func TestProxyLimitWithNoAccountLeftPassesThe429(t *testing.T) {
 		resp.Header.Get("Anthropic-Ratelimit-Unified-Reset") != fmt.Sprint(reset.Unix()) {
 		t.Errorf("the original 429 must reach the session, headers and all: %d %s %v", resp.StatusCode, got, resp.Header)
 	}
-	if len(seen()) != 1 || s.moves != 1 {
-		t.Errorf("upstream %v, moves %d", seen(), s.moves)
+	if len(seen()) != 1 || s.calls != 1 {
+		t.Errorf("upstream %v, moveOn calls %d", seen(), s.calls)
 	}
 	if !strings.Contains(logs.String(), "429 as a@x.io") || !strings.Contains(logs.String(), errNoClaudeAccount.Error()) {
 		t.Errorf("log: %q", logs.String())
@@ -383,9 +398,135 @@ func TestProxyConcurrentLimitsSwitchOnce(t *testing.T) {
 			t.Errorf("status %d, want every request answered on b", st)
 		}
 	}
-	if s.moves != 1 {
-		t.Errorf("moveOn ran %d times, want 1", s.moves)
+	if len(s.moved) != 1 {
+		t.Errorf("switched %d times (%v), want once", len(s.moved), s.moved)
 	}
+}
+
+// The account switched to can be refused too (parked numbers are up to 20 minutes old): the request
+// moves on again, each refused account once, until one answers.
+func TestProxyLimitMovesOnUntilAnAccountAnswers(t *testing.T) {
+	upstream, seen := limitedAccounts(t, time.Now().Add(time.Hour), "tok-a", "tok-b")
+	s := onA()
+	base := proxyTo(t, upstream, s.read, s.moveOn)
+
+	resp, got := postMessages(t, base, `{"m":1}`)
+	if resp.StatusCode != 200 || got != `{"m":1}` {
+		t.Fatalf("the session must get c's answer: %d %s", resp.StatusCode, got)
+	}
+	if want := `tok-a:{"m":1} tok-b:{"m":1} tok-c:{"m":1}`; strings.Join(seen(), " ") != want {
+		t.Errorf("upstream saw %v", seen())
+	}
+	if strings.Join(s.moved, " ") != "a b" {
+		t.Errorf("moved off %v, want a then b", s.moved)
+	}
+
+	// All three refused: three passes, then the last 429 goes back, and nothing loops.
+	upstream, seen = limitedAccounts(t, time.Now().Add(time.Hour), "tok-a", "tok-b", "tok-c")
+	s = onA()
+	base = proxyTo(t, upstream, s.read, s.moveOn)
+	if resp, _ := postMessages(t, base, `{}`); resp.StatusCode != 429 || len(seen()) != 3 || strings.Join(s.moved, " ") != "a b" {
+		t.Errorf("status %d, upstream %v, moved %v", resp.StatusCode, seen(), s.moved)
+	}
+}
+
+// The real path on the sandbox's files: activeCreds, moveOnLimit, switchTo. a and b are both
+// refused; both end up benched and the session gets c's answer.
+func TestProxyLimitOnTheSandboxBenchesEveryRefusedAccount(t *testing.T) {
+	_, _, _, v := switchFixture(t)
+	later := time.Now().Add(24 * time.Hour).UnixMilli()
+	v["uuid-b"].OAuth.ExpiresAt = later
+	v["uuid-c"] = &Account{UUID: "uuid-c", Email: "c@x.io", OAuth: OAuth{AccessToken: "C-ACCESS", ExpiresAt: later},
+		OAuthAccount: json.RawMessage(`{"accountUuid":"uuid-c","emailAddress":"c@x.io"}`)}
+	if err := saveVault(v); err != nil {
+		t.Fatal(err)
+	}
+	if err := savePrefs(prefs{Order: []string{"uuid-a", "uuid-b", "uuid-c"}}); err != nil {
+		t.Fatal(err)
+	}
+	upstream, seen := limitedAccounts(t, time.Now().Add(5*time.Hour), "OLD-ACCESS", "B-ACCESS")
+	base := proxyTo(t, upstream, activeCreds, moveOnLimit)
+
+	resp, got := postMessages(t, base, `{"m":1}`)
+	if resp.StatusCode != 200 || got != `{"m":1}` || len(seen()) != 3 {
+		t.Fatalf("status %d %s, upstream %v", resp.StatusCode, got, seen())
+	}
+	st := readFleet()
+	for _, k := range []string{"uuid-a", "uuid-b"} {
+		if _, ok := st.benched(k); !ok {
+			t.Errorf("%s must be benched", k)
+		}
+	}
+	if c, _ := activeCreds(); c.token != "C-ACCESS" {
+		t.Errorf("Claude Code must end on c: %+v", c)
+	}
+}
+
+// switchDuringRead is a store whose next read of Claude Code's credentials is followed at once by
+// during, a switch landing between that read and the read of ~/.claude.json after it.
+type switchDuringRead struct {
+	secretStore
+	during func()
+}
+
+func (s *switchDuringRead) read(service string) (string, error) {
+	out, err := s.secretStore.read(service)
+	if f := s.during; service == ccService && f != nil {
+		s.during = nil
+		f()
+	}
+	return out, err
+}
+
+// A read that straddles a switch from a to b must not pair a's token with b's identity: a's limit
+// would then bench b, for as long as a week.
+func TestActiveCredsNeverMixesTwoAccounts(t *testing.T) {
+	_, _, _, v := switchFixture(t)
+	old := secrets
+	secrets = &switchDuringRead{secretStore: old, during: func() {
+		if err := switchTo(v, "uuid-b"); err != nil {
+			t.Error(err)
+		}
+	}}
+	t.Cleanup(func() { secrets = old })
+
+	c, err := activeCreds()
+	if err != nil || c.token != "B-ACCESS" || c.uuid != "uuid-b" {
+		t.Errorf("want b's token with b's identity, got %+v, %v", c, err)
+	}
+}
+
+// The monitor's side of a limit: the notice, the switch remembered as its own, a re-poll asked for,
+// and m.mu free afterwards whatever happened.
+func TestMonitorMoveOnLimit(t *testing.T) {
+	_, _, _, v := switchFixture(t)
+	v["uuid-b"].OAuth.ExpiresAt = time.Now().Add(24 * time.Hour).UnixMilli()
+	if err := saveVault(v); err != nil {
+		t.Fatal(err)
+	}
+	m := &monitor{switched: make(chan struct{}, 1)}
+	limited := proxyCreds{token: "OLD-ACCESS", email: "a@x.io", uuid: "uuid-a"}
+
+	if err := m.moveOnLimit(limited, time.Now().Add(-time.Hour), "weekly limit"); err != nil {
+		t.Fatal(err)
+	}
+	if !m.mu.TryLock() {
+		t.Fatal("m.mu is still held")
+	}
+	m.mu.Unlock()
+	if m.lastActive != "uuid-b" || !strings.Contains(m.state.Notice, "switched to b@x.io") || len(m.switched) != 1 {
+		t.Errorf("lastActive %q, notice %q, re-poll asked %d", m.lastActive, m.state.Notice, len(m.switched))
+	}
+
+	// b is refused too and nothing is left: an error, a notice, and the lock free again.
+	err := m.moveOnLimit(proxyCreds{token: "B-ACCESS", email: "b@x.io", uuid: "uuid-b"}, time.Now().Add(time.Hour), "5h limit")
+	if !errors.Is(err, errNoClaudeAccount) || !strings.Contains(m.state.Notice, "b@x.io hit its 5h limit") {
+		t.Errorf("err %v, notice %q", err, m.state.Notice)
+	}
+	if !m.mu.TryLock() {
+		t.Fatal("m.mu is still held after a failed move")
+	}
+	m.mu.Unlock()
 }
 
 // fakeTokens answers parked-account refreshes: B-REFRESH gets a fresh pair, anything else is a dead
@@ -479,6 +620,31 @@ func TestMoveOffLimitSwitchesToTheFirstUsable(t *testing.T) {
 	}
 	if c, _ := activeCreds(); c.token != "B-FRESH" {
 		t.Errorf("a failed move must leave Claude Code as it was: %+v", c)
+	}
+}
+
+// A refusal naming a reset already past (clock skew, or the window closed while the request was in
+// flight) still benches the account into the future and moves off it; it once left the refused
+// account first in the order, and the switch dereferenced a nil account.
+func TestMoveOffLimitWithAResetAlreadyPast(t *testing.T) {
+	_, _, _, v := switchFixture(t)
+	v["uuid-b"].OAuth.ExpiresAt = time.Now().Add(24 * time.Hour).UnixMilli()
+	if err := saveVault(v); err != nil {
+		t.Fatal(err)
+	}
+	if err := savePrefs(prefs{Order: []string{"uuid-a", "uuid-b"}}); err != nil {
+		t.Fatal(err)
+	}
+	until := time.Now().Add(-time.Minute)
+	to, _, err := moveOffLimit(proxyCreds{token: "OLD-ACCESS", email: "a@x.io", uuid: "uuid-a"}, until, "weekly limit")
+	if err != nil || to == nil || to.UUID != "uuid-b" {
+		t.Fatalf("want a switch to b, got %v, %v", to, err)
+	}
+	if b, ok := readFleet().Bench["uuid-a"]; !ok || !b.Until.After(time.Now()) {
+		t.Errorf("a's bench must end in the future: %+v", b)
+	}
+	if got := limitBench(until.Unix(), &http.Response{Header: http.Header{}}, time.Now()); !got.After(time.Now()) {
+		t.Errorf("limitBench of a past reset = %v, want a time ahead", got)
 	}
 }
 

@@ -25,45 +25,52 @@ func TestAutoRotateFollowsTheOrderAndHoldsAManualSwitch(t *testing.T) {
 		c, _ := activeCreds()
 		return c.uuid
 	}
+	ok := map[string]bool{"uuid-a": true, "uuid-b": true}
+	usable := func(k string) bool { return ok[k] }
 	m := &monitor{vault: v}
 
-	if m.autoRotate("uuid-a", order("uuid-b", "uuid-a")) || active() != "uuid-a" {
+	if m.autoRotate("uuid-a", order("uuid-b", "uuid-a"), usable) || active() != "uuid-a" {
 		t.Fatal("disarmed, it must not switch")
 	}
 	m.autoSwitch = true
-	if m.autoRotate("uuid-a", order("uuid-a", "uuid-b")) || active() != "uuid-a" {
+	if m.autoRotate("uuid-a", order("uuid-a", "uuid-b"), usable) || active() != "uuid-a" {
 		t.Fatal("the active account is first: nothing to do")
 	}
-	if !m.autoRotate("uuid-a", order("uuid-b", "uuid-a")) || active() != "uuid-b" {
+	if !m.autoRotate("uuid-a", order("uuid-b", "uuid-a"), usable) || active() != "uuid-b" {
 		t.Fatalf("b is first and must take over, active is %s", active())
 	}
 	if !strings.Contains(m.state.Notice, "Auto-switched to b@x.io") {
 		t.Errorf("notice: %q", m.state.Notice)
 	}
-	if m.autoRotate("uuid-b", order("uuid-a", "uuid-b")) || active() != "uuid-b" {
+	if m.autoRotate("uuid-b", order("uuid-a", "uuid-b"), usable) || active() != "uuid-b" {
 		t.Fatal("inside the cooldown nothing switches")
 	}
 
 	// By hand back to a (the next poll sees a, which it did not make active): a holds while it is
-	// usable, even though b ranks first, and is left once it is not.
+	// usable, even though b ranks first and even when the order does not list a, and is left once
+	// it is not usable.
 	m.lastAutoSwitch = time.Time{}
 	if err := switchTo(v, "uuid-a"); err != nil {
 		t.Fatal(err)
 	}
-	if m.autoRotate("uuid-a", order("uuid-b", "uuid-a")) || active() != "uuid-a" {
+	if m.autoRotate("uuid-a", order("uuid-b", "uuid-a"), usable) || active() != "uuid-a" {
 		t.Fatal("a switch made by hand must hold while its account is usable")
 	}
-	if !m.autoRotate("uuid-a", order("uuid-b")) || active() != "uuid-b" {
-		t.Fatalf("a dropped out of the order, b must take over, active is %s", active())
+	if m.autoRotate("uuid-a", order("uuid-b"), usable) || active() != "uuid-a" {
+		t.Fatal("a usable account held by hand must hold although the order does not list it")
+	}
+	ok["uuid-a"] = false
+	if !m.autoRotate("uuid-a", order("uuid-b"), usable) || active() != "uuid-b" {
+		t.Fatalf("a is no longer usable, b must take over, active is %s", active())
 	}
 
 	// Nothing usable: say so, switch nothing. An account vibemon has not captured is never left.
 	m.lastAutoSwitch = time.Time{}
-	if m.autoRotate("uuid-b", nil) || !strings.Contains(m.state.Notice, "No Claude account is usable") {
+	if m.autoRotate("uuid-b", nil, usable) || !strings.Contains(m.state.Notice, "No Claude account is usable") {
 		t.Errorf("no account: notice %q", m.state.Notice)
 	}
 	m.lastActive = ""
-	if m.autoRotate("", order("uuid-a")) || active() != "uuid-b" {
+	if m.autoRotate("", order("uuid-a"), usable) || active() != "uuid-b" {
 		t.Error("an uncaptured login must never be switched away from")
 	}
 }

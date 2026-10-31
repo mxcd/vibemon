@@ -13,7 +13,9 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -49,19 +51,36 @@ type proxyCreds struct {
 // activeCreds reads the token Claude Code is logged in with. Read-only (rule 3): an expired token
 // goes out as it is, upstream answers 401, the session refreshes it and writes the keychain, and the
 // cache drops it on that same 401.
+//
+// A switch writes the keychain first and patches ~/.claude.json, which names the token's account,
+// second, and nothing here takes its lock. So the identity is read before and after the token: when
+// both agree, the token is at least as new as the identity, and a read that straddled a switch
+// (token of the old account, identity of the new one, which would bench the new account for the old
+// one's limit) is read again.
 func activeCreds() (proxyCreds, error) {
-	o, err := ccOAuth()
-	if err != nil {
-		return proxyCreds{}, err
+	for range 3 {
+		before := claudeIdentity()
+		o, err := ccOAuth()
+		if err != nil {
+			return proxyCreds{}, err
+		}
+		if id := claudeIdentity(); id == before {
+			return proxyCreds{token: o.AccessToken, email: id.Email, uuid: id.UUID}, nil
+		}
 	}
-	// A switch patches ~/.claude.json alongside the keychain, so it names the token's account.
+	return proxyCreds{}, errors.New("Claude Code's account changed during every read")
+}
+
+type identity struct {
+	Email string `json:"emailAddress"`
+	UUID  string `json:"accountUuid"`
+}
+
+func claudeIdentity() identity {
+	var id identity
 	_, raw := readClaudeJSONIdentity()
-	var id struct {
-		Email string `json:"emailAddress"`
-		UUID  string `json:"accountUuid"`
-	}
 	_ = json.Unmarshal(raw, &id)
-	return proxyCreds{token: o.AccessToken, email: id.Email, uuid: id.UUID}, nil
+	return id
 }
 
 // same reports whether two reads name the same account. Without ~/.claude.json to say which one,
@@ -71,6 +90,14 @@ func (c proxyCreds) same(o proxyCreds) bool {
 		return c.uuid == o.uuid
 	}
 	return c.token == o.token
+}
+
+// key names the account for one request's list of accounts already tried.
+func (c proxyCreds) key() string {
+	if c.uuid != "" {
+		return c.uuid
+	}
+	return c.token
 }
 
 type tokenCache struct {
@@ -138,10 +165,12 @@ func newAuthProxy(upstream *url.URL, read func() (proxyCreds, error), moveOn mov
 	})
 }
 
-// RoundTrip sends one request with the active account's token and, when upstream refuses that
-// account for a usage limit, once more on the account that replaces it. The decision is made on the
-// status line, before the response goes back to the ReverseProxy, so nothing has reached the session
-// yet. When the keychain read fails, the client's own credentials go out and nothing is retried.
+// RoundTrip sends one request with the active account's token and, each time upstream refuses that
+// account for a usage limit, again on the account that replaces it, until one answers or none is
+// left. Every pass benches one account and an account refused once is not tried again, so there are
+// at most as many passes as accounts. The decision is made on the status line, before the response
+// goes back to the ReverseProxy, so nothing has reached the session yet. When the keychain read
+// fails, the client's own credentials go out and nothing is retried.
 func (p *authProxy) RoundTrip(req *http.Request) (*http.Response, error) {
 	body, replay, err := keepBody(req)
 	if err != nil {
@@ -153,20 +182,32 @@ func (p *authProxy) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	note := ""
-	if readErr == nil {
-		if until, reason, limited := claudeLimit(resp, time.Now()); limited {
-			note = fmt.Sprintf("%s: %s, benched until %s", c.email, reason, until.Local().Format("02.01. 15:04"))
-			next, err := p.afterLimit(c, until, reason)
-			var again string
-			var sent bool
-			resp, again, sent = sendAgain(resp, replay, err, func() (*http.Response, error) { return p.send(req, body, replay, next) })
-			if sent {
-				c = next
+	refused := map[string]bool{}
+	for readErr == nil {
+		until, reason, limited := claudeLimit(resp, time.Now())
+		if !limited {
+			if resp.StatusCode == http.StatusUnauthorized {
+				p.cache.invalidate()
 			}
-			note = " (" + note + again + ")"
-		} else if resp.StatusCode == http.StatusUnauthorized {
-			p.cache.invalidate()
+			break
 		}
+		refused[c.key()] = true
+		note += fmt.Sprintf("; %s: %s, benched until %s", c.email, reason, until.Local().Format("02.01. 15:04"))
+		next, err := p.afterLimit(c, until, reason)
+		if err == nil && refused[next.key()] {
+			err = fmt.Errorf("%s was refused already", next.email)
+		}
+		var again string
+		var sent bool
+		resp, again, sent = sendAgain(resp, replay, err, func() (*http.Response, error) { return p.send(req, body, replay, next) })
+		note += again
+		if !sent {
+			break
+		}
+		c = next
+	}
+	if note != "" {
+		note = " (" + strings.TrimPrefix(note, "; ") + ")"
 	}
 	who := "as " + c.email
 	switch {
@@ -190,16 +231,13 @@ func (p *authProxy) send(req *http.Request, body []byte, replay bool, c proxyCre
 }
 
 // afterLimit returns the account to send again with, now that limited was refused. Requests refused
-// together queue here: the first moves off the account, and the rest find it moved already and only
-// pick up the new one, so a burst costs one switch, not a walk through every account.
+// together queue here, one at a time. moveOn decides under the vault lock, by the refused token,
+// whether limited is still Claude Code's account: the first request moves off it, the rest find it
+// moved already and only bench it again, so a burst costs one switch, not a walk through every
+// account.
 func (p *authProxy) afterLimit(limited proxyCreds, until time.Time, reason string) (proxyCreds, error) {
 	p.moving.Lock()
 	defer p.moving.Unlock()
-	p.cache.invalidate()
-	cur, err := p.cache.get()
-	if err != nil || !cur.same(limited) {
-		return cur, err
-	}
 	if p.moveOn == nil {
 		return proxyCreds{}, errNoClaudeAccount
 	}
@@ -207,7 +245,8 @@ func (p *authProxy) afterLimit(limited proxyCreds, until time.Time, reason strin
 		return proxyCreds{}, err
 	}
 	p.cache.invalidate()
-	if cur, err = p.cache.get(); err == nil && cur.same(limited) {
+	cur, err := p.cache.get()
+	if err == nil && cur.same(limited) {
 		err = errors.New("the switch did not reach Claude Code's credentials")
 	}
 	return cur, err
@@ -244,33 +283,57 @@ func limitName(claim string) string {
 	return claim + " limit"
 }
 
-// moveOffLimit benches the active Claude account, which upstream has just refused as limited, and
-// makes the first account the order ranks usable the active one (switchPick, takeOver: rules 1 to 3
-// hold through switchTo). It does nothing when another switch has already moved off limited, and
-// refuses to leave a login the vault does not hold, whose refresh token would be lost. notice says
-// what happened, for the panel or the log; to is nil when nothing was switched here.
+// moveOffLimit benches the Claude account upstream has just refused for a limit (limited, the
+// credentials the request went out with) and, when it is still Claude Code's account, makes the
+// first account the order ranks usable the active one (switchPick, takeOver: rules 1 to 3 hold
+// through switchTo). It refuses to leave a login the vault does not hold, whose refresh token would
+// be lost. notice says what happened, for the panel or the log; to is nil when nothing was switched.
+//
+// Which account was refused is decided here, under the vault lock every switch holds, so the
+// keychain and ~/.claude.json agree: Claude Code's current token, else the vault account holding
+// that token (switchTo re-captured it when it moved off), else the account limited names. Only the
+// first is still active; the others were moved off already and are benched all the same, so the
+// order does not offer them again before the next poll shows them spent.
 func moveOffLimit(limited proxyCreds, until time.Time, reason string) (to *Account, notice string, err error) {
+	until = benchFloor(until, time.Now())
 	unlock := lockVault()
 	defer unlock()
 	v, err := loadVault()
 	if err != nil {
 		return nil, "", err
 	}
+	cc, err := ccOAuth()
+	if err != nil {
+		return nil, "", err
+	}
 	active := activeUUID(v)
+	refused := limited.uuid
+	for k, a := range v {
+		if a.OAuth.AccessToken == limited.token {
+			refused = k
+		}
+	}
 	switch {
+	case limited.token != cc.AccessToken && (refused == "" || refused != active):
+		if v[refused] != nil {
+			benchAccount(refused, until, reason)
+		}
+		return nil, "", nil
 	case active == "":
 		err = errors.New("the active login is not captured (vibemon capture), switching away would lose it")
 		return nil, fmt.Sprintf("%s hit its %s: %v.", limited.email, reason, err), err
-	case limited.uuid != "" && active != limited.uuid:
-		return nil, "", nil
 	}
 	from := v[active]
 	benchAccount(active, until, reason)
-	st := readFleet()
-	st.Bench[active] = benchEntry{Until: until, Reason: reason} // even when the ledger write failed
-	run, _, _ := rank(v, loadPrefs(), &st, switchPick)
 	head := fmt.Sprintf("%s hit its %s (benched until %s)", from.Email, reason, until.Local().Format("02.01. 15:04"))
-	if to, err = takeOver(v, active, run); err != nil {
+	st := readFleet()
+	ranked, _, _ := rank(v, loadPrefs(), &st, switchPick)
+	// The refused account never takes over from itself, whatever the ledger write did.
+	run := slices.DeleteFunc(ranked, func(c candidate) bool { return c.Account.UUID == active })
+	if to, err = takeOver(v, active, run); err == nil && to == nil {
+		err = errNoClaudeAccount
+	}
+	if err != nil {
 		return nil, fmt.Sprintf("%s and could not be switched away from: %v.", head, err), err
 	}
 	return to, fmt.Sprintf("%s: switched to %s. %s", head, to.Email, switchHint), nil
@@ -369,13 +432,27 @@ func sendAgain(first *http.Response, replay bool, err error, send func() (*http.
 }
 
 // limitBench is when an account a usage limit refused may be tried again: the reset upstream names
-// (unix seconds) plus exec's two minutes of slack for clock skew, else Retry-After, else exec's hour.
+// (unix seconds) plus exec's two minutes of slack for clock skew, else Retry-After, else exec's hour,
+// and never sooner than benchFloor.
 func limitBench(reset int64, resp *http.Response, now time.Time) time.Time {
 	switch ra := retryAfter(resp); {
 	case reset > 0:
-		return time.Unix(reset, 0).Add(2 * time.Minute)
+		return benchFloor(time.Unix(reset, 0).Add(2*time.Minute), now)
 	case ra > 0:
-		return now.Add(ra)
+		return benchFloor(now.Add(ra), now)
 	}
 	return now.Add(time.Hour)
+}
+
+// minLimitBench is the shortest bench a usage limit gets.
+const minLimitBench = time.Minute
+
+// benchFloor keeps a bench in the future. A reset already past (clock skew, or a window that closed
+// while the request was in flight) would make a bench that is over before it is written, and leave
+// an account that was refused just now first in the order.
+func benchFloor(until, now time.Time) time.Time {
+	if floor := now.Add(minLimitBench); until.Before(floor) {
+		return floor
+	}
+	return until
 }

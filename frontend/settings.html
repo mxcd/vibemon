@@ -140,7 +140,7 @@ function renderOrderList(container, list, onChange, kind) {
     const label = key === AUTO ? 'AUTO <span class="dim">(soonest reset first)</span>'
       : esc(a.email) + (a.kind === 'codex' ? ' <span class="dim">(codex)</span>' : (a.hasToken ? '' : ' <span class="dim">(no token)</span>'));
     return `<li class="${type}" data-key="${esc(key)}" ${movable ? 'draggable="true"' : ''}>
-      <input type="checkbox" ${movable ? 'checked' : ''} title="${type === 'held' ? 'list it on its own' : ''}">
+      <input type="checkbox" ${movable ? 'checked' : ''} title="${type === 'held' ? 'list it on its own, right before AUTO' : ''}">
       <span class="n">${type === 'entry' || type === 'held' ? ++n : ''}</span>
       <span class="mail">${type === 'held' ? '↳ ' : ''}${label}</span>
       <button class="mini" data-move="-1" ${movable && i > 0 ? '' : 'disabled'}>↑</button>
@@ -158,7 +158,10 @@ function renderOrderList(container, list, onChange, kind) {
     const key = li.dataset.key;
     li.querySelector('input').onchange = e => {
       const next = list.filter(k => k !== key);
-      if (e.target.checked) next.push(key);
+      // An account the slot holds keeps its place when listed on its own: right before the slot,
+      // not at the end among the reserves.
+      if (e.target.checked && li.classList.contains('held')) next.splice(next.indexOf(AUTO), 0, key);
+      else if (e.target.checked) next.push(key);
       onChange(next);
     };
     li.querySelectorAll('[data-move]').forEach(b => b.onclick = () => move(key, list.indexOf(key) + Number(b.dataset.move)));

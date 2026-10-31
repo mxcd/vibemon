@@ -46,6 +46,11 @@ func (o OAuth) expiresSoon() bool {
 	return time.UnixMilli(o.ExpiresAt).Before(time.Now().Add(5 * time.Minute))
 }
 
+// expired: past its expiry, or of unknown expiry.
+func (o OAuth) expired() bool {
+	return o.ExpiresAt == 0 || !time.UnixMilli(o.ExpiresAt).After(time.Now())
+}
+
 // Account is one stored identity: a Claude login or a ChatGPT (Codex) one.
 type Account struct {
 	UUID     string `json:"uuid"`
@@ -569,14 +574,16 @@ var errNoClaudeAccount = errors.New("no other Claude account is usable")
 // takeOver makes the first of cands Claude Code's account, cands being a switch pick in order, and
 // from the active account. It stops at from, which nothing after it outranks, and returns nil then.
 // A parked token about to expire is refreshed before it goes in, so the first request on it does not
-// bounce off a 401; one whose login is dead is passed over.
+// bounce off a 401; one whose login is dead is passed over. A refresh that fails for any other reason
+// (a throttle, the network) says nothing about the login (rule 4): a token that has not expired yet
+// goes in as it is, and Claude Code refreshes it once it is the active one.
 func takeOver(v Vault, from string, cands []candidate) (*Account, error) {
 	for _, c := range cands {
 		a := c.Account
 		if a.UUID == from {
 			return nil, nil
 		}
-		if err := refreshParked(v, a); err != nil {
+		if err := refreshParked(v, a); err != nil && (errors.Is(err, errNeedsReauth) || a.OAuth.expired()) {
 			log.Printf("vibemon: not switching to %s: %v", a.Email, err)
 			continue
 		}
