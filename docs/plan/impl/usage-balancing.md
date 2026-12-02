@@ -115,7 +115,9 @@ and the last exchange over for `codexIdleRepick`, rather than only the time sinc
 arrived: a reasoning stream that runs for minutes followed by a tool call would otherwise read as a
 gap. `codexPool(current)` takes the sticky key for rank's `Current` and lists the accounts in the
 order of the pass at exec's ceiling, the ones only the uncapped pass admits after them, so the proxy
-and exec agree on the order wherever the auto slot puts the accounts.
+and exec agree on the order wherever the auto slot puts the accounts. The uncapped pass has a budget
+too, `min(+Inf, 100 - reserve)`, so an account at 100% is no longer a last resort even without a
+reserve; upstream would refuse it anyway.
 
 ## Surfaces
 
@@ -157,3 +159,8 @@ rule, not deleted. `just check` green with `-race`.
 6. `feat(codexproxy)`: re-pick by pace after an idle gap, reserve is never last resort
 7. `feat(settings)`: reserve inputs, pace in pick, reserve marker
 8. `docs`: README, CLAUDE.md
+
+As built, the settings page's Codex `AUTO` row and the slot's hint texts landed with commit 4 (the
+page would otherwise have listed Codex accounts under the Claude slot in between), and two small
+commits follow the docs: `pick` prints the pace on skipped rows too, and a shadowed variable in the
+monitor is renamed.
