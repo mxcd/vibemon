@@ -28,8 +28,10 @@ On Linux it runs headless: the same CLI, proxies, usage monitor and dashboard, w
 - **Limits handled in flight.** When an account hits a usage limit on the auth proxy, vibemon benches
   it and moves Claude Code to the next account in your order, and the refused request goes out again
   on that one before the session sees it.
-- **Auto-switch** (optional) keeps Claude Code on the first account in that order, which can drain
-  the accounts whose weekly window resets first (the `auto` slot).
+- **Usage balancing.** The `auto` slot draws on every account at the pace that brings each one to
+  its limit just before the window that binds it resets, keeps a [reserve](#account-order-the-auto-slot-and-reserves) back on
+  the accounts the phone or coworkers use, and auto-switch (optional) keeps Claude Code on the
+  account it ranks first, without following every percent.
 - **Re-auth warnings** when an account's refresh token dies.
 
 ### Dashboard
@@ -121,9 +123,9 @@ export ANTHROPIC_BASE_URL=http://127.0.0.1:6661
 What the menu bar's windows set lives in `~/.config/vibemon/prefs.json` instead, edited by hand:
 `autoSwitch` (restart the unit after changing it), `order`, `codexOrder` and `projects`
 (`[{"path": "~/github.com/org/repo", "accounts": [...]}]`, read on every poll). Accounts are named by
-their vault key, which `jq 'map_values(.email)' ~/.config/vibemon/vault.json` lists, and a Claude
-list may hold `"auto"` (see [Account order](#account-order-and-the-auto-slot)). Headless tokens go in
-with `vibemon add-token`.
+their vault key, which `jq 'map_values(.email)' ~/.config/vibemon/vault.json` lists, and a list may
+hold `"auto"` (see [Account order](#account-order-the-auto-slot-and-reserves)). Reserves are set with `vibemon reserve`,
+headless tokens with `vibemon add-token`.
 
 ## Getting your accounts in
 
@@ -142,6 +144,7 @@ vibemon switch you@example.com
 vibemon usage                   # usage for every stored account
 vibemon remove you@example.com  # forget an account
 vibemon token you@example.com   # print the account's headless token, for scripts
+vibemon reserve you@example.com 30   # keep 30% of every window for the phone (see Reserves)
 ```
 
 **Restart Claude Code after a switch**, unless it runs through the auth proxy below. Running
@@ -173,9 +176,9 @@ per-model window), the proxy
 
 1. benches that account in `fleet.json` until the reset the response names (plus two minutes, and
    at least a minute ahead), so `exec`, `pick` and the panel see it too;
-2. switches Claude Code to the first account the [order](#account-order-and-the-auto-slot) ranks
-   usable: a captured login that does not need re-auth, not benched, not at 100% on any window; a
-   parked token about to expire is refreshed first;
+2. switches Claude Code to the first account the [order](#account-order-the-auto-slot-and-reserves) ranks
+   usable: a captured login that does not need re-auth, not benched, not at 100% or past its reserve
+   on any window; a parked token about to expire is refreshed first;
 3. sends the refused request again on that account before the session sees anything. When that one
    is refused too (a parked account's numbers can be 20 minutes old), it goes back to step 1, each
    account at most once per request.
@@ -208,9 +211,10 @@ vibemon pick                          # which account would run here, and why th
 Which accounts a project may use, and in which order, is set on the **Settings** page (tray menu
 or the panel's Settings button): a default order, plus one ordered list per project path. The
 longest matching path wins, so git worktrees under a project inherit its accounts. Order is
-priority, not a pool: exec takes the first account that is neither benched by a limit nor over the
-usage ceiling (90%, `--ceiling`), and moves down the list only when that one is out. A list may hold
-the `auto` slot, below.
+priority: exec takes the first account that is neither benched by a limit nor over the usage ceiling
+(90%, `--ceiling`, lower where the account keeps a reserve), and moves down the list only when that
+one is out. Where a list holds the [`auto` slot](#account-order-the-auto-slot-and-reserves), the accounts it stands
+for are balanced instead, and an empty default list is that slot alone.
 
 Headless (`-p`) runs get the runner logic that a 27-hour multi-agent build once had to reinvent in
 bash:
@@ -269,9 +273,10 @@ headroom rather than resuming anything; `--model` and `--session` are refused wi
 (codex takes `-m` in its own argv). The child gets `CODEX_HOME` and loses any inherited
 `CODEX_HOME` and `OPENAI_API_KEY`, which would bill the API instead of the plan.
 
-Order is set per kind on the **Settings** page, next to the Claude one; `vibemon codex add` appends
-a new account to the end of the Codex list, so the order you add them in is the order they fill up
-in. `~/.codex` stays your own interactive login: vibemon never moves, links or registers it.
+Order is set per kind on the **Settings** page, next to the Claude one. As there, an empty Codex
+list is the `auto` slot, every account balanced; `vibemon codex add` appends a new account only to a
+list that names its accounts without the slot. `~/.codex` stays your own interactive login: vibemon
+never moves, links or registers it.
 
 ### Your own codex on the pooled accounts: the Codex proxy
 
@@ -295,8 +300,13 @@ that file, and the `vibemon exec` runs in it would then leave through the proxy 
 their own account.
 
 Every request leaves with a pooled account's access token and `ChatGPT-Account-Id`, picked in the
-Codex order exec uses (benched and logged-out accounts skipped, spent ones only when nothing else
-is left). The account is sticky, so a session keeps its prompt cache, until it fails:
+Codex order exec uses (benched and logged-out accounts skipped, ones over the 90% ceiling only when
+nothing else is left, one past its reserve never). The account is sticky while requests keep coming,
+so a conversation keeps its prompt cache and is never moved to balance the usage: whether
+chatgpt.com accepts a conversation's encrypted reasoning under another account is unverified. Only
+after 10 minutes with nothing in flight (a stream counts until it ends) does the next request pick
+again by pace, and even then the sticky account stays unless another is clearly further behind its
+schedule (the margin auto-switch uses). In between, only a failure moves it:
 
 - **A usage limit** (a 429 from upstream) benches the account in `fleet.json` until the reset it
   names, as exec does, and the same request goes out again on the next account before codex sees
@@ -320,45 +330,78 @@ back to your own login.
 them:
 
 ```json
-{"runnable": [{"kind": "codex", "email": "you@example.com", "usage": {"session": {}, "weekly": {}, "extra": []}}],
- "skipped":  [{"kind": "codex", "email": "old@example.com", "reason": "Weekly at 100%", "until": "2026-09-15T19:59:30+02:00"}]}
+{"runnable": [{"kind": "codex", "email": "you@example.com", "usage": {"session": {}, "weekly": {}, "extra": []}, "pace": 1.42}],
+ "skipped":  [{"kind": "codex", "email": "old@example.com", "pace": -0.3, "reason": "Weekly at 100%", "until": "2026-09-15T19:59:30+02:00"}]}
 ```
 
-## Account order and the `auto` slot
+## Account order, the `auto` slot and reserves
 
-One ranking decides which Claude account comes next everywhere: `exec` and `pick` (on headless
+One ranking decides which account comes next everywhere: for Claude `exec` and `pick` (on headless
 tokens, stopping at the 90% ceiling), the auth proxy on a limit and auto-switch (on captured logins,
-draining an account to its limit). The order is the default Claude list on the Settings page, or a
-project's list for `exec` in that project.
+up to the account's limit); for ChatGPT `exec --kind codex` and the Codex proxy. The order is the
+default list of that kind on the Settings page, or a project's list for `exec` in that project.
 
-A list may hold one `auto` entry (the **AUTO** row in Settings):
+A list may hold one `auto` entry (the **AUTO** row in Settings), and an empty default list is that
+entry alone:
 
 - accounts listed **before** it are tried first, in their order;
-- the slot holds **every Claude account the list does not name**, the one whose weekly window
-  resets first ahead, because whatever a window still holds at its reset is lost. A newly captured
-  account lands in it by itself;
-- accounts listed **after** it are reserves, tried last, in their order.
+- the slot holds **every account of the list's kind that the list does not name**, balanced (below).
+  A newly added account lands in it by itself;
+- accounts listed **after** it are tried last, in their order.
 
-```json
-"order": ["auto", "<shared account's uuid>", "<the Claude app's account uuid>"]
+A list without `auto` works as it always did: those accounts in that order, nothing else. A project
+list is one list for both kinds; its `auto` stands for the Claude accounts, and a Codex run in that
+project uses the ChatGPT accounts the list names, else the default Codex order.
+
+**Balancing.** The slot ranks its accounts by *pace*: for a window, how many times its even rate it
+has to be used from now on to reach its budget exactly at the reset, `(headroom / budget) / share of
+the window still ahead`. 1 is on schedule, above 1 behind (quota is about to be lost at the reset),
+below 1 ahead. An account's pace is the lowest over its windows (the session while it has one, the
+week, the per-model window for the model asked for), so an account whose 5-hour window is ahead of
+schedule waits even when its week is behind: an account with a session window is spread over its 5
+hours, an Ultra account, which has none, over its week. The slot takes the highest pace first; as an
+account is used its pace falls and another takes over, and one whose reset is close with quota left
+rises by itself. A window without a reset, or whose reset has passed, counts as fresh (pace 1).
+`vibemon pick` shows every account's pace.
+
+**Reserves.** Some accounts are shared: the Claude app on the phone, coworkers. A reserve keeps a
+share of every window of an account back for them:
+
+```sh
+vibemon reserve phone@example.com 30                # nothing vibemon picks goes past 70%
+vibemon reserve shared@example.com 50 --kind codex
+vibemon reserve                                     # list them; a reserve of 0 removes one
 ```
 
-drains whatever expires first and only then touches the shared account, and the app's account last.
-The slot is ranked by reset time, never by percentage, so the order does not change with every
-request: only when a window resets (that account goes to the back of the slot), or when an account
-is benched or spent and drops out until it is back. A list without `auto` works exactly as before:
-those accounts in that order, nothing else. Settings shows the accounts the slot holds right under
-it, numbered in the order they are tried; the panel and the dashboard number each Claude account by
-its place in the default order.
+or *keep N %* next to the account in either default list in Settings. Nothing vibemon picks (exec,
+both proxies, auto-switch) takes the account past `100 - reserve`, and its pace is measured against
+that budget. Their usage counts as used, so the pool's share shrinks when they use the account and
+grows when they do not, and what they leave over is used before the reset instead of lost. The
+reserve is hard: when every budget is spent nothing runs (exec exits 2, the proxies pass the 429 or
+answer 503). Only an account you switch Claude Code to by hand runs on to its real limit: working on
+a reserve account yourself is what the reserve is for. Listing an account after the slot still makes
+it a last resort on top of that.
+
+**Staying put.** Every switch of the active Claude login costs each running session its prompt
+cache, so the active account stays first in the slot until another one's pace beats its own by more
+than 1.25 times with at least 2 points left on every window, and switches that only balance are at
+least 15 minutes apart ([Auto-switch](#auto-switch)). The Codex proxy keeps its account for as long
+as a conversation runs (above). `exec` and `pick` have no account in use and take the highest pace.
+
+Settings shows the accounts the slot holds right under it, numbered in the order they are tried; the
+panel and the dashboard number each Claude account by its place in the order auto-switch and the
+auth proxy pick from, and mark a reserve on its bars.
 
 ## Auto-switch
 
 Off by default: enable *Auto-switch to the first in the order* in the tray menu. Each poll (every 3
 minutes) then moves Claude Code to the first usable account in the default order whenever it is on
-another one: when the active account runs out or is benched, when one listed ahead of it comes back,
-and when its weekly window resets and sends it to the back of the `auto` slot. At most one switch
-per 5 minutes; each costs running sessions their prompt cache. A switch you make by hand (panel,
-tray or `vibemon switch`) holds until that account is no longer usable, listed in the order or not;
+another one: when the active account runs out, is benched or reaches its reserve, when one listed
+ahead of it comes back, and when another account in the `auto` slot falls clearly further behind its
+schedule ([staying put](#account-order-the-auto-slot-and-reserves)). Leaving an account that cannot go on waits at
+least 5 minutes after the last switch, a switch that only balances 15; each costs running sessions
+their prompt cache. A switch you make by hand (panel, tray or `vibemon switch`) holds until that
+account is no longer usable, listed in the order or not, up to its real limit even past a reserve;
 turning auto-switch on hands the choice back to the order. (Any switch the app did not make counts as
 one by hand, including one by a separate `vibemon proxy`, which only happens when the app's own
 proxy could not take the port.)

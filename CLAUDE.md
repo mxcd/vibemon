@@ -125,16 +125,17 @@ ChatGPT logins are a second account kind and share none of the Claude machinery.
 | `accounts.go` | vault, account kinds, Claude Code state, switch/capture/forget, plan labels |
 | `api.go` | `/api/oauth/usage`, `/api/oauth/profile`, token refresh |
 | `codex.go` | Codex homes, `auth.json` read and refresh, wham usage, the `codex login` wrapper, child env |
-| `monitor.go` | the poll loop, auto-switch (first usable in the order, a switch by hand holds), backoff and the state every view renders |
+| `monitor.go` | the poll loop, auto-switch (first usable in the order with the active account as `Current`, balance switches `balanceDwell` apart, a switch by hand holds up to the real limit), backoff and the state every view renders |
 | `gui.go` | macOS only: systray, panel and settings windows around a monitor |
 | `headless_linux.go` | a bare `vibemon` on Linux: proxies, monitor and dashboard in the foreground |
-| `prefs.go` | prefs.json: display, auto-switch, the account orders and per-project policies; `rankAccounts` expands the `auto` slot (soonest weekly reset first, never by percentage) |
+| `prefs.go` | prefs.json: display, auto-switch, the account orders, reserves and per-project policies; `rankAccounts` expands the `auto` slot (by pace, highest first; `stayPut` keeps the account in use first within `switchMargin`); an empty order is the slot alone |
+| `pace.go` | the one place a limit window is judged: the gating windows, `spentGauge` against the budget (the ceiling, never past the reserve), a window's pace and an account's `standing` |
 | `exec.go` | `vibemon exec`: interactive pass-through or the headless limit-and-resume loop |
-| `fleet.go` | `fleet.json` ledger (turns, benches, usage cache), flock-based locks, account ranking (`rank`, one function for exec, pick, auto-switch and the auth proxy; `switchPick` is the latter two) |
+| `fleet.go` | `fleet.json` ledger (turns, benches, usage cache), flock-based locks, account ranking (`rank`, one function for exec, pick, auto-switch and both proxies: `judgeAll` gives every account its verdict and standing, then the order places them; `switchPick` is auto-switch and the auth proxy, `codexPick` the Codex proxy) |
 | `history.go` | `history.jsonl`: one usage sample per account per poll, feeds the dashboard charts |
 | `web.go` | the dashboard on `127.0.0.1:6660`: columns, rundown charts as server-side SVG, htmx swaps |
 | `proxy.go` | the auth proxy on `127.0.0.1:6661`: every request to Anthropic leaves with the active account's token (read-only, 5 s cache, dropped on a 401); a usage-limit 429 (`anthropic-ratelimit-unified-status: rejected`) benches the account, switches to the first usable one in the order (`moveOffLimit`, one switch per burst, never back to an account the same request was refused on, at most as many passes as accounts) and sends the request again, until an account answers; inside the proxy an account is its token, never its uuid; the replay pieces both proxies share. A switch writes the keychain first and `~/.claude.json` second, and the proxy takes no lock, so a read can tear: `activeCreds` re-reads the identity around the token, which only rules out an old token with a new identity; a new token with the old identity passes, and `moveOffLimit` catches it by deciding under vault.lock, by the refused token, which account was refused. That token decision is load-bearing: do not drop it as redundant with the uuid |
-| `codexproxy.go` | the Codex auth proxy on `127.0.0.1:6662`: codex's model traffic leaves with a pooled ChatGPT account (exec's Codex order, sticky until a limit or a dead login), a limit benches and sends the request again on the next account, WebSockets get 426 |
+| `codexproxy.go` | the Codex auth proxy on `127.0.0.1:6662`: codex's model traffic leaves with a pooled ChatGPT account (exec's Codex order, sticky while requests keep coming; only after `codexIdleRepick` with nothing in flight does the next request pick by pace, so a conversation is never moved for balance), a limit benches and sends the request again on the next account, a reserve is never the last resort, WebSockets get 426 |
 | `limits.go` | limit message classifier and reset-time parser |
 | `icon.go` | macOS only: the CRT tray glyph, drawn in code |
 | `main.go` | CLI subcommands and the app entrypoint |
@@ -146,7 +147,7 @@ State lives in four places: Claude Code's keychain item (its own credentials), `
 (our vault of stored accounts, including headless tokens), and under
 `~/Library/Application Support/vibemon/` (`~/.config/vibemon/` on Linux, where `vault.json` sits
 too; `VIBEMON_STATE` overrides it): `prefs.json` (display,
-auto-switch, exec policies, the dashboard's column selection, never secrets), `fleet.json` (turns,
+auto-switch, exec policies, reserves, the dashboard's column selection, never secrets), `fleet.json` (turns,
 benches, usage cache, written under a flock by every exec and by the monitor) and `history.jsonl`
 (usage samples, appended by every poll, compacted by size to 14 days).
 
@@ -220,13 +221,16 @@ the auth proxy's limit handling against a real limit: the classifier reads the h
 recorded it on 31.10.2026 (status rejected, reset, claim seven_day), but the switch and the resend
 onto the next account have only run against local stand-ins, and so has a per-model or 5h refusal
 (assumed to carry status rejected too); the `auto` slot's tie handling, which assumes the API's
-jitter in a reset time stays sub-second (seen so, not documented);
+jitter in a reset time stays sub-second (seen so, not documented); pace balancing against real usage
+(the 1.25 margin, the 15 minute dwell and the 10 minute Codex idle gap are judgement, not measured;
+a reserve was only ever exercised against cached numbers);
 and the Codex proxy against the real API. Its routing was checked
 with codex 0.163.0 against local stand-ins only (`openai_base_url` sends `/models` and `/responses`
 to the proxy, `chatgpt_base_url` traffic stays on the own login, a 426 moves codex to HTTP for the
 session); unverified are a real 429 body and the retry on the next account, a refresh at
 auth.openai.com, and whether upstream accepts a conversation's encrypted reasoning items under an
-account other than the one that produced them, which every switch mid-session asks of it.
+account other than the one that produced them, which every switch mid-session asks of it (a limit
+does that; balance does not, unless a tool call keeps a conversation silent past the idle gap).
 Linux has only run in a `golang` container (tests, and an offline smoke of the CLI round trip and a
 headless start): unverified are a real `claude auth login` plus `capture` on a Linux box, the systemd
 unit under linger, and when a session off the proxy notices a switched `.credentials.json` (the
