@@ -4,6 +4,7 @@ import (
 	"net/http/httptest"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -17,15 +18,25 @@ func TestMetricsExposition(t *testing.T) {
 	s.metrics.inc("vibemon_proxy_refused_total", "harness", "claude", "reason", "a \"quoted\"\nvalue\\")
 	// Accounts for the gauges: a usable login with cached windows, a dead login, a login whose
 	// refresh was rejected (benched), a Codex key; a live run on the first, one unreported run.
-	v := claudeLogins("a@x.io", "b@x.io", "c@x.io")
+	// Also: a setup-token and a key whose credentials upstream rejected, and an account full on one
+	// model's window only (usable: other models still go there, as pick judges by the model).
+	v := claudeLogins("a@x.io", "b@x.io", "c@x.io", "f@x.io")
 	v["u-b@x.io"].NeedsReauth = true
 	v["codex:key:k"] = &Account{UUID: "codex:key:k", Email: "k", Kind: kindCodex, APIKey: "sk-x"}
+	v["d@x.io"] = &Account{UUID: "d@x.io", Email: "d@x.io", HeadlessToken: "sk-ant-oat-x"}
+	v["key:e"] = &Account{UUID: "key:e", Email: "e", APIKey: "sk-ant-api-x"}
 	if err := saveVault(v); err != nil {
 		t.Fatal(err)
 	}
 	later := time.Now().Add(time.Hour)
 	cacheUsage(map[string]Usage{"u-a@x.io": {Session: Gauge{Percent: 12.5, ResetsAt: &later}, Weekly: Gauge{Percent: 40, ResetsAt: &later}, FetchedAt: time.Now()}})
 	benchAccount("u-c@x.io", time.Now().Add(24*time.Hour), "login rejected: vibemon capture --stdin")
+	benchAccount("d@x.io", time.Now().Add(24*time.Hour), "token rejected: replace with vibemon add-token")
+	benchAccount("key:e", time.Now().Add(24*time.Hour), "key rejected: replace with vibemon add-key")
+	updateFleet(func(st *fleetState) {
+		st.Usage["u-f@x.io"] = Usage{Session: Gauge{Label: "Session"}, Weekly: Gauge{Label: "Weekly", Percent: 10},
+			Scoped: &Gauge{Label: "Fable", Percent: 100, ResetsAt: &later}, FetchedAt: time.Now()}
+	})
 	s.mu.Lock()
 	s.runs[testWorker] = &run{KeyID: claudeKeyID, EndpointID: s.cfg.endpointOf[claudeKeyID], Account: "u-a@x.io",
 		Expires: serveNow.Add(time.Hour).Unix(), FirstAt: serveNow, LastAt: serveNow, Seq: 2, Acked: 1}
@@ -74,6 +85,10 @@ func TestMetricsExposition(t *testing.T) {
 		`vibemon_account_needs_login{harness="claude",account="b@x.io"} 1`,
 		`vibemon_account_needs_login{harness="claude",account="c@x.io"} 1`,
 		`vibemon_account_needs_login{harness="codex",account="k"} 0`,
+		`vibemon_account_needs_login{harness="claude",account="d@x.io"} 1`,
+		`vibemon_account_needs_login{harness="claude",account="e"} 1`,
+		`vibemon_account_usable{harness="claude",account="d@x.io"} 0`,
+		`vibemon_account_usable{harness="claude",account="f@x.io"} 1`,
 		`vibemon_account_window_percent{harness="claude",account="a@x.io",window="session"} 12.5`,
 		`vibemon_account_window_percent{harness="claude",account="a@x.io",window="weekly"} 40`,
 		`vibemon_usage_unreported_runs 1`,
@@ -103,4 +118,27 @@ func TestMetricsExposition(t *testing.T) {
 	if out := w.Body.String(); !strings.Contains(out, "vibemon_holo_grants_age_seconds 5\n") || strings.Contains(out, "c@x.io") {
 		t.Errorf("after a grants read and a removal:\n%s", out)
 	}
+}
+
+// Concurrent scrapes each see every account series: collect resets them before it sets them.
+func TestMetricsConcurrentScrapesAreWhole(t *testing.T) {
+	s, _ := testServe(t)
+	if err := saveVault(claudeLogins("a@x.io", "b@x.io", "c@x.io")); err != nil {
+		t.Fatal(err)
+	}
+	h := s.opsHandler()
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			for range 20 {
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+				if n := strings.Count(w.Body.String(), "vibemon_account_usable{"); n != 3 {
+					t.Errorf("a scrape saw %d of 3 accounts", n)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
 }

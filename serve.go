@@ -276,6 +276,7 @@ type server struct {
 	grantsOK       map[string]bool          // by endpointId: the last grants read answered 200
 	grantsAt       map[string]time.Time     // by endpointId: when a grants read last answered 200
 	started        time.Time                // the grants age counts from here until a first read answers
+	scrapeMu       sync.Mutex               // one /metrics at a time (collect, then render)
 	inflightOf     map[string]*atomic.Int64 // by harness, for the gauge; fixed keys, so read without a lock
 	isolate        map[string]bool          // workers whose batch holo answered 400: sent alone next pass
 	holoOutcome    map[string]string        // by call and endpointId: the last outcome logged
@@ -446,6 +447,10 @@ func (s *server) opsHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
 	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
+		// One scrape at a time: collect resets the account gauges before it sets them, and a
+		// concurrent render would see them half written.
+		s.scrapeMu.Lock()
+		defer s.scrapeMu.Unlock()
 		s.collectGauges()
 		s.metrics.ServeHTTP(w, r)
 	})

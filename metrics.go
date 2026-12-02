@@ -36,8 +36,8 @@ var metricKinds = map[string][2]string{
 	"vibemon_usage_dropped_runs_total":    {"counter", "Run records deleted with totals holo never acknowledged."},
 	"vibemon_proxy_inflight":              {"gauge", "Requests in flight on the public listener, by harness."},
 	"vibemon_runs":                        {"gauge", "Live runs, by harness and account."},
-	"vibemon_account_usable":              {"gauge", "1 when the account can answer a new run now, by harness and account."},
-	"vibemon_account_needs_login":         {"gauge", "1 when the account's login must be made again, by harness and account."},
+	"vibemon_account_usable":              {"gauge", "1 when the account can answer a new run now for some model, by harness and account."},
+	"vibemon_account_needs_login":         {"gauge", "1 when the account's credential must be renewed or replaced, by harness and account."},
 	"vibemon_account_window_percent":      {"gauge", "Utilisation of the account's limit windows, by harness, account and window (session, weekly)."},
 	"vibemon_usage_unreported_runs":       {"gauge", "Runs whose usage totals holo has not acknowledged yet."},
 	"vibemon_holo_grants_age_seconds":     {"gauge", "Seconds since the oldest endpoint's last grants read that answered (since start before the first)."},
@@ -140,10 +140,19 @@ func (s *server) collectGauges() {
 		s.metrics.set("vibemon_proxy_inflight", float64(s.inflightOf[h].Load()), "harness", h)
 	}
 	accounts := []string{"vibemon_runs", "vibemon_account_usable", "vibemon_account_needs_login", "vibemon_account_window_percent"}
+	// The rows come from the ranking that judges every model's window (its reasons, its usage); an
+	// account is usable when a request of some model can have it, as pick judges by the request's
+	// model (package 5): one full per-model window does not make it unusable.
 	views := map[string]rankView{}
+	var byFamily []rankView
 	for _, kind := range []string{kindClaude, kindCodex} {
 		if view, err := s.ranking(kind, ""); err == nil {
 			views[kind] = view
+		}
+	}
+	for _, family := range modelOrder {
+		if view, err := s.ranking(kindClaude, family); err == nil {
+			byFamily = append(byFamily, view)
 		}
 	}
 	s.mu.Lock()
@@ -158,13 +167,17 @@ func (s *server) collectGauges() {
 		c      candidate
 		usable bool
 	}
+	runnable := map[string]bool{}
+	for _, view := range append(byFamily, views[kindClaude], views[kindCodex]) {
+		for _, c := range view.runnable {
+			runnable[c.Account.UUID] = true
+		}
+	}
 	var rows []row
 	for _, view := range views {
-		for _, c := range view.runnable {
-			rows = append(rows, row{c, !now.Before(s.benchedHere[c.Account.UUID]) && !s.overBudgetLocked(c.Account, now)})
-		}
-		for _, c := range view.skipped {
-			rows = append(rows, row{c, false})
+		for _, c := range append(view.runnable, view.skipped...) {
+			a := c.Account
+			rows = append(rows, row{c, runnable[a.UUID] && !now.Before(s.benchedHere[a.UUID]) && !s.overBudgetLocked(a, now)})
 		}
 	}
 	age := time.Duration(0)
@@ -183,8 +196,7 @@ func (s *server) collectGauges() {
 		l := []string{"harness", a.kind(), "account", a.Email}
 		s.metrics.set("vibemon_runs", float64(live[a.UUID]), l...)
 		s.metrics.set("vibemon_account_usable", b2f(r.usable), l...)
-		needsLogin := a.NeedsReauth || a.APIKey == "" && a.unsendable() != "" || strings.Contains(r.c.Reason, "login rejected")
-		s.metrics.set("vibemon_account_needs_login", b2f(needsLogin), l...)
+		s.metrics.set("vibemon_account_needs_login", b2f(needsLogin(a, r.c.Reason)), l...)
 		if u := r.c.Usage; u != nil {
 			s.metrics.set("vibemon_account_window_percent", u.Session.Percent, append(l, "window", "session")...)
 			s.metrics.set("vibemon_account_window_percent", u.Weekly.Percent, append(l, "window", "weekly")...)
@@ -194,6 +206,22 @@ func (s *server) collectGauges() {
 	if len(s.cfg.holos) > 0 {
 		s.metrics.set("vibemon_holo_grants_age_seconds", age.Seconds())
 	}
+}
+
+// needsLogin: the account's credential must be renewed or replaced. A dead login (needsReauth, or
+// none that can send), or a bench for a credential upstream rejected: a login after its forced
+// refresh failed, a setup-token or a key (the reasons of serveproxy.go). A passing refusal benches
+// in this process only and never reaches these reasons.
+func needsLogin(a *Account, reason string) bool {
+	if a.NeedsReauth || a.APIKey == "" && a.unsendable() != "" {
+		return true
+	}
+	for _, dead := range []string{"login rejected", "token rejected: replace", "key rejected"} {
+		if strings.Contains(reason, dead) {
+			return true
+		}
+	}
+	return false
 }
 
 func b2f(b bool) float64 {

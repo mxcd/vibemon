@@ -228,8 +228,12 @@ func TestHoloLoopsGrantsDoNotWaitForUsage(t *testing.T) {
 	}
 	meteredRun(s, workerID(1), claudeKeyID, "claude-opus-5-5", false, 1)
 	ctx, cancel := context.WithCancel(bg)
+	done := make(chan struct{})
+	go func() { s.holoLoops(ctx); close(done) }()
+	// On the way out: stop the loops and wait for them, then free the hung call; the intervals are
+	// restored last (the first defer), when nothing reads them.
+	defer func() { <-done }()
 	defer cancel()
-	go s.holoLoops(ctx)
 	<-inUsage
 	for len(reads) > 0 { // reads before the usage call hung
 		<-reads
