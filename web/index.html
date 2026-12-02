@@ -75,6 +75,7 @@
   .conn[data-state=offline] i { background: var(--critical); }
   .conn-line { display: inline-flex; align-items: center; gap: 6px; }
   .conn-retry { font-size: 13px; color: var(--muted); }
+  .conn-retry:empty { display: none; }
 
   button, header summary {
     background: var(--surface); border: 1px solid var(--border); color: var(--text);
@@ -226,6 +227,10 @@
     td.gauge { min-width: 150px; }
     .sessions th:nth-child(1), .sessions th:nth-child(2) { width: auto; }
     .mascots { grid-template-columns: repeat(var(--cols-narrow, 1), 36px); }
+    /* A menu opens under the header from its left edge, inside the screen, whichever button opened it. */
+    header { position: relative; }
+    header details { position: static; }
+    details .menu { left: 0; right: auto; max-width: 100%; }
     .crew { flex-wrap: wrap; row-gap: 4px; }
     .row { grid-template-columns: 1fr; gap: 6px; }
     .row .who { padding-top: 0; }

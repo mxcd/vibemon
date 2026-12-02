@@ -231,6 +231,10 @@ only live region and changes only with the state; the countdown to the next try 
 outside. An empty session detail says what it would show: no session pinned to an account and none
 passing the proxy (it said "last day", the book holds 30 days and the detail lists the last hour).
 
+Fix round 2, layout at 390 px: the empty retry countdown takes no room (it made the header a pixel
+too wide, so the buttons dropped to a third row), and a menu opens under the header from its left
+edge, so neither menu reaches past the screen; the browser test opens both at 390 px.
+
 Dates and times go through one helper each side: `localTime` with the German layouts in `web.go`,
 `fmtTime` in the page (`HH:mm` today, `dd.MM.yyyy HH:mm` otherwise).
 

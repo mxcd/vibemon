@@ -240,6 +240,18 @@ try {
   await phone.waitForSelector("#conn[data-state=live]", { timeout: 5000 });
   const width = await phone.evaluate(() => document.documentElement.scrollWidth);
   check(width <= 390, `the page fits 390 px (${width})`);
+  const rows = await phone.evaluate(() => {
+    const top = (sel: string) => Math.round(document.querySelector(sel)!.getBoundingClientRect().top);
+    return { conn: top("#conn"), refresh: top("header .tools button") };
+  });
+  check(Math.abs(rows.refresh - rows.conn) < 20, `the header keeps the buttons beside the connection state (${rows.conn}, ${rows.refresh})`);
+  for (const menu of ["columns", "charts"]) {
+    await phone.click(`#menu-${menu}-summary`);
+    const box = await phone.$eval(`#menu-${menu} .menu`, (m: Element) => m.getBoundingClientRect().toJSON());
+    const wide = await phone.evaluate(() => document.documentElement.scrollWidth);
+    check(box.left >= 0 && box.right <= 390 && wide <= 390, `the open ${menu} menu stays on a 390 px screen (${Math.round(box.left)} to ${Math.round(box.right)}, page ${wide})`);
+    await phone.keyboard.press("Escape");
+  }
   const small = await phone.evaluate(() => {
     const out: string[] = [];
     for (const el of document.querySelectorAll("body *")) {
