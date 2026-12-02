@@ -21,7 +21,7 @@ export const appMessages = {
         methods: { login: 'Login (.credentials.json or auth.json)', token: 'Setup-token (claude setup-token)', key: 'API key' },
         credentialHint: 'Pasted once, stored in the server\'s vault, never shown again.',
         remove: 'Remove', removeTitle: 'Remove this account?', removeText: 'vibemon forgets the account and its shares. Its login is not logged out.',
-        reserve: 'Reserve (%)', saveReserve: 'Save', share: 'Share', shareWith: 'Share with', unshare: 'Take back', owned: 'yours', admins: 'admins',
+        reserve: 'Reserve (%)', saveReserve: 'Save', share: 'Share', shareWith: 'Share with', unshare: 'Take back', owned: 'yours', admins: 'admins', ownedBy: 'owner {name}',
         manageable: 'Accounts you manage', order: 'Order', orderHint: 'The order accounts are tried in; auto balances by pace. Admins only.',
         up: 'Move up', down: 'Move down', addAuto: 'Add auto', saveOrder: 'Save order', added: 'Account added.', removed: 'Account removed.', saved: 'Saved.',
       },

@@ -5,10 +5,12 @@ package service
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/mxcd/vibemon/internal/actor"
 	"github.com/mxcd/vibemon/internal/model"
+	"github.com/mxcd/vibemon/internal/repository"
 )
 
 // UnitOfWork runs operation in one transaction, or inside the one ctx carries already (the
@@ -16,6 +18,7 @@ import (
 type UnitOfWork interface {
 	InTransaction(ctx context.Context, operation func(ctx context.Context) error) error
 	AfterCommit(ctx context.Context, work func())
+	WithConnection(ctx context.Context, operation func(ctx context.Context) error) error
 }
 
 // Clock is the time a service records; tests pass a fixed one.
@@ -37,4 +40,47 @@ func acting(ctx context.Context) (actor.Actor, error) {
 		return actor.Actor{}, model.ErrForbidden
 	}
 	return who, nil
+}
+
+// writableBy decides whether the acting user may write a credential into the existing account key:
+// its owner may, an admin may write the admins' own (ownerless) accounts, and nobody writes into an
+// account another user owns, admins included (review round 2, B): an admin is told whose it is.
+func writableBy(ctx context.Context, accounts *repository.AccountRepository, users *repository.UserRepository, who actor.Actor, key string) error {
+	owner, err := accounts.Owner(ctx, key)
+	switch {
+	case errors.Is(err, model.ErrNotFound):
+		if !who.Admin {
+			return model.ErrForbidden // the admins' account
+		}
+		return nil
+	case err != nil:
+		return err
+	case owner.UserID == who.UserID:
+		return nil
+	case !who.Admin:
+		return model.ErrForbidden
+	}
+	name := "another user"
+	if user, err := users.Get(ctx, owner.UserID); err == nil {
+		name = displayOf(user)
+	}
+	return model.Invalid("that account belongs to " + name + ": they remove it first")
+}
+
+// claimFresh makes the user the owner of a key the vault did not hold. An owner row that outlived its
+// account (the vault forgot it outside the dashboard) is dropped with its shares first, so it never
+// decides who owns the next account under that key (review round 2, D).
+func claimFresh(ctx context.Context, accounts *repository.AccountRepository, key, userID string, at time.Time) error {
+	claimed, err := accounts.Claim(ctx, key, userID, at)
+	if err != nil || claimed {
+		return err
+	}
+	if err := accounts.Forget(ctx, key); err != nil {
+		return err
+	}
+	claimed, err = accounts.Claim(ctx, key, userID, at)
+	if err == nil && !claimed {
+		err = errors.New("the account's owner could not be recorded")
+	}
+	return err
 }

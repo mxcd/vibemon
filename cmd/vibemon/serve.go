@@ -120,7 +120,15 @@ func runServe(args []string) error {
 		engine.AdmitKeys(keyAdmission(app.services))
 		followAccessChanges(ctx, app, engine.ForgetUsable)
 		engine.AddReadiness(app.database.Ping)
-		if err := engine.UseHistory(startDatabaseHistory(ctx, app.repositories.history)); err != nil {
+		// The writer has a context of its own: it ends after the engine stopped polling, and the
+		// database closes only once it stored the last samples (review round 2, H).
+		historyContext, stopHistory := context.WithCancel(context.Background())
+		history := startDatabaseHistory(historyContext, app.repositories.history)
+		app.beforeClose = func() {
+			stopHistory()
+			history.Wait()
+		}
+		if err := engine.UseHistory(history); err != nil {
 			engine.Close()
 			return err
 		}
@@ -161,6 +169,8 @@ type application struct {
 	services     *serviceSet
 	repositories *repositorySet
 	done         chan struct{}
+	// beforeClose stops what still writes to the database: the history writer.
+	beforeClose func()
 }
 
 func (a *application) close() {
@@ -170,6 +180,9 @@ func (a *application) close() {
 		log.Printf("vibemon serve: live engine close: %v", err)
 	}
 	<-a.done
+	if a.beforeClose != nil {
+		a.beforeClose()
+	}
 	if err := a.database.Close(); err != nil {
 		log.Printf("vibemon serve: database close: %v", err)
 	}
@@ -316,7 +329,8 @@ func newServices(c *configuration, db *database.Database, repositories *reposito
 	var set serviceSet
 	var failures [5]error
 	set.handovers, failures[4] = service.NewHandoverService(&service.HandoverServiceOptions{Pool: options.Pool,
-		AccountRepository: repositories.accounts, HistoryRepository: repositories.history, AuditRepository: repositories.audit})
+		AccountRepository: repositories.accounts, UserRepository: repositories.users, HistoryRepository: repositories.history,
+		AuditRepository: repositories.audit, UnitOfWork: db})
 	set.users, failures[0] = service.NewUserService(&service.UserServiceOptions{UserRepository: repositories.users,
 		AuditRepository: repositories.audit, UnitOfWork: db, AdminEmails: c.AdminEmails})
 	set.keys, failures[1] = service.NewAPIKeyService(&service.APIKeyServiceOptions{APIKeyRepository: repositories.keys,
@@ -393,6 +407,14 @@ func (h *databaseHistory) Append(samples []model.UsageSample) error {
 		return errors.New("the history writer is behind: samples dropped")
 	}
 }
+
+func (h *databaseHistory) Store(samples []model.UsageSample) error {
+	_, err := h.repository.Append(context.Background(), samples)
+	return err
+}
+
+// Wait returns once the writer stored what was queued and stopped (its context ended).
+func (h *databaseHistory) Wait() { <-h.done }
 
 func (h *databaseHistory) Since(since time.Time) ([]model.UsageSample, error) {
 	return h.repository.Since(context.Background(), since)

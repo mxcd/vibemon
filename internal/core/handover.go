@@ -157,17 +157,19 @@ func (s *Serve) ImportHandover(handover *model.Handover, authorize Admit) (*mode
 		kept := false
 		switch {
 		case a.kind() == kindCodex && a.APIKey == "":
-			kept = newerCodexLogin(a.Email, handover.Accounts[i].CodexAuth)
-			if !kept {
-				if err := writeCodexLogin(a.Email, handover.Accounts[i].CodexAuth); err != nil {
-					return nil, err
-				}
+			// A newer login in the home counts only while the vault holds the account: a home whose
+			// account was removed is no login of anybody's (review round 2, A).
+			if kept, err = fileCodexLogin(a.Email, handover.Accounts[i].CodexAuth, held != nil); err != nil {
+				return nil, err
 			}
 			codexOrder = append(codexOrder, a.UUID)
 		case held != nil && held.OAuth.RefreshToken != "" && !held.NeedsReauth && held.OAuth.ExpiresAt > a.OAuth.ExpiresAt:
 			kept = true
 		}
-		if !kept || held == nil {
+		a.Transfer = handover.Transfer
+		if kept && held != nil {
+			held.Transfer = handover.Transfer
+		} else {
 			if held != nil && a.HeadlessToken == "" {
 				a.HeadlessToken = held.HeadlessToken // a setup-token the server had stays with the account
 			}
@@ -206,15 +208,16 @@ func (s *Serve) ImportHandover(handover *model.Handover, authorize Admit) (*mode
 	return filing, nil
 }
 
-// Holds answers which of the keys the server's vault holds, read from the vault itself.
-func (s *Serve) Holds(keys []string) (map[string]bool, error) {
+// HeldBy answers which of the keys the server's vault holds from the handover transfer: the entries
+// that handover filed or kept and nothing since replaced (review round 2, C).
+func (s *Serve) HeldBy(transfer string, keys []string) (map[string]bool, error) {
 	v, err := loadVault()
 	if err != nil {
 		return nil, err
 	}
 	held := map[string]bool{}
 	for _, key := range keys {
-		if v[key] != nil {
+		if a := v[key]; a != nil && transfer != "" && a.Transfer == transfer {
 			held[key] = true
 		}
 	}
@@ -255,13 +258,36 @@ func checkHandedOver(a *Account, codexAuth []byte) error {
 	return nil
 }
 
-// newerCodexLogin reports whether the home of email holds a login refreshed later than the bundle's:
-// then the bundle's is spent and the home's is kept.
-func newerCodexLogin(email string, incoming []byte) bool {
-	held, err := os.ReadFile(filepath.Join(codexHome(email), "auth.json"))
-	if err != nil {
-		return false
+// fileCodexLogin puts a ChatGPT login into its home on the server, atomically, as codex add
+// --auth-stdin does for an existing home. Under one hold of the home's refresh lock it compares and
+// writes (review round 2, E): when the vault holds the account and the home's login was refreshed
+// later than the bundle's, the bundle's is spent and the home's is kept (kept true).
+func fileCodexLogin(email string, raw []byte, vaultHolds bool) (kept bool, err error) {
+	home := codexHome(email)
+	if isOwnCodexHome(home) {
+		return false, fmt.Errorf("%s is the interactive login (~/.codex) and is never written by vibemon", home)
 	}
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		return false, err
+	}
+	release, err := lockFile(filepath.Join(home, codexRefreshLock))
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	path := filepath.Join(home, "auth.json")
+	if held, err := os.ReadFile(path); vaultHolds && err == nil && refreshedLater(held, raw) {
+		return true, nil
+	}
+	if err := writeFileAtomic(path, raw, 0o600); err != nil {
+		return false, err
+	}
+	linkConfig(home)
+	return false, nil
+}
+
+// refreshedLater reports whether the held auth.json was refreshed after the incoming one.
+func refreshedLater(held, incoming []byte) bool {
 	var heldAuth, incomingAuth struct {
 		LastRefresh time.Time `json:"last_refresh"`
 	}
@@ -269,28 +295,6 @@ func newerCodexLogin(email string, incoming []byte) bool {
 		return false
 	}
 	return heldAuth.LastRefresh.After(incomingAuth.LastRefresh)
-}
-
-// writeCodexLogin puts a ChatGPT login into its home on the server, under the home's refresh lock,
-// atomically, as codex add --auth-stdin does for an existing home.
-func writeCodexLogin(email string, raw []byte) error {
-	home := codexHome(email)
-	if isOwnCodexHome(home) {
-		return fmt.Errorf("%s is the interactive login (~/.codex) and is never written by vibemon", home)
-	}
-	if err := os.MkdirAll(home, 0o700); err != nil {
-		return err
-	}
-	release, err := lockFile(filepath.Join(home, codexRefreshLock))
-	if err != nil {
-		return err
-	}
-	defer release()
-	if err := writeFileAtomic(filepath.Join(home, "auth.json"), raw, 0o600); err != nil {
-		return err
-	}
-	linkConfig(home)
-	return nil
 }
 
 const handoverUsage = "usage: vibemon handover --server <url> [--yes] [<email>...]   (VIBEMON_SERVER_KEY: an API key, scope write)"
@@ -342,6 +346,7 @@ func cmdHandover(args []string) error {
 		fmt.Printf("  %-6s %s\n", account.Entry.kind(), account.Entry.Email)
 	}
 	fmt.Printf("  and %d usage samples of them\n", len(bundle.History))
+	fmt.Println("  no vibemon exec started by a build from before this one may run on them: those take no turn lock")
 	if !*yes && !confirmed("this Mac forgets them once the server confirmed it holds them; go on? [y/N] ") {
 		return errors.New("nothing handed over")
 	}
@@ -565,7 +570,7 @@ func askHeld(base, key string, bundle *handoverBundle) (map[string]bool, error) 
 	for _, account := range bundle.Accounts {
 		keys = append(keys, account.Entry.UUID)
 	}
-	raw, _ := json.Marshal(map[string][]string{"keys": keys})
+	raw, _ := json.Marshal(map[string]any{"transfer": bundle.Transfer, "keys": keys})
 	status, answer, err := postToServer(base+HandoverStatusPath, key, raw)
 	if err != nil {
 		return nil, err

@@ -283,3 +283,18 @@ func TestUsageHistory(t *testing.T) {
 		}
 	})
 }
+
+// Review round 2, L: a login's write never carries a role: an admin's change at the same moment stays.
+func TestRecordLoginLeavesTheRole(t *testing.T) {
+	testdatabase.ForEachDialect(t, func(t *testing.T, db *database.Database) {
+		ctx, r := context.Background(), newRepositories(t, db)
+		bob := newUser(t, r, "bob", model.RoleUser)
+		bob.Role = model.RoleAdmin // what a login read before an admin demoted bob
+		if err := r.users.RecordLogin(ctx, bob); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := r.users.Get(ctx, bob.ID); got.Role != model.RoleUser {
+			t.Fatalf("the login wrote the role: %s", got.Role)
+		}
+	})
+}

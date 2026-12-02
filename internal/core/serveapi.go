@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -266,19 +268,51 @@ func (s *Serve) AddCodexLogin(raw []byte, email string, check Admit) (string, er
 
 // Remove forgets the account, as remove does; a Codex home stays on disk.
 func (s *Serve) Remove(key string) error {
-	unlock := lockVault()
+	unlock, err := vaultLock(true)
+	if err != nil {
+		return fmt.Errorf("vault.lock: %w", err)
+	}
 	defer unlock()
 	v, err := loadVault()
 	if err != nil {
 		return err
 	}
-	if v[key] == nil {
+	a := v[key]
+	if a == nil {
 		return ErrNoAccount
 	}
 	if err := forget(v, key); err != nil {
 		return err
 	}
+	// On the server nobody else uses a pooled ChatGPT login: its auth.json goes with the account, so
+	// no later filing can find it in the home and revive it (review round 2, A). The CLI keeps the
+	// home, where deleting it is the user's logout.
+	if a.kind() == kindCodex && a.APIKey == "" {
+		if err := dropCodexLogin(a.Email); err != nil {
+			return err
+		}
+	}
 	s.changedVault()
+	return nil
+}
+
+// dropCodexLogin deletes a pooled home's auth.json under the home's refresh lock.
+func dropCodexLogin(email string) error {
+	home := codexHome(email)
+	if isOwnCodexHome(home) {
+		return fmt.Errorf("%s is the interactive login (~/.codex) and is never written by vibemon", home)
+	}
+	if _, err := os.Stat(home); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	release, err := lockFile(filepath.Join(home, codexRefreshLock))
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := os.Remove(filepath.Join(home, "auth.json")); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
 	return nil
 }
 

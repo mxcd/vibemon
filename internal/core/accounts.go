@@ -82,6 +82,9 @@ type Account struct {
 	// name): used by vibemon serve only, never by exec, the desktop proxies or auto-switch.
 	APIKey    string  `json:"apiKey,omitempty"`
 	BudgetUSD float64 `json:"budgetUsd,omitempty"` // a spend ceiling per UTC month, 0 for none
+	// Transfer is the handover that filed or kept this entry on a server: a Mac that lost the answer
+	// asks by it, so an entry from an earlier handover never reads as this one's (review round 2, C).
+	Transfer string `json:"transfer,omitempty"`
 }
 
 // unsendable says why vibemon serve cannot send with the account, "" when it can (a key always, a
@@ -529,7 +532,15 @@ func captureFromAs(raw []byte, check Admit) (*Account, error) {
 	if check != nil && o.expired() {
 		return nil, errors.New("that login has expired: log in again and paste the fresh .credentials.json")
 	}
-	unlock := lockVault()
+	var unlock func()
+	if check != nil {
+		// The server's path fails closed: without vault.lock nothing excludes a refresher.
+		if unlock, err = vaultLock(true); err != nil {
+			return nil, fmt.Errorf("vault.lock: %w", err)
+		}
+	} else {
+		unlock = lockVault()
+	}
 	defer unlock()
 	// Identify first while the access token still works, so a failure spends nothing. A refresh ends
 	// the refresh token it used: from then on the new login is kept even when filing fails.
@@ -551,6 +562,15 @@ func captureFromAs(raw []byte, check Admit) (*Account, error) {
 		}
 		if err := admit(check, p.Account.UUID, v[p.Account.UUID] != nil); err != nil {
 			return nil, err
+		}
+		// fileLogin merges every token-only entry of the same email into this account and deletes it:
+		// each of them is written too (review round 2, D).
+		for key, existing := range v {
+			if key != p.Account.UUID && existing.kind() == kindClaude && strings.EqualFold(existing.Email, p.Account.Email) {
+				if err := admit(check, key, true); err != nil {
+					return nil, err
+				}
+			}
 		}
 	}
 	incoming, refreshed := o.RefreshToken, false

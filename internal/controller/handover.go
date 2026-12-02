@@ -77,14 +77,15 @@ func (c *HandoverController) Handle(ginContext *gin.Context) {
 	ginContext.JSON(http.StatusOK, answer)
 }
 
-// Status answers which of the keys the server holds, of those the caller may write.
+// Status answers which of the keys the server holds from the transfer the caller names.
 func (c *HandoverController) Status(ginContext *gin.Context) {
 	if err := authorization.CanWrite()(ginContext.Request.Context()); err != nil {
 		auth.WriteError(ginContext.Writer, err)
 		return
 	}
 	var asked struct {
-		Keys []string `json:"keys"`
+		Transfer string   `json:"transfer"`
+		Keys     []string `json:"keys"`
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(ginContext.Writer, ginContext.Request.Body, 1<<20))
 	decoder.DisallowUnknownFields()
@@ -92,7 +93,7 @@ func (c *HandoverController) Status(ginContext *gin.Context) {
 		writeRefusal(ginContext, livewire.Invalid(map[string]string{"keys": "a list of account keys"}))
 		return
 	}
-	held, err := c.handovers.Holds(ginContext.Request.Context(), asked.Keys)
+	held, err := c.handovers.HeldBy(ginContext.Request.Context(), asked.Transfer, asked.Keys)
 	if err != nil {
 		writeRefusal(ginContext, responseError(err))
 		return

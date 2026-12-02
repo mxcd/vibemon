@@ -157,13 +157,33 @@ type Executor interface {
 	QueryRowContext(ctx context.Context, query string, arguments ...any) *sql.Row
 }
 
-// Executor is the engine's transaction when ctx carries one, else the database, either speaking
-// the dialect's placeholders.
+// Executor is the engine's transaction when ctx carries one, else the connection WithConnection
+// reserved, else the database, each speaking the dialect's placeholders.
 func (d *Database) Executor(ctx context.Context) Executor {
 	if transaction := transactionFrom(ctx); transaction != nil {
 		return transaction.executor
 	}
+	if connection, ok := ctx.Value(connectionKey{}).(*sql.Conn); ok {
+		return d.wrap(connection)
+	}
 	return d.wrap(d.db)
+}
+
+type connectionKey struct{}
+
+// WithConnection runs operation with one connection of the pool reserved for it: what operation reads
+// while it holds a lock others wait for under a connection of their own (vault.lock) needs no second
+// connection then (review round 2, J). Inside a transaction it is the transaction's.
+func (d *Database) WithConnection(ctx context.Context, operation func(ctx context.Context) error) error {
+	if transactionFrom(ctx) != nil || ctx.Value(connectionKey{}) != nil {
+		return operation(ctx)
+	}
+	connection, err := d.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer connection.Close()
+	return operation(context.WithValue(ctx, connectionKey{}, connection))
 }
 
 func (d *Database) wrap(executor Executor) Executor {

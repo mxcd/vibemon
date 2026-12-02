@@ -35,7 +35,9 @@ func historyPath() string { return filepath.Join(stateDir(), "history.jsonl") }
 // HistoryStore keeps the samples somewhere else than history.jsonl: vibemon serve's database, so a
 // handed-over history and every poll after it are in one place (plan, scope 3).
 type HistoryStore interface {
+	// Append queues the samples of a poll; Store stores samples before it returns.
 	Append(samples []model.UsageSample) error
+	Store(samples []model.UsageSample) error
 	Since(since time.Time) ([]model.UsageSample, error)
 }
 
@@ -50,7 +52,9 @@ var historyVersion atomic.Int64
 // once and renamed history.jsonl.imported.
 func (s *Serve) UseHistory(store HistoryStore) error {
 	if old := readHistory(time.Now().Add(-historyKeep)); len(old) > 0 {
-		if err := store.Append(modelSamples(old)); err != nil {
+		// Stored, not queued, before the file goes: a failed write keeps the file for the next start
+		// (review round 2, H).
+		if err := store.Store(modelSamples(old)); err != nil {
 			return err
 		}
 		if err := os.Rename(historyPath(), historyPath()+".imported"); err != nil {

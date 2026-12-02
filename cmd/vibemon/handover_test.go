@@ -10,9 +10,13 @@ import (
 )
 
 func bundleOf(key, email, sampleAccount string) map[string]any {
+	return bundleOfTransfer(key, email, sampleAccount, "transfer-0123456789abcdef")
+}
+
+func bundleOfTransfer(key, email, sampleAccount, transfer string) map[string]any {
 	at := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)
 	return map[string]any{
-		"version": 2, "transfer": "transfer-0123456789abcdef", "createdAt": at,
+		"version": 2, "transfer": transfer, "createdAt": at,
 		"accounts": []map[string]any{{"entry": map[string]any{"uuid": key, "email": email,
 			"oauth": map[string]any{"accessToken": "a", "refreshToken": "r", "expiresAt": 1}, "capturedAt": at}}},
 		"history":  []map[string]any{{"at": at, "account": sampleAccount, "gauges": map[string]float64{"Session": 12}}},
@@ -96,7 +100,11 @@ func TestHandoverRefusesAForeignAccount(t *testing.T) {
 		t.Fatalf("bob's account changed: %v", emails)
 	}
 	bob.must(http.MethodPost, "/api/v1/handover", bundleOf(key, "bob-mac@example.com", key), http.StatusOK, nil)
-	ada.must(http.MethodPost, "/api/v1/handover", bundleOf(key, "bob-mac@example.com", key), http.StatusOK, nil)
+	// An admin does not write into bob's account either, and is told whose it is.
+	status, body := ada.do(http.MethodPost, "/api/v1/handover", bundleOf(key, "bob-mac@example.com", key))
+	if status != http.StatusBadRequest || !strings.Contains(string(body), "Bob Builder") {
+		t.Fatalf("the admin's handover onto bob's account: %d %s", status, body)
+	}
 	// Samples of an account outside the bundle are dropped.
 	var answer receipt
 	bob.must(http.MethodPost, "/api/v1/handover", bundleOf(key, "bob-mac@example.com", "11111111-1111-4111-8111-111111111111"), http.StatusOK, &answer)
@@ -118,9 +126,9 @@ func TestHandoverAnswersAReceiptOnceTheVaultHoldsThem(t *testing.T) {
 	var held struct {
 		Held []string `json:"held"`
 	}
-	bob.withKey("write").must(http.MethodPost, "/api/v1/handover/status", map[string]any{"keys": []string{key, "11111111-1111-4111-8111-111111111111"}},
-		http.StatusOK, &held)
+	bob.withKey("write").must(http.MethodPost, "/api/v1/handover/status", map[string]any{"transfer": "transfer-0123456789abcdef",
+		"keys": []string{key, "11111111-1111-4111-8111-111111111111"}}, http.StatusOK, &held)
 	if !slices.Equal(held.Held, []string{key}) {
-		t.Fatalf("status names %v; the admins' account is not bob's to ask about", held.Held)
+		t.Fatalf("status names %v; the admins' account was filed by no transfer", held.Held)
 	}
 }

@@ -3,12 +3,15 @@ package core
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -114,7 +117,10 @@ func TestHandoverStopsWhenTheLoginCannotBeRead(t *testing.T) {
 // Finding 9: a running exec turn on an account of the bundle stops the handover.
 func TestHandoverWaitsForRunningTurns(t *testing.T) {
 	v, _ := handoverVault(t)
-	release := markTurn("codex:d@x.io")
+	_, release, lockErr := markTurn("codex:d@x.io")
+	if lockErr != nil {
+		t.Fatal(lockErr)
+	}
 	_, releases, err := handoverOf(v, nil)
 	for _, r := range releases {
 		r()
@@ -363,5 +369,141 @@ func TestServerURLsAreHTTPSOrLoopback(t *testing.T) {
 	}
 	if serverClient.CheckRedirect == nil {
 		t.Fatal("the client follows redirects")
+	}
+}
+
+// Review round 2, A (proof N3): the server's removal of a ChatGPT account deletes its login, and a
+// later filing of that key never revives a login the vault no longer held: a junk bundle files junk.
+func TestARemovedChatGPTLoginStaysGone(t *testing.T) {
+	s := importer(t)
+	home := codexHome("d@x.io")
+	writeCodexAuth(t, home, fakeJWT("d", time.Now().Add(time.Hour)))
+	if err := saveVault(Vault{"codex:d@x.io": {UUID: "codex:d@x.io", Kind: kindCodex, Email: "d@x.io"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Remove("codex:d@x.io"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(home, "auth.json")); !os.IsNotExist(err) {
+		t.Fatal("the removal left the login in the home")
+	}
+	writeCodexAuth(t, home, fakeJWT("d", time.Now().Add(time.Hour))) // a home a CLI removal left behind
+	entry, _ := json.Marshal(&Account{UUID: "codex:d@x.io", Kind: kindCodex, Email: "d@x.io"})
+	junk := `{"tokens":{"access_token":"junk","account_id":"junk"}}`
+	raw, _ := json.Marshal(map[string]any{"version": 2, "transfer": "transfer-0123456789abcdef",
+		"accounts": []map[string]any{{"entry": json.RawMessage(entry), "codexAuth": json.RawMessage(junk)}}})
+	handover, err := ParseHandover(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	filing, err := s.ImportHandover(handover, admitAll)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, _ := os.ReadFile(filepath.Join(home, "auth.json"))
+	if filing.Accounts[0].Kept || strings.Contains(string(after), "rt-1") || !strings.Contains(string(after), "junk") {
+		t.Fatalf("the home's old login was kept: %+v %s", filing.Accounts, after)
+	}
+}
+
+// Review round 2, C (proof N2): the status answers by transfer: an entry an earlier handover filed is
+// not held by a later transfer that never arrived.
+func TestHeldByAnswersByTransfer(t *testing.T) {
+	s := importer(t)
+	entry, _ := json.Marshal(&Account{UUID: "u-b", Email: "b@x.io", OAuth: OAuth{AccessToken: "a", RefreshToken: "r", ExpiresAt: 1}})
+	raw, _ := json.Marshal(map[string]any{"version": 2, "transfer": "first-transfer-0123456789", "accounts": []map[string]any{{"entry": json.RawMessage(entry)}}})
+	handover, _ := ParseHandover(raw)
+	if _, err := s.ImportHandover(handover, admitAll); err != nil {
+		t.Fatal(err)
+	}
+	if held, _ := s.HeldBy("first-transfer-0123456789", []string{"u-b"}); !held["u-b"] {
+		t.Fatal("the filing transfer does not see its account")
+	}
+	if held, _ := s.HeldBy("later-transfer-0123456789", []string{"u-b"}); held["u-b"] {
+		t.Fatal("a transfer the server never received reads as held")
+	}
+	// a retry of the same transfer that keeps the newer login still names it
+	v, _ := loadVault()
+	v["u-b"].OAuth = OAuth{AccessToken: "s", RefreshToken: "rs", ExpiresAt: time.Now().Add(time.Hour).UnixMilli()}
+	_ = saveVault(v)
+	raw2, _ := json.Marshal(map[string]any{"version": 2, "transfer": "retry-transfer-0123456789", "accounts": []map[string]any{{"entry": json.RawMessage(entry)}}})
+	retry, _ := ParseHandover(raw2)
+	if filing, err := s.ImportHandover(retry, admitAll); err != nil || !filing.Accounts[0].Kept {
+		t.Fatalf("retry: %+v %v", filing, err)
+	}
+	if held, _ := s.HeldBy("retry-transfer-0123456789", []string{"u-b"}); !held["u-b"] {
+		t.Fatal("a kept login does not carry the transfer that kept it")
+	}
+}
+
+// Review round 2, D: a login filed over a token-only entry of the same email asks the admission for
+// that entry too, and a refusal files nothing.
+func TestCaptureAsksForEveryMergedEntry(t *testing.T) {
+	sandbox(t)
+	if err := saveVault(Vault{"srv@x.io": {UUID: "srv@x.io", Email: "srv@x.io", HeadlessToken: "sk-ant-oat01-t"}}); err != nil {
+		t.Fatal(err)
+	}
+	profileServer(t, "u-srv", "srv@x.io")
+	refuse := errors.New("not yours")
+	var asked []string
+	login := fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"A1","refreshToken":"R1","expiresAt":%d}}`, time.Now().Add(6*time.Hour).UnixMilli())
+	_, err := captureFromAs([]byte(login), func(key string, exists bool) error {
+		asked = append(asked, key)
+		if key == "srv@x.io" {
+			return refuse
+		}
+		return nil
+	})
+	if !errors.Is(err, refuse) || !slices.Contains(asked, "srv@x.io") {
+		t.Fatalf("asked %v, err %v", asked, err)
+	}
+	if v, _ := loadVault(); v["srv@x.io"] == nil || v["u-srv"] != nil {
+		t.Fatalf("a refused merge wrote %v", v)
+	}
+}
+
+// Review round 2, F: the turn lock lives as long as the child that inherited it, also when the
+// wrapper's copy is closed first.
+func TestTurnLockLivesWithTheChild(t *testing.T) {
+	sandbox(t)
+	lock, release, err := markTurn("codex:d@x.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command("sleep", "5")
+	child.ExtraFiles = []*os.File{lock}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = child.Process.Kill(); _ = child.Wait() }()
+	release() // the wrapper is gone, the child runs on
+	if _, err := noTurnRuns("codex:d@x.io"); !errors.Is(err, errTurnRuns) {
+		t.Fatalf("a running child is not seen: %v", err)
+	}
+	_ = child.Process.Kill()
+	_ = child.Wait()
+	if hold, err := noTurnRuns("codex:d@x.io"); err != nil {
+		t.Fatalf("after the child: %v", err)
+	} else {
+		hold()
+	}
+}
+
+// Review round 2, G: the server's removal fails closed when vault.lock cannot be taken.
+func TestRemoveFailsClosedWithoutTheLock(t *testing.T) {
+	s := importer(t)
+	if err := saveVault(Vault{"key:k1": {UUID: "key:k1", Email: "k1", APIKey: "sk-ant-api03-k"}}); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(stateDir(), "vault.lock")
+	_ = os.Remove(lockPath)
+	if err := os.Mkdir(lockPath, 0o700); err != nil { // a lock that cannot be opened
+		t.Fatal(err)
+	}
+	if err := s.Remove("key:k1"); err == nil {
+		t.Fatal("removed without vault.lock")
+	}
+	if v, _ := loadVault(); v["key:k1"] == nil {
+		t.Fatal("the account went without the lock")
 	}
 }

@@ -21,6 +21,7 @@ type fakePool struct {
 	accounts   []model.PoolAccount
 	runs       []model.PoolRun
 	order      map[string][]string
+	transfers  map[string]string // vault key -> the handover that filed it
 	refreshes  int
 	onChange   func()
 	chartsAsOf time.Time
@@ -235,15 +236,23 @@ func (p *fakePool) ImportHandover(handover *model.Handover, authorize service.Ad
 			filing.New = append(filing.New, e.UUID)
 		}
 		filing.Accounts = append(filing.Accounts, model.HandoverFiled{Key: e.UUID})
+		p.mutex.Lock()
+		if p.transfers == nil {
+			p.transfers = map[string]string{}
+		}
+		p.transfers[e.UUID] = handover.Transfer
+		p.mutex.Unlock()
 	}
 	return filing, nil
 }
 
-func (p *fakePool) Holds(keys []string) (map[string]bool, error) {
+func (p *fakePool) HeldBy(transfer string, keys []string) (map[string]bool, error) {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
 	held := map[string]bool{}
-	for _, account := range p.Accounts() {
-		if slices.Contains(keys, account.Key) {
-			held[account.Key] = true
+	for _, key := range keys {
+		if p.transfers[key] == transfer && transfer != "" {
+			held[key] = true
 		}
 	}
 	return held, nil

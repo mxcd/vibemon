@@ -254,3 +254,100 @@ func mustURL(t *testing.T, raw string) *url.URL {
 	}
 	return parsed
 }
+
+// Review round 2, B (proof N1a): an admin's credential never lands in an account another user owns;
+// the refusal names the owner.
+func TestAdminNeverWritesIntoAnotherUsersAccount(t *testing.T) {
+	app := startTestApplication(t, "")
+	ada, carol := app.signIn(t, "ada"), app.signIn(t, "carol")
+	carol.must(http.MethodPost, "/api/v1/accounts", map[string]any{"kind": "claude", "method": "token", "credential": "sk-ant-oat01-squat",
+		"email": "boss@example.com"}, http.StatusCreated, nil)
+	status, body := ada.do(http.MethodPost, "/api/v1/accounts", map[string]any{"kind": "claude", "method": "token",
+		"credential": "sk-ant-oat01-the-admins-real-token", "email": "boss@example.com"})
+	if status != http.StatusBadRequest || !strings.Contains(string(body), "Carol Shaw") {
+		t.Fatalf("the admin's token for carol's account: %d %s", status, body)
+	}
+	// the admins' own accounts stay writable by an admin
+	ada.must(http.MethodPost, "/api/v1/accounts", map[string]any{"kind": "claude", "method": "key", "credential": "sk-ant-api03-a",
+		"name": "admins-key"}, http.StatusCreated, nil)
+	ada.must(http.MethodPost, "/api/v1/accounts", map[string]any{"kind": "claude", "method": "key", "credential": "sk-ant-api03-b",
+		"name": "admins-key"}, http.StatusCreated, nil)
+}
+
+// Review round 2, B (proof N1b): an admin's handover onto a key another user filed is refused.
+func TestAdminsHandoverNeverLandsInASquattedKey(t *testing.T) {
+	app := startTestApplication(t, "")
+	ada, carol := app.signIn(t, "ada"), app.signIn(t, "carol")
+	const squatted = "66666666-6666-4666-8666-666666666666"
+	carol.withKey("write").must(http.MethodPost, "/api/v1/handover", bundleOf(squatted, "junk@example.com", squatted), http.StatusOK, nil)
+	status, body := ada.withKey("write").do(http.MethodPost, "/api/v1/handover", bundleOf(squatted, "admins-real-login@example.com", squatted))
+	if status != http.StatusBadRequest || !strings.Contains(string(body), "Carol Shaw") {
+		t.Fatalf("the admin's handover onto carol's key: %d %s", status, body)
+	}
+	if emails := carol.overview().emails(); !slices.Equal(emails, []string{"junk@example.com"}) {
+		t.Fatalf("carol's account changed: %v", emails)
+	}
+}
+
+// Review round 2, C (proof N2): the status answers by transfer, so a key an earlier handover filed is
+// not held for a transfer the server never received.
+func TestHandoverStatusAnswersByTransfer(t *testing.T) {
+	app := startTestApplication(t, "")
+	bob := app.signIn(t, "bob").withKey("write")
+	const key = "77777777-7777-4777-8777-777777777777"
+	bob.must(http.MethodPost, "/api/v1/handover", bundleOfTransfer(key, "first-login@example.com", key, "first-transfer-0123456789"), http.StatusOK, nil)
+	var held struct{ Held []string }
+	bob.must(http.MethodPost, "/api/v1/handover/status", map[string]any{"transfer": "lost-transfer-0123456789", "keys": []string{key}},
+		http.StatusOK, &held)
+	if len(held.Held) != 0 {
+		t.Fatalf("a transfer never received reads as held: %v", held.Held)
+	}
+	bob.must(http.MethodPost, "/api/v1/handover/status", map[string]any{"transfer": "first-transfer-0123456789", "keys": []string{key}},
+		http.StatusOK, &held)
+	if !slices.Equal(held.Held, []string{key}) {
+		t.Fatalf("the transfer that filed it: %v", held.Held)
+	}
+}
+
+// Review round 2, D (proof N4): an owner row that outlived its account never decides who owns the
+// next account under that key.
+func TestAStaleOwnerRowNeverTakesTheNextAccount(t *testing.T) {
+	app := startTestApplication(t, "")
+	bob, carol := app.signIn(t, "bob"), app.signIn(t, "carol")
+	var added struct{ ID, OwnerID string }
+	carol.must(http.MethodPost, "/api/v1/accounts", map[string]any{"kind": "claude", "method": "token", "credential": "sk-ant-oat01-carols",
+		"email": "shared-box@example.com"}, http.StatusCreated, &added)
+	if err := app.pool.Remove(added.ID); err != nil { // the CLI on the server: the vault forgets, the row stays
+		t.Fatal(err)
+	}
+	var later struct{ ID, OwnerID string }
+	bob.must(http.MethodPost, "/api/v1/accounts", map[string]any{"kind": "claude", "method": "token", "credential": "sk-ant-oat01-bobs",
+		"email": "shared-box@example.com"}, http.StatusCreated, &later)
+	if later.OwnerID != bob.me() {
+		t.Fatalf("the account went to %s, bob is %s", later.OwnerID, bob.me())
+	}
+	if emails := carol.overview().emails(); len(emails) != 0 {
+		t.Fatalf("carol sees %v", emails)
+	}
+}
+
+// Review round 2, M: a refused change has a sentence too.
+func TestARefusedChangeHasASentence(t *testing.T) {
+	app := startTestApplication(t, "")
+	ada := app.signIn(t, "ada")
+	ada.must(http.MethodPut, "/api/v1/order/codex", map[string]any{"keys": []string{"auto"}}, http.StatusBadRequest, nil)
+	var audit struct {
+		Items []struct {
+			Action  string `json:"action"`
+			Summary string `json:"summary"`
+			Status  int    `json:"status"`
+		} `json:"items"`
+	}
+	ada.must(http.MethodGet, "/api/v1/audit", nil, http.StatusOK, &audit)
+	for _, entry := range audit.Items {
+		if entry.Action == "setOrder" && entry.Status == http.StatusBadRequest && entry.Summary == "tried to set an order" {
+			return
+		}
+	}
+	t.Fatalf("no sentence for the refused order: %+v", audit.Items)
+}

@@ -31,7 +31,7 @@ type Pool interface {
 	SetReserve(key string, percent float64) error
 	ParseHandover(raw []byte) (*model.Handover, error)
 	ImportHandover(handover *model.Handover, authorize Admit) (*model.HandoverFiling, error)
-	Holds(keys []string) (map[string]bool, error)
+	HeldBy(transfer string, keys []string) (map[string]bool, error)
 }
 
 // Admit is what the Pool asks, under vault.lock and before it writes a vault key, whether the write
@@ -222,22 +222,15 @@ func (s *PoolService) AddAccount(ctx context.Context, input AddAccountInput) (*m
 	if credential == "" {
 		return nil, model.Invalid("the credential is empty")
 	}
+	var written []string // existing keys the write reaches: its account and every entry it merges
 	admit := func(key string, exists bool) error {
 		if !exists {
-			_, err := s.accounts.Claim(ctx, key, who.UserID, s.now())
+			return claimFresh(ctx, s.accounts, key, who.UserID, s.now())
+		}
+		if err := writableBy(ctx, s.accounts, s.users, who, key); err != nil {
 			return err
 		}
-		owner, err := s.accounts.Owner(ctx, key)
-		switch {
-		case errors.Is(err, model.ErrNotFound):
-			if !who.Admin {
-				return model.ErrForbidden // the admins' account
-			}
-		case err != nil:
-			return err
-		case owner.UserID != who.UserID && !who.Admin:
-			return model.ErrForbidden
-		}
+		written = append(written, key)
 		return nil
 	}
 	var key string
@@ -258,6 +251,13 @@ func (s *PoolService) AddAccount(ctx context.Context, input AddAccountInput) (*m
 	}
 	if err != nil {
 		return nil, err
+	}
+	for _, merged := range written {
+		if merged != key { // a token-only entry the login absorbed: its rows go with it
+			if err := s.accounts.Forget(ctx, merged); err != nil {
+				return nil, err
+			}
+		}
 	}
 	account := model.PoolAccount{Key: key, Kind: input.Kind, Email: input.Email}
 	if input.Method == MethodKey {

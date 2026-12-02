@@ -141,6 +141,7 @@ const saveOrder = (kind: 'claude' | 'codex') => attempt(() => connection.value.c
           <Badge size="sm">{{ account.kind }}</Badge>
           <Badge v-if="account.ownerId === me.data.value?.id" variant="accent" size="sm">{{ t('app.accounts.owned') }}</Badge>
           <Badge v-else-if="!account.ownerId" size="sm">{{ t('app.accounts.admins') }}</Badge>
+          <Badge v-else size="sm" data-owner>{{ t('app.accounts.ownedBy', { name: nameOf.get(account.ownerId) ?? '?' }) }}</Badge>
         </template>
         <div class="accounts__body">
           <p class="accounts__meta">{{ account.plan }}<template v-if="account.apiKey"> · API key</template><template v-if="account.reserve > 0"> · keeps {{ percent(account.reserve) }}</template></p>
