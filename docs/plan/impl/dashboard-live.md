@@ -187,7 +187,9 @@ The data:
   including the proxy's own 429 and 502. Each change wakes the streams. Idle sessions are pruned
   after an hour and beyond `sessionBookCap`, in a goroutine a request starts at most once a minute,
   so the request path only compares a time (fix round 1: the first build scanned every session
-  under the lock on every request).
+  under the lock on every request). A map past twice the cap starts a prune at once, one at a time,
+  and the prune sorts outside the lock (fix round 2: a flood of invented ids was held for the rest
+  of the window, and its prune held the lock for 165 ms).
 - **Proxy elsewhere** (`m.proxyElsewhere`, a separate `vibemon proxy` holds the port): the book is
   read from `sessions.json`, which knows account and last seen (up to 10 minutes behind, so an awake
   session can read as idle) and nothing in flight; the detail says so.

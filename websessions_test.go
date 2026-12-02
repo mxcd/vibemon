@@ -413,3 +413,24 @@ func TestUnplacedSessionShows(t *testing.T) {
 		t.Error("the page lists the unplaced session with its status and counts it")
 	}
 }
+
+// A flood of invented ids inside one prune window starts a prune early, once the map holds twice
+// the cap, rather than waiting out the window: the map never holds much more than twice the cap.
+func TestSessionWatchPrunesAFloodEarly(t *testing.T) {
+	w := newSessionWatch(nil)
+	w.pruned = time.Now() // the window is closed for the whole flood
+	for i := range 2*sessionBookCap + 10 {
+		id := fmt.Sprintf("f%06d", i)
+		w.begin(id)
+		w.end(id)
+	}
+	waitFor(t, func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return !w.pruning
+	})
+	// The early prune cut the map to the cap; what came after it is all that is above.
+	if n := len(w.snapshot()); n > sessionBookCap+10 {
+		t.Errorf("%d sessions held after a flood of %d, cap %d", n, 2*sessionBookCap+10, sessionBookCap)
+	}
+}

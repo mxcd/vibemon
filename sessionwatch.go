@@ -15,10 +15,12 @@ type sessionWatch struct {
 	sessions map[string]*sessionTraffic // "" holds the requests without a session id
 	onChange func()
 	pruned   time.Time // when the last prune was started
+	pruning  bool      // a prune runs: no second one starts
 }
 
 // watchPruneEvery is how often a request starts a prune, which then runs beside it: the request
-// path only compares a time.
+// path only compares a time and a length. A map past twice sessionBookCap (a client inventing ids)
+// starts one at once.
 const watchPruneEvery = time.Minute
 
 type sessionTraffic struct {
@@ -56,9 +58,9 @@ func (w *sessionWatch) change(id string, f func(*sessionTraffic)) {
 	f(t)
 	now := time.Now()
 	t.At = now // t is shared with the session's other requests: read it under the lock only
-	prune := now.Sub(w.pruned) >= watchPruneEvery
+	prune := !w.pruning && (now.Sub(w.pruned) >= watchPruneEvery || len(w.sessions) > 2*sessionBookCap)
 	if prune {
-		w.pruned = now
+		w.pruned, w.pruning = now, true
 	}
 	w.mu.Unlock()
 	if prune {
@@ -78,25 +80,40 @@ func (w *sessionWatch) answered(id string, status int) {
 func (w *sessionWatch) end(id string) { w.change(id, func(t *sessionTraffic) { t.InFlight-- }) }
 
 // prune forgets the sessions idle past restingAfter, whose status the dashboard no longer lists,
-// and beyond sessionBookCap the longest idle ones, so ids a client invents cannot grow the map
-// for longer than watchPruneEvery.
+// and beyond sessionBookCap the longest idle ones, so ids a client invents cannot grow the map for
+// long. The sort runs outside the lock; an entry used meanwhile is kept.
 func (w *sessionWatch) prune(now time.Time) {
+	defer func() {
+		w.mu.Lock()
+		w.pruning = false
+		w.mu.Unlock()
+	}()
+	type idleSince struct {
+		id string
+		at time.Time
+	}
+	var idle []idleSince
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	var idle []string
 	for k, t := range w.sessions {
 		switch {
 		case t.InFlight > 0:
 		case now.Sub(t.At) >= restingAfter:
 			delete(w.sessions, k)
 		default:
-			idle = append(idle, k)
+			idle = append(idle, idleSince{k, t.At})
 		}
 	}
-	if over := len(w.sessions) - sessionBookCap; over > 0 {
-		slices.SortFunc(idle, func(a, b string) int { return w.sessions[a].At.Compare(w.sessions[b].At) })
-		for _, k := range idle[:min(over, len(idle))] {
-			delete(w.sessions, k)
+	over := len(w.sessions) - sessionBookCap
+	w.mu.Unlock()
+	if over <= 0 {
+		return
+	}
+	slices.SortFunc(idle, func(a, b idleSince) int { return a.at.Compare(b.at) })
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, e := range idle[:min(over, len(idle))] {
+		if t := w.sessions[e.id]; t != nil && t.InFlight == 0 && t.At.Equal(e.at) {
+			delete(w.sessions, e.id)
 		}
 	}
 }
