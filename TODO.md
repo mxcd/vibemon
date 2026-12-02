@@ -123,3 +123,18 @@ Trade-off: the reasoning written after the move is bound to the new account, so 
 that part instead, and a session limited on its first account would move twice per limit, each move
 costing the prompt cache too. It pays off only for sessions that ran long on their first account and
 briefly on the second. Kept simple for now: a moved session stays.
+
+## A per-model refusal benches the whole account
+
+From the fix round of "sessions never move for balance" (02.12.2026).
+
+The proxy judges an account's usage numbers by the request's model, so a spent Fable window keeps
+only Fable requests off the account. A 429 upstream with a per-model claim (`seven_day_opus`) still
+benches the whole account (`benchAccount` has no model), so every session on it moves at its next
+request, also those asking for another model, and loses its reasoning.
+
+Why it waited: the numbers usually show the spent window before upstream refuses, and the bench is
+shared with exec, whose fallback down the model list works per attempt.
+
+Fix: give `benchEntry` the model its refusal named (from the claim, mapped with `modelFamily`), and
+let `judgeAll` skip a model's bench for a request asking for another model.

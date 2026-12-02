@@ -223,12 +223,14 @@ func assignSession(pool []candidate, live map[string]int) string {
 
 // poolView is what the session path assigns from: the vault, for a parked account's token, the
 // switch pick's runnable and skipped accounts without an account in use, and the prefs and ledger
-// they were judged by.
+// they were judged by. model is the request's (forModel); the view as read names none, so every
+// per-model window gates.
 type poolView struct {
 	v                 Vault
 	runnable, skipped []candidate
 	p                 prefs
 	st                fleetState
+	model             string
 }
 
 // poolReader reads the pool view; a var for tests.
@@ -244,6 +246,19 @@ func readPoolView() (poolView, error) {
 	return view, nil
 }
 
+// forModel is the view for a request that asks for model: an account whose window for that model is
+// spent cannot take it, one whose window for another model is spent can.
+func (view poolView) forModel(model string) poolView {
+	if model == "" {
+		return view
+	}
+	o := switchPick
+	o.Model = model
+	view.model = model
+	view.runnable, view.skipped, _ = rank(view.v, view.p, &view.st, o)
+	return view
+}
+
 // loginServes is the login as one more account a session may be placed on when the pool has no place
 // for it: not ranked (an order that does not name it, or its reserve's budget reached), yet able to
 // serve, runnable by itself under its budget, or held by hand and usable up to its real limit. Placed
@@ -256,6 +271,7 @@ func (view poolView) loginServes(key string) (candidate, bool) {
 	}
 	o := switchPick
 	o.Only = a.Email
+	o.Model = view.model
 	if run, _, _ := rank(view.v, view.p, &view.st, o); len(run) == 1 {
 		return run[0], true
 	}
@@ -277,6 +293,7 @@ func (view poolView) reserveOnly(key string) (login candidate, reserved bool) {
 	}
 	o := switchPick
 	o.Only = a.Email
+	o.Model = view.model
 	if _, skipped, _ := rank(view.v, view.p, &view.st, o); len(skipped) == 1 {
 		return skipped[0], usableByHand(view.v, &view.st, key)
 	}
@@ -292,7 +309,7 @@ func (view poolView) reserveOnly(key string) (login candidate, reserved bool) {
 // nothing refreshed. A session that has an account then gets the proxy's 503, since going out on
 // another one would move it unrecorded; a new one goes out with the client's own credentials, or as
 // the login, as a request without a session does.
-func (p *authProxy) sessionCreds(id string, exclude []string) (proxyCreds, error) {
+func (p *authProxy) sessionCreds(id, model string, exclude []string) (proxyCreds, error) {
 	exclude = slices.Clone(exclude)
 	retried, rereads := false, 0
 	for {
@@ -311,6 +328,7 @@ func (p *authProxy) sessionCreds(id string, exclude []string) (proxyCreds, error
 			log.Printf("vibemon proxy: session %s goes out as the active login: %v", shortID(id), err)
 			return active, nil
 		}
+		view = view.forModel(model)
 		activeKey, settled := p.activeKey(view.v, active)
 		if !settled && rereads < 2 {
 			rereads++

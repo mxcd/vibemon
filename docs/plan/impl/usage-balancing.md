@@ -276,7 +276,8 @@ wrong. Balancing now decides where new work starts, never where running work goe
 - A reserve per window or one that shrinks toward the reset.
 - Weighting accounts by plan size (percent of an Ultra week is more tokens than of a Max week): pace
   is relative to each account's own budget, which is what "saturate before its reset" asks for.
-- The request's model when the proxy picks (existing gap), per-session stickiness for Codex.
+- Per-session stickiness for Codex. (The request's model when the proxy picks was a gap until the
+  review of session-stays-put; the proxy now reads it, see the 02.12.2026 section.)
 - `just install`, prefs changes on MaPa's machine: Riker does those after the merge.
 
 ## Tests

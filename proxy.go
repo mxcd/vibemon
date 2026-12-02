@@ -216,7 +216,10 @@ func (p *authProxy) RoundTrip(req *http.Request) (*http.Response, error) {
 	if p.sessions != nil {
 		id = sessionID(req)
 	}
-	c, readErr := p.creds(id)
+	// The model decides which per-model window gates the request. A body too large to keep names
+	// none here, and every such window gates, as before.
+	model := modelFamily(requestModel(body))
+	c, readErr := p.creds(id, model)
 	var ans proxyAnswer
 	if errors.As(readErr, &ans) {
 		return nil, readErr
@@ -235,7 +238,7 @@ attempts:
 		switch until, reason, limited := claudeLimit(resp, time.Now()); {
 		case limited:
 			note += fmt.Sprintf("; %s: %s, benched until %s", c.email, reason, until.Local().Format("02.01. 15:04"))
-			next, err = p.afterLimit(id, c, refused, until, reason)
+			next, err = p.afterLimit(id, model, c, refused, until, reason)
 		case resp.StatusCode == http.StatusUnauthorized && c.parked && !moved:
 			p.cache.invalidate()
 			p.pool.invalidate()
@@ -247,7 +250,7 @@ attempts:
 			}
 			if !ok {
 				moved = true
-				next, err = p.sessionCreds(id, keysOf(append(refused, c)))
+				next, err = p.sessionCreds(id, model, keysOf(append(refused, c)))
 			}
 		case resp.StatusCode == http.StatusUnauthorized:
 			p.cache.invalidate()
@@ -303,11 +306,11 @@ func (p *authProxy) send(req *http.Request, body []byte, replay bool, c proxyCre
 	return p.next.RoundTrip(out)
 }
 
-// creds is what a request goes out with: its session's account, or for a request without a session
-// id the active login, which its reserve may forbid (loginCreds).
-func (p *authProxy) creds(session string) (proxyCreds, error) {
+// creds is what a request for model goes out with: its session's account, or for a request without
+// a session id the active login, which its reserve may forbid (loginCreds).
+func (p *authProxy) creds(session, model string) (proxyCreds, error) {
 	if session != "" {
-		return p.sessionCreds(session, nil)
+		return p.sessionCreds(session, model, nil)
 	}
 	active, err := p.cache.get()
 	if err != nil || p.sessions == nil {
@@ -317,7 +320,35 @@ func (p *authProxy) creds(session string) (proxyCreds, error) {
 	if err != nil {
 		return active, nil
 	}
-	return p.loginCreds(active, holder(view.v, active), view)
+	return p.loginCreds(active, holder(view.v, active), view.forModel(model))
+}
+
+// requestModel is the model a Messages API request body asks for, "" when it names none. The decoder
+// walks the top-level keys and stops at "model", which Claude Code writes first, so a body of
+// megabytes is not read to its end.
+func requestModel(body []byte) string {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return ""
+	}
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return ""
+		}
+		if key == "model" {
+			var model string
+			if dec.Decode(&model) != nil {
+				return ""
+			}
+			return model
+		}
+		var skip json.RawMessage
+		if dec.Decode(&skip) != nil {
+			return ""
+		}
+	}
+	return ""
 }
 
 // loginCreds is what a request that runs on the login goes out with (one without a session id, or a
@@ -440,7 +471,7 @@ func (p *authProxy) notice(msg string) {
 // switch, not a walk through every account. A parked account is only benched and the keychain stays
 // as it is, unless the account has become the login since the request left (loginNow). A session
 // then goes to the account it is placed on next, its other sessions on their own next request.
-func (p *authProxy) afterLimit(session string, limited proxyCreds, earlier []proxyCreds, until time.Time, reason string) (proxyCreds, error) {
+func (p *authProxy) afterLimit(session, model string, limited proxyCreds, earlier []proxyCreds, until time.Time, reason string) (proxyCreds, error) {
 	p.moving.Lock()
 	defer p.moving.Unlock()
 	switch {
@@ -456,7 +487,7 @@ func (p *authProxy) afterLimit(session string, limited proxyCreds, earlier []pro
 	}
 	if session != "" {
 		p.pool.invalidate()
-		return p.sessionCreds(session, keysOf(append(earlier, limited)))
+		return p.sessionCreds(session, model, keysOf(append(earlier, limited)))
 	}
 	cur, err := p.cache.get()
 	if err == nil && cur.token == limited.token {

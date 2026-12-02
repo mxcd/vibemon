@@ -2,6 +2,7 @@ package main
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -15,6 +16,20 @@ func nextModel(current string, order []string) string {
 	for i, m := range order {
 		if m == current && i+1 < len(order) {
 			return order[i+1]
+		}
+	}
+	return ""
+}
+
+// modelFamily maps a Messages API model id (claude-fable-5-2, claude-sonnet-5-5) to its family as
+// exec's --model takes it and a per-model window names it ("Fable", compared case-insensitively by
+// gatingWindows). A model it does not know is "": judged as no model named, every per-model window
+// gating, as before the proxy read the model at all.
+func modelFamily(id string) string {
+	words := strings.FieldsFunc(strings.ToLower(id), func(r rune) bool { return (r < 'a' || r > 'z') && (r < '0' || r > '9') })
+	for _, family := range modelOrder {
+		if slices.Contains(words, family) {
+			return family
 		}
 	}
 	return ""

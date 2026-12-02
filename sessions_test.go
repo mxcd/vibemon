@@ -1173,3 +1173,72 @@ func TestSessionOnTheLoginStaysThere(t *testing.T) {
 		t.Errorf("s1 must be recorded on the login: %v", n)
 	}
 }
+
+func TestModelFamily(t *testing.T) {
+	for id, want := range map[string]string{
+		"claude-fable-5-2": "fable", "claude-sonnet-5-5": "sonnet", "claude-opus-5-5[1m]": "opus",
+		"claude-haiku-5-5-20261101": "haiku", "CLAUDE-FABLE-5-2": "fable", "fable": "fable",
+		"claude-mythos-5-2": "", "": "", "claude-fabled-1": "",
+	} {
+		if got := modelFamily(id); got != want {
+			t.Errorf("%q: %q, want %q", id, got, want)
+		}
+	}
+}
+
+func TestRequestModel(t *testing.T) {
+	for body, want := range map[string]string{
+		`{"model":"claude-fable-5-2","messages":[]}`:                                   "claude-fable-5-2",
+		`{"max_tokens":10,"messages":[{"content":"model"}],"model":"claude-opus-5-5"}`: "claude-opus-5-5",
+		`{"messages":[]}`: "",
+		`{"model":7}`:     "",
+		`not json`:        "",
+		``:                "",
+	} {
+		if got := requestModel([]byte(body)); got != want {
+			t.Errorf("%s: %q, want %q", body, got, want)
+		}
+	}
+}
+
+// A full per-model window stops only the requests for that model: with b's Fable window at 100% and
+// its week at 10%, a session on b stays there for Sonnet and moves for Fable, and a model the proxy
+// does not know is judged as before, every per-model window gating. (Review of session-stays-put,
+// round 1: every session of the account moved.)
+func TestSessionJudgedByTheRequestsModel(t *testing.T) {
+	r := sessionProxy(t)
+	if err := savePrefs(prefs{Order: []string{"uuid-b", "uuid-c"}}); err != nil {
+		t.Fatal(err)
+	}
+	post := func(id, model string) string {
+		t.Helper()
+		req, _ := http.NewRequest("POST", r.base+"/v1/messages", strings.NewReader(`{"model":"`+model+`","id":"`+id+`"}`))
+		req.Header.Set("X-Claude-Code-Session-Id", id)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		got := r.seen()
+		return strings.SplitN(got[len(got)-1], ":", 2)[0]
+	}
+	post("s1", "claude-sonnet-5-5")
+	post("s2", "claude-sonnet-5-5")
+	half := time.Now().Add(84 * time.Hour)
+	u := weekly(10, &half)
+	u.Scoped = &Gauge{Label: "Fable", Percent: 100, ResetsAt: &half}
+	setUsage(t, map[string]Usage{"uuid-b": u})
+	if got := post("s1", "claude-sonnet-5-5"); got != "B-ACCESS" {
+		t.Errorf("Sonnet on b with b's Fable window full: went out as %s", got)
+	}
+	if got := post("s3", "claude-sonnet-5-5"); got != "B-ACCESS" {
+		t.Errorf("a new Sonnet session must still be placed on b: %s", got)
+	}
+	if got := post("s1", "claude-fable-5-2"); got != "C-ACCESS" {
+		t.Errorf("Fable on b with b's Fable window full: went out as %s", got)
+	}
+	if got := post("s2", "claude-mythos-5-2"); got != "C-ACCESS" {
+		t.Errorf("a model the proxy does not know is judged as no model named: %s", got)
+	}
+}

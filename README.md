@@ -226,9 +226,12 @@ refused together cause one switch, not a walk through every account: the first m
 account, the rest find it moved and bench it again. A 429 without that status (a plain throttle)
 passes through for Claude Code to retry. With no usable account left, the last 429 goes back and
 the panel (the journal on Linux, the log under `vibemon proxy`) says why. A login vibemon has not
-captured is never switched away from, because its refresh token exists nowhere else. A per-model
-limit benches the whole account, and an account whose per-model window is spent is not switched to,
-whatever model the request asks for. Request bodies above 32 MiB are not kept for a second attempt.
+captured is never switched away from, because its refresh token exists nowhere else. The usage
+numbers are judged by the model the request asks for: an account whose window for one model is spent
+(Fable at 100%, its week at 10%) still takes and keeps sessions asking for another, and a model the
+proxy does not recognise is judged as before, every per-model window counting. A per-model limit
+refused upstream, though, still benches the whole account, since a bench names no model. Request
+bodies above 32 MiB are not kept for a second attempt, and their model is not read.
 
 ## Several projects, several accounts: `vibemon exec`
 
