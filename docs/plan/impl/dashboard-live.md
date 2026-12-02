@@ -11,8 +11,9 @@ and htmx for the forms it already uses. No npm, no build step, nothing from a CD
 
 Each chart (one account, one gauge) gets, besides the usage line:
 
-- **Budget line** at `100 - reserve`, labelled `keep 25 %`, with the band above it shaded as kept
-  back. No reserve, no line. The reserve is the current setting drawn over the whole range; its
+- **Budget line** at `100 - reserve`, labelled `keep 25%` (written like every other percentage on
+  the page), with the band above it shaded as kept back; the 80 % and 95 % severity lines are not
+  drawn inside that band. No reserve, no line. The reserve is the current setting drawn over the whole range; its
   history is not recorded. It applies to the gating windows (session, weekly, the Claude per-model
   window), as `spentGauge` applies it; Codex's per-model limits (`Extra`) never gate and get none.
 - **Schedule line**, thin and dashed: from 0 % at the current window's start (`reset - length`) to
@@ -21,7 +22,7 @@ Each chart (one account, one gauge) gets, besides the usage line:
   gauge without one has no schedule. No reset known (or a reset already past): no line.
 - **Pace** beside the chart title, the window's own `pace` from `pace.go` against the same budget:
   above the schedule line is ahead (pace below 1), below it behind (pace above 1), within 5 % of 1
-  reads "on schedule".
+  reads "on schedule", at or under 0 "budget spent".
 
 A chart is drawn as of the last poll (`panelState.UpdatedAt`), not the wall clock: the x axis ends
 there, the schedule and the pace are taken there. That makes a chart a pure function of the state,
@@ -48,7 +49,8 @@ Ticks are wall-clock times built with `time.Date`, so a DST change does not shif
 **Downsampling**: at most 300 points per chart. The range is cut into 150 time buckets; each keeps
 its lowest and its highest sample in time order, so a reset's drop survives, and the newest sample
 is always kept for the end marker. A gap of more than 45 minutes between samples (the monitor was
-not running) breaks the line instead of drawing a diagonal across it.
+not running) breaks the line instead of drawing a diagonal across it; a sample alone between two
+gaps is drawn as a dot.
 
 ## 3. The live page
 
@@ -101,8 +103,9 @@ and the sessions only.
 
 ### Sessions
 
-A "Sessions" section between the accounts and the charts: per account, the sessions placed on it
-and seen in the last hour (the idle gap after which a session may move), each with the first 8
+A "Sessions" section between the accounts and the charts, one table with a group per account
+(session, last answer, last seen; the in-flight mark sits on the session): per account, the sessions
+placed on it and seen in the last hour (the idle gap after which a session may move), each with the first 8
 characters of its id (never the full id, never a token), when it was last seen, a mark while a
 request is in flight and the status of its last response. Requests without a session id show as one
 line of their own. The data:
@@ -125,7 +128,8 @@ sticky account.
 ### Polish
 
 Accounts first, then sessions, then charts. One type scale (12 caps labels, 13 meta, 15 body, 20
-numbers), tabular numbers, fixed-width countdowns, the table scrolls inside its card at 390 px,
+numbers; 11 for chart axes and tags), tabular numbers, fixed-width countdowns, the table scrolls
+inside its card at 390 px with the account column held in view,
 focus rings, `prefers-reduced-motion` stops the in-flight pulse and every transition, menus close
 on Escape and an outside click. Empty and error states: no history in the range, an account that
 needs a login, no session in the last hour, the stream down. Countdowns tick every second in the
@@ -143,8 +147,13 @@ Dates and times go through one helper each side: `localTime` with the German lay
   columns, the sessions view from the in-process book with traffic and from `sessions.json`.
 - Browser: `just web-e2e` builds the test binary, starts `TestWebE2EServer` (a showcase fixture on a
   random loopback port, sandboxed state, test-only `/e2e/*` controls) and runs `hack/web-e2e.ts`
-  with bun against an existing Playwright: range switch without navigation, a pushed row change with
-  a menu open, a session in flight. It saves the screenshots when given a directory.
+  with bun against an existing Playwright: range switch without navigation (by click and by
+  keyboard, focus kept), a pushed row change with a menu open (and only the row replaced), a session
+  in flight and idle again, the value under the pointer, ticking countdowns, a 390 px page without
+  horizontal overflow, no script errors. It saves the screenshots when given a directory.
+  `PLAYWRIGHT_DIR` defaults to the Playwright on MaPa's machine; the headless shell is the newest in
+  the Playwright cache (`PLAYWRIGHT_CHROMIUM` overrides), because the installed 1.63 wants a
+  revision (1243) the cache does not hold.
 
 ## Decisions
 
@@ -153,3 +162,7 @@ Dates and times go through one helper each side: `localTime` with the German lay
 - `POST /view`, `/range` and `/refresh` answer 204; the stream carries every update.
 - On connect a stream sends everything once rather than diffing against the page it was loaded
   with: one swap right after load, and the same path a reconnect takes.
+- A pace that has run out reads "budget spent" rather than "pace 0".
+- The chart axes' text went from 10 to 11 viewBox units, about 11 px on a phone.
+- The Codex proxy view is its sticky account and the exchanges in flight; it has no per-session
+  traffic to show, and nothing at all when it runs in another process (it keeps no file).

@@ -161,7 +161,9 @@ ChatGPT logins are a second account kind and share none of the Claude machinery.
 | `exec.go` | `vibemon exec`: interactive pass-through or the headless limit-and-resume loop |
 | `fleet.go` | `fleet.json` ledger (turns, benches, usage cache, `loginRecord`: who made the login and whether by hand, the one source of a hold for the app and a separate proxy), flock-based locks, account ranking (`rank`, one function for exec, pick, auto-switch and both proxies: `judgeAll` gives every account its verdict and standing, then the order places them; `switchPick` is auto-switch and the auth proxy, `codexPick` the Codex proxy) |
 | `history.go` | `history.jsonl`: one usage sample per account per poll, feeds the dashboard charts |
-| `web.go` | the dashboard on `127.0.0.1:6660`: columns, rundown charts as server-side SVG, htmx swaps |
+| `web.go` | the dashboard on `127.0.0.1:6660`: the page, its sections and the stream that keeps an open page current (`webEvents`: rendered fragments over SSE, only what changed, `<time>` text ignored), the sessions view, the routes behind `guard` |
+| `webchart.go` | the rundown charts as server-side SVG: ranges and ticks, downsampling, the reserve's budget line, the window's schedule and pace, drawn as of the last poll and cached |
+| `sessionwatch.go` | what passes the auth proxy in this process, per session id: in flight and last status, for the dashboard |
 | `proxy.go` | the auth proxy on `127.0.0.1:6661`: a request with a Claude Code session id leaves with its session's account (`sessions.go`), any other with the active account's token (read-only, 5 s cache, dropped on a 401); a usage-limit 429 (`anthropic-ratelimit-unified-status: rejected`) benches the account and, when it is the active login, switches to the first usable one in the order (`moveOffLimit`, one switch per burst, never back to an account the same request was refused on, at most as many passes as accounts) and sends the request again, until an account answers; inside the proxy an account is its token, never its uuid; the replay pieces both proxies share. A switch writes the keychain first and `~/.claude.json` second, and the proxy takes no lock, so a read can tear: `activeCreds` re-reads the identity around the token, which only rules out an old token with a new identity; a new token with the old identity passes, and `moveOffLimit` catches it by deciding under vault.lock, by the refused token, which account was refused. That token decision is load-bearing: do not drop it as redundant with the uuid |
 | `sessions.go` | session affinity on the auth proxy: `sessionBook` (session id to account, `sessions.json`, written when an assignment changes and at most every 10 minutes per session otherwise, 30 days without the session forget it, capped at `sessionBookCap`; a session keeps its account for as long as it can run, however long it was silent), `assignSession` (named accounts in list order; among the auto slot's, the fewest sessions seen within `sessionLoadWindow` within `switchMargin` of the first), `parkedCreds` and `refreshForSession` (rule 6, refreshes backed off by `backoffs`), `renewRejected` (a 401 on a parked token gets one refresh, or the same token when none comes of it, and a resend on the same account before the session moves), `activeKey` (a read a switch may have torn is read again), `loginCreds` (the hard reserve: 429 from the proxy), `loginServes` (the login as the place of last resort, recorded like any move), `sessionUnavailableError` (503 instead of an unrecorded change of account when the vault or keychain cannot be read); requests are judged by their model (`requestModel`, `modelFamily`, `poolView.forModel`) |
 | `codexproxy.go` | the Codex auth proxy on `127.0.0.1:6662`: codex's model traffic leaves with a pooled ChatGPT account (exec's Codex order, sticky while requests keep coming; only after `codexIdleRepick` with nothing in flight does the next request pick by pace, so a conversation is never moved for balance), a limit benches and sends the request again on the next account, a reserve is never the last resort, WebSockets get 426 |
@@ -170,7 +172,7 @@ ChatGPT logins are a second account kind and share none of the Claude machinery.
 | `main.go` | CLI subcommands and the app entrypoint |
 | `frontend/index.html` | the whole panel: markup, CSS and JS in one file |
 | `frontend/settings.html` | the settings window: tokens, default order, per-project account lists |
-| `web/index.html` | the dashboard template (`page` and `view`), CSS included; `web/htmx.min.js` is vendored |
+| `web/index.html` | the dashboard template (`page`, `view` and one template per section and fragment), CSS and the page's script included; `web/htmx.min.js` is vendored |
 
 State lives in four places: Claude Code's keychain item (its own credentials), `vibemon-accounts`
 (our vault of stored accounts, including headless tokens), and under
@@ -183,8 +185,11 @@ samples, appended by every poll, compacted by size to 14 days).
 
 The dashboard is loopback only and not on port 6666: every browser refuses that port (IRC
 blocklist). `VIBEMON_WEB` overrides the address. It is read-only apart from the column and chart
-selection, which POSTs to `/view`; POSTs require htmx's `HX-Request` header and every request a
-loopback `Host`, which is what keeps a cross-site page or a DNS-rebound one out.
+selection (`POST /view`), the range (`POST /range`) and a poll on demand (`POST /refresh`); each
+answers 204 and the change reaches every open page over its stream (`GET /events`). POSTs require
+htmx's `HX-Request` header and every request a loopback `Host`, which is what keeps a cross-site
+page or a DNS-rebound one out. Nothing it renders is a secret: a session id shows as its first 8
+characters, never more, and no token is ever in the state it renders.
 
 ## Conventions
 
@@ -205,6 +210,7 @@ just check      # test + gofmt + vet
 just run        # build and launch the menu bar app
 just icon       # render the tray glyph and open it — the only way to judge icon.go
 just web-preview # render the dashboard with seeded data and open it in the browser
+just web-e2e    # drive the live dashboard in a headless browser against the seeded fixture
 just install    # build to ~/.local/bin
 just autostart  # LaunchAgent for login start; on Linux a systemd --user unit (Restart=always)
 ```
@@ -228,6 +234,13 @@ Tests are assert-based `testing`, no frameworks. The ones that matter guard the 
 `TestRefreshCodexAuthUsesWhatChangedUnderTheLock` (no second rotation of a refresh token).
 Keep those green. `exec_test.go` drives the headless loop against a fake `claude` script; it asserts
 the resume-under-next-account path and that `ANTHROPIC_API_KEY` never reaches a child.
+
+The dashboard is judged against `webShowcase` in `web_test.go` (two weeks of history, a reserve,
+sessions, one in flight): `just web-preview` renders it to a file, `just web-e2e` serves it from
+the test binary on a random loopback port with sandboxed state (`TestWebE2EServer`) and drives it
+with an installed Playwright through bun (`hack/web-e2e.ts`; no package.json, nothing JS in the
+repo). Neither ever starts the app, binds 6660 to 6662 or reads real state: a running vibemon
+holds those.
 
 Unverified in the real world, treat as such until confirmed: a real `vibemon codex add` (both of
 MaPa's homes were adopted from a manual `codex login`, and the browser flow inside `codexLogin` has

@@ -40,12 +40,27 @@ On Linux it runs headless: the same CLI, proxies, usage monitor and dashboard, w
 ### Dashboard
 
 While the menu bar app runs it also serves a dashboard at <http://127.0.0.1:6660> (tray menu:
-*Open dashboard*): every account as a table, with a column picker for what to show (plan, status,
-session and weekly windows with their reset countdowns, per-model limits, headless turns,
-credentials, fetch time, errors), and rundown charts of each limit over the last 6 hours to 14
-days, so you can see a window climb and reset rather than only its current number. Both selections
-are saved. The page is server-rendered and refreshes itself every minute; nothing leaves your
-machine.
+*Open dashboard*), live as long as it is open:
+
+- **Accounts**: every account as a table, with a column picker for what to show (plan, status,
+  session and weekly windows with their reset countdowns and reserve markers, per-model limits,
+  headless turns, sessions, credentials, fetch time, errors).
+- **Sessions**: what the auth proxy is doing right now, per account the sessions on it in the last
+  hour (the first 8 characters of their id), a mark while a request is in flight, the last answer's
+  status and when each was last seen; requests without a session id, and the Codex proxy's sticky
+  account. When a separate `vibemon proxy` holds the port, the section shows what its
+  `sessions.json` says, which knows nothing in flight.
+- **Rundown**: a chart of each limit over the last 1 hour to 14 days (the switch above the charts),
+  so you can see a window climb and reset rather than only its current number. An account's reserve
+  is the line labelled "keep", with the share above it shaded; the dashed line is the current
+  window's schedule, from 0 at its start to that budget at its reset, so usage above it runs ahead
+  and below it behind, which is what the pace beside the title says. Point at a chart (or tap it)
+  for the value and time.
+
+The page is server-rendered; the server pushes the parts that changed over Server-Sent Events as
+polls land and requests pass the proxy, and the page swaps only those, so a menu you opened stays
+open. The header says whether the stream is live or reconnecting. The selections are saved; nothing
+leaves your machine.
 
 Set `VIBEMON_WEB` (for example `127.0.0.1:8080`) to move it. It deliberately is not on 6666, which
 Chrome, Firefox and Safari all refuse as an unsafe port.
@@ -507,7 +522,12 @@ contain no secrets.
 just check   # test + gofmt + vet
 just run     # build and launch
 just icon    # render the tray glyph and open it
+just web-preview  # the dashboard with sample data, as a static page
+just web-e2e      # the live dashboard in a headless browser, against sample data
 ```
+
+`just web-e2e` needs bun and an installed Playwright (`PLAYWRIGHT_DIR`, a `node_modules/playwright`
+directory); pass a directory to keep screenshots: `just web-e2e /tmp/shots`.
 
 The panel is a single `frontend/index.html` — markup, CSS and JS in one file, embedded with
 `go:embed`. No npm, no build step. See `CLAUDE.md` for the rules around the credential paths.
