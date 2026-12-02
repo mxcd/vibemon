@@ -231,7 +231,20 @@ func (s *PoolService) AddAccount(ctx context.Context, input AddAccountInput) (*m
 	err = s.unitOfWork.Exclusive(ctx, func(claimContext context.Context) error {
 		admit := func(key string, exists bool) error {
 			if !exists {
-				return claimFresh(claimContext, s.accounts, key, who.UserID, s.now())
+				if err := claimFresh(claimContext, s.accounts, key, who.UserID, s.now()); err != nil {
+					return err
+				}
+				// On SQLite the claim is the mutation's own transaction's: when that does not commit,
+				// the credential filed under the claim goes from the vault too, before another writer
+				// comes in (review round 4, finding 2). On PostgreSQL the claim committed on its own and
+				// claimContext carries no transaction, so nothing is registered. A token-only entry
+				// the login merged is not brought back.
+				s.unitOfWork.OnRollback(claimContext, func() {
+					if err := s.pool.Remove(key); err != nil {
+						log.Printf("vibemon serve: forget %s after its add was rolled back: %v", key, err)
+					}
+				})
+				return nil
 			}
 			if err := writableBy(claimContext, s.accounts, s.users, who, key); err != nil {
 				return err

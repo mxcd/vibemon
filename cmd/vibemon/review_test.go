@@ -364,3 +364,46 @@ func TestAddAccountClaimIsVisibleBeforeTheMutationCommits(t *testing.T) {
 		t.Fatalf("the admin's write in the gap: %d %s", adminStatus, adminBody)
 	}
 }
+
+// Review round 4, finding 2 (proof P5): an add whose transaction does not commit (a batch whose
+// second call fails) leaves nothing usable behind: on SQLite the claim rolls back and the credential
+// leaves the vault again, on PostgreSQL the claim committed on its own and the sender owns what the
+// vault holds. Never does the old share of the key reach it.
+func TestARolledBackAddLeavesNoForeignAccount(t *testing.T) {
+	t.Run("sqlite", func(t *testing.T) { rolledBackAddLeavesNoForeignAccount(t, "") })
+	t.Run("postgres", func(t *testing.T) { rolledBackAddLeavesNoForeignAccount(t, testdatabase.PostgresURL(t)) })
+}
+
+func rolledBackAddLeavesNoForeignAccount(t *testing.T, databaseURL string) {
+	app := startTestApplication(t, databaseURL)
+	ada, bob, carol := app.signIn(t, "ada"), app.signIn(t, "bob"), app.signIn(t, "carol")
+	ada.must(http.MethodPost, "/api/v1/accounts", map[string]any{"kind": "claude", "method": "key", "credential": "sk-ant-api03-a",
+		"name": "team-key"}, http.StatusCreated, nil)
+	ada.must(http.MethodPost, "/api/v1/accounts/key:team-key/shares", map[string]any{"userId": carol.me()}, http.StatusNoContent, nil)
+	if err := app.pool.Remove("key:team-key"); err != nil { // the CLI on the server: the vault forgets, the rows stay
+		t.Fatal(err)
+	}
+	status, body := bob.do(http.MethodPost, "/api/v1/batch", []map[string]any{
+		{"target": "addAccount", "body": map[string]any{"kind": "claude", "method": "key", "credential": "sk-ant-api03-bobs", "name": "team-key"}},
+		{"target": "shareAccount", "params": map[string]string{"id": "key:no-such"}, "body": map[string]any{"userId": carol.me()}},
+	})
+	if status < 400 {
+		t.Fatalf("the batch with a failing call: %d %s", status, body)
+	}
+	held := slices.ContainsFunc(app.pool.Accounts(), func(account model.PoolAccount) bool { return account.Key == "key:team-key" })
+	owner := ""
+	for _, account := range ada.overview().Accounts {
+		if account.ID == "key:team-key" {
+			owner = account.OwnerID
+		}
+	}
+	switch {
+	case databaseURL == "" && held:
+		t.Fatalf("the vault kept the rolled back credential, owner %q", owner)
+	case held && owner != bob.me():
+		t.Fatalf("the vault holds bob's credential under the owner %q", owner)
+	}
+	if emails := carol.overview().emails(); len(emails) != 0 {
+		t.Fatalf("carol reaches the key through the old share: %v", emails)
+	}
+}

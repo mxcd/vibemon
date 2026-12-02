@@ -285,6 +285,18 @@ func (d *Database) AfterCommit(ctx context.Context, work func()) {
 	work()
 }
 
+// OnRollback runs work when the transaction in ctx does not commit, before it ends; without a
+// transaction never, since nothing is undone then. For what the transaction's rollback cannot undo
+// itself: a credential filed in the vault under a claim the rollback takes back (review round 4,
+// finding 2).
+func (d *Database) OnRollback(ctx context.Context, work func()) {
+	if transaction := transactionFrom(ctx); transaction != nil {
+		transaction.mutex.Lock()
+		transaction.onRollback = append(transaction.onRollback, work)
+		transaction.mutex.Unlock()
+	}
+}
+
 // Touch reports that a write changed tables: on the transaction in ctx, published when it commits,
 // or at once without one.
 func (d *Database) Touch(ctx context.Context, tables ...string) {

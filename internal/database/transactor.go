@@ -22,6 +22,7 @@ type Transaction struct {
 	mutex       sync.Mutex
 	touched     map[string]struct{}
 	afterCommit []func()
+	onRollback  []func()
 }
 
 // Begin begins the engine's transaction (livewire.Transactor): a read is READ ONLY and, on
@@ -53,10 +54,11 @@ func (d *Database) begin(ctx context.Context, readOnly bool) (*Transaction, erro
 	return &Transaction{database: d, tx: tx, executor: d.wrap(tx), touched: map[string]struct{}{}}, nil
 }
 
-// Commit commits and then publishes the touched tables.
+// Commit commits and then publishes the touched tables. A commit that fails runs the rollback work.
 func (t *Transaction) Commit(context.Context) error {
 	if t.tx != nil {
 		if err := t.tx.Commit(); err != nil {
+			t.undo()
 			return err
 		}
 	}
@@ -71,8 +73,11 @@ func (t *Transaction) Commit(context.Context) error {
 	return nil
 }
 
-// Rollback rolls back; a transaction that already ended is no error.
+// Rollback runs the rollback work and then rolls back, so on SQLite the work runs while the
+// transaction still holds the write lock and no other writer comes in between; a transaction that
+// already ended is no error.
 func (t *Transaction) Rollback(context.Context) error {
+	t.undo()
 	if t.tx == nil {
 		return nil
 	}
@@ -80,6 +85,17 @@ func (t *Transaction) Rollback(context.Context) error {
 		return err
 	}
 	return nil
+}
+
+// undo runs the rollback work once.
+func (t *Transaction) undo() {
+	t.mutex.Lock()
+	work := t.onRollback
+	t.onRollback = nil
+	t.mutex.Unlock()
+	for _, run := range work {
+		run()
+	}
 }
 
 // Handle is what the engine puts into the unit of work's context: the transaction itself, whose

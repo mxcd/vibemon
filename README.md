@@ -527,6 +527,8 @@ with an IdP that file is optional.
   admins. The owner shares an account with other users, who may then send with it; only owners and
   admins replace or remove it, and only admins set the order and the reserves. Users who are no
   admins see the other users' names only.
+- On a server, remove accounts through the dashboard or the API, not with `vibemon remove`: the CLI
+  forgets the vault entry and leaves its owner and shares behind until the key is claimed again.
 - A change the dashboard sends needs the dashboard's origin (`VIBEMON_PUBLIC_URL`) and JSON; keys
   carry no cookie and are not asked for either. In development through vite, set
   `VIBEMON_PUBLIC_URL` to the vite origin.
