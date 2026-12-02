@@ -96,7 +96,7 @@ type tick struct {
 // paceNote is a window's pace as the chart title shows it: the number and what it means, or only the
 // meaning once the budget is spent. Zero without a schedule.
 type paceNote struct {
-	Text, Word, Class string
+	Text, Word string
 }
 
 // Below reports whether pct lies under the budget line, so a severity threshold inside the kept band
@@ -258,20 +258,23 @@ func schedule(g Gauge, length time.Duration, budget float64, since, asOf time.Ti
 	return &segment{xOf(from, since, asOf), yOf(at(from)), xOf(asOf, since, asOf), yOf(at(asOf))}
 }
 
-// paceOf words a window's pace (pace.go): below 1 it runs ahead of its schedule, above 1 behind,
-// and at or under 0 its budget is spent.
+// paceOf words a window's pace (pace.go): below 1 it has used more than its schedule, above 1 less,
+// and at or under 0 its budget is spent. Neither is a warning by itself (the usage level carries
+// the colours), so the words say which side of the schedule it is on and nothing more.
 func paceOf(p float64) paceNote {
+	format := "pace %.1f"
+	if p >= 10 {
+		format = "pace %.0f"
+	}
 	switch {
 	case p <= 0:
-		return paceNote{Word: "budget spent", Class: "critical"}
+		return paceNote{Word: "budget spent"}
 	case p < 0.95:
-		return paceNote{Text: fmt.Sprintf("pace %.1f", p), Word: "ahead", Class: "ahead"}
+		return paceNote{Text: fmt.Sprintf(format, p), Word: "over schedule"}
 	case p <= 1.05:
-		return paceNote{Text: fmt.Sprintf("pace %.1f", p), Word: "on schedule"}
-	case p >= 10:
-		return paceNote{Text: fmt.Sprintf("pace %.0f", p), Word: "behind", Class: "behind"}
+		return paceNote{Text: fmt.Sprintf(format, p), Word: "on schedule"}
 	}
-	return paceNote{Text: fmt.Sprintf("pace %.1f", p), Word: "behind", Class: "behind"}
+	return paceNote{Text: fmt.Sprintf(format, p), Word: "under schedule"}
 }
 
 // fragmentID is a stable element id for the thing named by keys, without the keys themselves (an
@@ -344,10 +347,11 @@ func buildCharts(state panelState, samples []sample, charted map[string]bool, r 
 			if g.gating && a.Reserve > 0 {
 				budget = 100 - a.Reserve
 				c.Reserve, c.BudgetY = a.Reserve, yOf(budget)
-				// The label sits in the kept band, or under the line when the band is too thin for it.
-				c.KeepLabelY = c.BudgetY - 3
-				if c.BudgetY-plotY0 < 11 {
-					c.KeepLabelY = c.BudgetY + 10
+				// The label sits in the kept band's top-left corner, clear of the line, or under the
+				// line when the band is too thin for a line of text with room around it.
+				c.KeepLabelY = plotY0 + 12
+				if c.BudgetY-plotY0 < 16 {
+					c.KeepLabelY = c.BudgetY + 13
 				}
 			}
 			if c.Schedule = schedule(g.Gauge, g.length, budget, since, asOf); c.Schedule != nil {

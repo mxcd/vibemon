@@ -179,8 +179,6 @@
   .chart .top { display: flex; align-items: baseline; gap: 8px; margin-bottom: 6px; }
   .chart .top b { font-weight: 600; }
   .chart .top .pace { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .chart .top .pace.ahead { color: var(--warning); }
-  .chart .top .pace.critical { color: var(--critical); }
   .chart .pct { font-size: 20px; font-weight: 650; margin-left: auto; }
   .warning .top .pct { color: var(--warning); }
   .critical .top .pct { color: var(--critical); }
@@ -198,7 +196,8 @@
   .warning svg polyline { stroke: var(--warning); } .warning svg .end { fill: var(--warning); }
   .critical svg polyline { stroke: var(--critical); } .critical svg .end { fill: var(--critical); }
   svg text { fill: var(--muted); font: 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
-  svg text.keep { font-weight: 600; }
+  /* A halo in the card's colour keeps the label legible where the usage line crosses it. */
+  svg text.keep { font-weight: 600; paint-order: stroke; stroke: var(--surface); stroke-width: 3px; stroke-linejoin: round; }
   .tip {
     position: absolute; z-index: 2; pointer-events: none; transform: translate(-50%, -100%);
     background: var(--text); color: var(--surface); font-size: 12px; font-weight: 500; white-space: nowrap;
@@ -536,7 +535,7 @@
 </section>{{end}}
 
 {{define "chart"}}<div id="{{.ID}}" class="card chart {{.Class}}">
-    <div class="top"><b>{{.Title}}</b>{{with .Pace.Label}}<span class="pace {{$.Pace.Class}}" title="1 is on schedule: spent evenly, the window reaches its budget at the reset. Below 1 the account runs ahead (faster than even), above 1 behind (quota would be left over).">{{.}}</span>{{end}}<span class="pct num">{{pct .Percent}}</span></div>
+    <div class="top"><b>{{.Title}}</b>{{with .Pace.Label}}<span class="pace" title="Pace is how many times its even rate this window would have to be used from now on to reach its budget exactly at the reset: under 1 it has used more than its schedule, over 1 less, and the pool draws on the highest first.">{{.}}</span>{{end}}<span class="pct num">{{pct .Percent}}</span></div>
     <svg viewBox="0 0 320 106" xmlns="http://www.w3.org/2000/svg" data-plot="{{plot}}" data-since="{{.Since}}" data-asof="{{.AsOf}}" role="img" aria-label="{{.Title}} over the range, now {{pct .Percent}}">
       {{if .Reserve}}<rect class="kept" x="28" y="6" width="284" height="{{.KeptHeight}}"/>{{end}}
       <line class="grid" x1="28" x2="312" y1="{{y 0}}" y2="{{y 0}}"/>
@@ -545,7 +544,7 @@
       {{if .Below 80}}<line class="warn" x1="28" x2="312" y1="{{y 80}}" y2="{{y 80}}"/>{{end}}
       {{if .Below 95}}<line class="crit" x1="28" x2="312" y1="{{y 95}}" y2="{{y 95}}"/>{{end}}
       <text x="23" y="{{y 100}}" dy="4" text-anchor="end">100</text><text x="23" y="{{y 50}}" dy="4" text-anchor="end">50</text><text x="23" y="{{y 0}}" text-anchor="end">0</text>
-      {{if .Reserve}}<line class="budget" x1="28" x2="312" y1="{{.BudgetY}}" y2="{{.BudgetY}}"/><text class="keep" x="309" y="{{.KeepLabelY}}" text-anchor="end">keep {{pct .Reserve}}</text>{{end}}
+      {{if .Reserve}}<line class="budget" x1="28" x2="312" y1="{{.BudgetY}}" y2="{{.BudgetY}}"/><text class="keep" x="32" y="{{.KeepLabelY}}">keep {{pct .Reserve}}</text>{{end}}
       {{with .Schedule}}<line class="sched" x1="{{.X1}}" y1="{{.Y1}}" x2="{{.X2}}" y2="{{.Y2}}"/>{{end}}
       {{range .Ticks}}<line class="grid" x1="{{.X}}" x2="{{.X}}" y1="86" y2="90"/><text x="{{.X}}" y="103" text-anchor="middle">{{.Label}}</text>{{end}}
       {{range .Lines}}<polyline points="{{.}}"/>{{end}}

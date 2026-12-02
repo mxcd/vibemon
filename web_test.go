@@ -502,6 +502,10 @@ func TestBuildChartsWithReserve(t *testing.T) {
 		if c := byTitle[name]; c.Reserve != 25 || c.BudgetY != yOf(75) || c.KeptHeight() != yOf(75)-plotY0 {
 			t.Errorf("%s: budget line %+v", name, c)
 		}
+		// The label sits in the band's top-left corner, 8 units clear of the line.
+		if c := byTitle[name]; c.KeepLabelY != plotY0+12 || c.BudgetY-c.KeepLabelY < 8 {
+			t.Errorf("%s: label at %.1f, line at %.1f", name, c.KeepLabelY, c.BudgetY)
+		}
 	}
 	if c := byTitle["c@x.io/gpt-5"]; c.Reserve != 0 || c.Schedule == nil {
 		t.Errorf("a Codex per-model limit never gates: no reserve, but its own window's schedule: %+v", c)
@@ -565,17 +569,18 @@ func TestSchedule(t *testing.T) {
 
 func TestPaceOf(t *testing.T) {
 	for _, tc := range []struct {
-		pace            float64
-		text, word, cls string
+		pace       float64
+		text, word string
 	}{
-		{-0.2, "", "budget spent", "critical"},
-		{0.5, "pace 0.5", "ahead", "ahead"},
-		{1, "pace 1.0", "on schedule", ""},
-		{1.04, "pace 1.0", "on schedule", ""},
-		{2.26, "pace 2.3", "behind", "behind"},
-		{37.4, "pace 37", "behind", "behind"},
+		{-0.2, "", "budget spent"},
+		{0.5, "pace 0.5", "over schedule"},
+		{0.94, "pace 0.9", "over schedule"},
+		{1, "pace 1.0", "on schedule"},
+		{1.04, "pace 1.0", "on schedule"},
+		{2.26, "pace 2.3", "under schedule"},
+		{37.4, "pace 37", "under schedule"},
 	} {
-		if got := paceOf(tc.pace); got != (paceNote{tc.text, tc.word, tc.cls}) {
+		if got := paceOf(tc.pace); got != (paceNote{tc.text, tc.word}) {
 			t.Errorf("%.2f: %+v", tc.pace, got)
 		}
 	}

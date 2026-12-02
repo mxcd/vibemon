@@ -13,7 +13,9 @@ Each chart (one account, one gauge) gets, besides the usage line:
 
 - **Budget line** at `100 - reserve`, labelled `keep 25%` (written like every other percentage on
   the page), with the band above it shaded as kept back; the 80 % and 95 % severity lines are not
-  drawn inside that band. No reserve, no line. The reserve is the current setting drawn over the whole range; its
+  drawn inside that band. The label sits in the band's top-left corner, clear of the line, with a
+  halo in the card's colour so a usage line crossing it does not hide it; a band too thin for it
+  (under about 20 %) puts it under the line instead. No reserve, no line. The reserve is the current setting drawn over the whole range; its
   history is not recorded. It applies to the gating windows (session, weekly, the Claude per-model
   window), as `spentGauge` applies it; Codex's per-model limits (`Extra`) never gate and get none.
 - **Schedule line**, thin and dashed: from 0 % at the current window's start (`reset - length`) to
@@ -21,8 +23,10 @@ Each chart (one account, one gauge) gets, besides the usage line:
   week or a Claude per-model window, `Gauge.WindowSeconds` when the API names one; an `Extra`
   gauge without one has no schedule. No reset known (or a reset already past): no line.
 - **Pace** beside the chart title, the window's own `pace` from `pace.go` against the same budget:
-  above the schedule line is ahead (pace below 1), below it behind (pace above 1), within 5 % of 1
-  reads "on schedule", at or under 0 "budget spent".
+  above the schedule line is "over schedule" (pace below 1), below it "under schedule" (pace above
+  1), within 5 % of 1 "on schedule", at or under 0 "budget spent". The label is neutral: being over
+  or under schedule is not a warning by itself, the usage level carries the colours; its title says
+  what pace is in one sentence. Pace shows in the charts only, not in the table.
 
 A chart is drawn as of the last poll (`panelState.UpdatedAt`), not the wall clock: the x axis ends
 there, the schedule and the pace are taken there. That makes a chart a pure function of the state,
@@ -200,6 +204,9 @@ Dates and times go through one helper each side: `localTime` with the German lay
 - On connect a stream sends everything once rather than diffing against the page it was loaded
   with: one swap right after load, and the same path a reconnect takes.
 - A pace that has run out reads "budget spent" rather than "pace 0".
+- Riker's screenshot review (02.12.2026): pace in neutral words ("over schedule", "under
+  schedule") instead of a coloured "ahead"/"behind", the keep label moved into the band's corner,
+  the session detail collapsed by default.
 - The chart axes' text went from 10 to 12 viewBox units, with the viewBox 6 units taller so the
   tick labels clear the axis.
 - The Codex proxy view is its sticky account and the exchanges in flight; it has no per-session

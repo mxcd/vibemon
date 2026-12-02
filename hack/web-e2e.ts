@@ -64,7 +64,6 @@ try {
   check((await page.$$("#accounts tr:has(td.email:has-text('c@x.io')) .mascot.working")).length === 1, "the Codex proxy's sticky account shows one working mascot");
   const hop = await page.$eval(`${crewA} .mascot.working svg`, (s: Element) => getComputedStyle(s).animationName);
   check(hop === "hop", `a working mascot hops (${hop})`);
-  if (shots) await (await page.$("#accounts tr:has(td.email:has-text('a@x.io'))"))!.screenshot({ path: join(shots, "mascots-1440.png") });
   await page.emulateMedia({ reducedMotion: "reduce" });
   const still = await page.$eval(`${crewA} .mascot.working svg`, (s: Element) => getComputedStyle(s).animationName);
   check(still === "none", `reduced motion stops the hop, the pose stays (${still})`);
@@ -159,12 +158,22 @@ try {
     return out;
   });
   check(small.length === 0, `no text under 12 px at 390 px${small.length ? ": " + [...new Set(small)].join(", ") : ""}`);
-  if (shots) await (await phone.$("#accounts"))!.screenshot({ path: join(shots, "mascots-390.png") });
 
+  // The pictures a person judges the page by: fresh pages at both widths in both schemes, the session
+  // detail collapsed as it loads, and a's row with a mascot in each state.
   if (shots) {
-    await page.screenshot({ path: join(shots, "after-1440x900.png"), fullPage: true });
     await (await page.$("#charts .row"))!.screenshot({ path: join(shots, "reserve-1440.png") });
-    await phone.screenshot({ path: join(shots, "after-390x844.png"), fullPage: true });
+    for (const colorScheme of ["light", "dark"]) {
+      for (const [width, height] of [[1440, 900], [390, 844]]) {
+        const p = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 2, colorScheme });
+        await p.goto(base);
+        await p.waitForSelector("#conn[data-state=live]", { timeout: 5000 });
+        await p.screenshot({ path: join(shots, `page-${width}-${colorScheme}.png`), fullPage: true });
+        const row = width > 700 ? "#accounts tr:has(td.email:has-text('a@x.io'))" : "#accounts";
+        await (await p.$(row))!.screenshot({ path: join(shots, `mascots-${width}-${colorScheme}.png`) });
+        await p.close();
+      }
+    }
     await phone.close();
     console.log(`screenshots in ${shots}`);
   }
