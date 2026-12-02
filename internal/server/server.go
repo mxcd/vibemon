@@ -19,6 +19,7 @@ import (
 	wideeventginadapter "github.com/govengers/wide-event-logger/ginadapter"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/mxcd/vibemon/internal/auditnote"
 	"github.com/mxcd/vibemon/internal/authentication"
 	"github.com/mxcd/vibemon/internal/controller"
 )
@@ -55,7 +56,10 @@ func NewRouter(options *Options) (*gin.Engine, error) {
 	}
 	gin.SetMode(gin.ReleaseMode)
 	router := gin.New()
-	router.Use(gin.Recovery(), wideEvents, requestMetrics, securityHeaders(options.Origin))
+	router.Use(gin.Recovery(), wideEvents, requestMetrics, securityHeaders(options.Origin), func(ginContext *gin.Context) {
+		ginContext.Request = ginContext.Request.WithContext(auditnote.With(ginContext.Request.Context())) // a mutation's audit sentence
+		ginContext.Next()
+	})
 	authginadapter.RegisterRoutes(router, options.Authentication.Routes())
 	authenticated := authginadapter.Middleware(options.Authentication.Middleware)
 	// Who the session is, as govengers/auth answers it: the dashboard's session module reads it.

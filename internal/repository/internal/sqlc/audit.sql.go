@@ -12,9 +12,9 @@ import (
 )
 
 const insertAuditEntry = `-- name: InsertAuditEntry :exec
-INSERT INTO audit_log (id, at, user_id, actor, real_actor, action, parameters, status, request_id, duration_ms)
+INSERT INTO audit_log (id, at, user_id, actor, real_actor, action, parameters, status, request_id, duration_ms, summary)
 VALUES (?1, ?2, ?3, ?4, ?5, ?6,
-        ?7, ?8, ?9, ?10)
+        ?7, ?8, ?9, ?10, ?11)
 `
 
 type InsertAuditEntryParams struct {
@@ -28,6 +28,7 @@ type InsertAuditEntryParams struct {
 	Status     int64
 	RequestID  string
 	DurationMs int64
+	Summary    string
 }
 
 func (q *Queries) InsertAuditEntry(ctx context.Context, arg InsertAuditEntryParams) error {
@@ -42,12 +43,13 @@ func (q *Queries) InsertAuditEntry(ctx context.Context, arg InsertAuditEntryPara
 		arg.Status,
 		arg.RequestID,
 		arg.DurationMs,
+		arg.Summary,
 	)
 	return err
 }
 
 const listAuditEntries = `-- name: ListAuditEntries :many
-SELECT id, at, user_id, actor, real_actor, "action", parameters, status, request_id, duration_ms FROM audit_log ORDER BY at DESC, id DESC LIMIT ?1
+SELECT id, at, user_id, actor, real_actor, "action", parameters, status, request_id, duration_ms, summary FROM audit_log ORDER BY at DESC, id DESC LIMIT ?1
 `
 
 func (q *Queries) ListAuditEntries(ctx context.Context, pageLimit int64) ([]AuditLog, error) {
@@ -70,6 +72,7 @@ func (q *Queries) ListAuditEntries(ctx context.Context, pageLimit int64) ([]Audi
 			&i.Status,
 			&i.RequestID,
 			&i.DurationMs,
+			&i.Summary,
 		); err != nil {
 			return nil, err
 		}
@@ -85,7 +88,7 @@ func (q *Queries) ListAuditEntries(ctx context.Context, pageLimit int64) ([]Audi
 }
 
 const listAuditEntriesOfUser = `-- name: ListAuditEntriesOfUser :many
-SELECT id, at, user_id, actor, real_actor, "action", parameters, status, request_id, duration_ms FROM audit_log WHERE user_id = ?1 ORDER BY at DESC, id DESC LIMIT ?2
+SELECT id, at, user_id, actor, real_actor, "action", parameters, status, request_id, duration_ms, summary FROM audit_log WHERE user_id = ?1 ORDER BY at DESC, id DESC LIMIT ?2
 `
 
 type ListAuditEntriesOfUserParams struct {
@@ -113,6 +116,7 @@ func (q *Queries) ListAuditEntriesOfUser(ctx context.Context, arg ListAuditEntri
 			&i.Status,
 			&i.RequestID,
 			&i.DurationMs,
+			&i.Summary,
 		); err != nil {
 			return nil, err
 		}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"github.com/google/uuid"
 
@@ -104,7 +105,7 @@ func (s *HandoverService) Import(ctx context.Context, raw []byte) (*HandoverRece
 		actor = "user:" + who.UserID
 	}
 	if err := s.audit.Write(ctx, &model.AuditEntry{ID: uuid.Must(uuid.NewV7()).String(), At: now, UserID: who.UserID, Actor: actor,
-		RealActor: actor, Action: "handover", Parameters: string(parameters), Status: 200}); err != nil {
+		RealActor: actor, Action: "handover", Parameters: string(parameters), Summary: handoverSummary(len(keys)), Status: 200}); err != nil {
 		receipt.AuditError = "the accounts are held, the audit entry is missing"
 	}
 	return receipt, nil
@@ -152,4 +153,11 @@ func (s *HandoverService) mayReplace(ctx context.Context, userID string, admin b
 		}
 		return nil
 	}
+}
+
+func handoverSummary(accounts int) string {
+	if accounts == 1 {
+		return "handed one account over from a Mac"
+	}
+	return fmt.Sprintf("handed %d accounts over from a Mac", accounts)
 }

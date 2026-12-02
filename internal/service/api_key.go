@@ -16,6 +16,7 @@ import (
 	"github.com/govengers/auth"
 
 	"github.com/mxcd/vibemon/internal/actor"
+	"github.com/mxcd/vibemon/internal/auditnote"
 	"github.com/mxcd/vibemon/internal/authorization"
 	"github.com/mxcd/vibemon/internal/model"
 	"github.com/mxcd/vibemon/internal/repository"
@@ -103,6 +104,7 @@ func (s *APIKeyService) Create(ctx context.Context, input CreateAPIKeyInput) (*C
 	if err := s.keys.Create(ctx, &key); err != nil {
 		return nil, err
 	}
+	auditnote.Note(ctx, "issued the API key %s (%s)", key.Name, strings.ReplaceAll(model.JoinScopes(scopes), ",", ", "))
 	return &CreatedAPIKey{Key: key, Text: APIKeyPrefix + key.ID + "." + encodedSecret}, nil
 }
 
@@ -126,6 +128,9 @@ func (s *APIKeyService) Revoke(ctx context.Context, id string) error {
 	who, err := s.signedIn(ctx)
 	if err != nil {
 		return err
+	}
+	if key, err := s.keys.Get(ctx, id); err == nil && key.UserID == who.UserID {
+		auditnote.Note(ctx, "revoked the API key %s", key.Name)
 	}
 	return s.keys.Revoke(ctx, who.UserID, id, s.now())
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/govengers/auth"
 
+	"github.com/mxcd/vibemon/internal/auditnote"
 	"github.com/mxcd/vibemon/internal/authorization"
 	"github.com/mxcd/vibemon/internal/model"
 	"github.com/mxcd/vibemon/internal/repository"
@@ -167,6 +168,7 @@ func (s *UserService) SetRole(ctx context.Context, id string, role model.Role) (
 				return err
 			}
 		}
+		auditnote.Note(ctx, "made %s %s", displayOf(user), map[model.Role]string{model.RoleAdmin: "an admin", model.RoleUser: "a user"}[role])
 		return s.users.SetRole(ctx, id, role, s.now())
 	})
 }
@@ -181,6 +183,11 @@ func (s *UserService) SetActive(ctx context.Context, id string, active bool) (*m
 			if err := s.notLastAdmin(ctx); err != nil {
 				return err
 			}
+		}
+		if active {
+			auditnote.Note(ctx, "activated %s", displayOf(user))
+		} else {
+			auditnote.Note(ctx, "deactivated %s", displayOf(user))
 		}
 		return s.users.SetActive(ctx, id, active, s.now())
 	})
@@ -226,13 +233,14 @@ func (s *UserService) notLastAdmin(ctx context.Context) error {
 
 // record writes an audit entry for what a login did, which no livewire mutation covers.
 func (s *UserService) record(ctx context.Context, user *model.User, action string, now time.Time) error {
+	summary := map[string]string{"createUser": "signed in for the first time", "promoteUser": "became an admin through VIBEMON_ADMIN_EMAILS"}[action]
 	actor := "oidc:" + user.Subject
 	parameters, err := json.Marshal(map[string]string{"email": user.Email})
 	if err != nil {
 		return err
 	}
 	return s.audit.Write(ctx, &model.AuditEntry{ID: uuid.Must(uuid.NewV7()).String(), At: now, UserID: user.ID,
-		Actor: actor, RealActor: actor, Action: action, Parameters: string(parameters), Status: 200})
+		Actor: actor, RealActor: actor, Action: action, Parameters: string(parameters), Summary: summary, Status: 200})
 }
 
 func rolesOf(user *model.User) []string {

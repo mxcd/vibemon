@@ -185,7 +185,9 @@ type AuditItem struct {
 	UserID     string    `json:"userId,omitempty"`
 	Actor      string    `json:"actor"`
 	RealActor  string    `json:"realActor"`
+	ActorName  string    `json:"actorName"`
 	Action     string    `json:"action"`
+	Summary    string    `json:"summary"`
 	Parameters string    `json:"parameters"`
 	Status     int       `json:"status"`
 	DurationMs int64     `json:"durationMs"`

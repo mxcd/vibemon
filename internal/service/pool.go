@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/mxcd/vibemon/internal/actor"
+	"github.com/mxcd/vibemon/internal/auditnote"
 	"github.com/mxcd/vibemon/internal/model"
 	"github.com/mxcd/vibemon/internal/repository"
 )
@@ -262,6 +263,11 @@ func (s *PoolService) AddAccount(ctx context.Context, input AddAccountInput) (*m
 	if input.Method == MethodKey {
 		account.Email, account.APIKey = input.Name, true
 	}
+	named := account.Email
+	if named == "" {
+		named = s.emailOf(key)
+	}
+	auditnote.Note(ctx, "added the %s account %s (%s)", kindLabel(input.Kind), named, methodLabel(input.Method))
 	if owner, err := s.accounts.Owner(ctx, key); err == nil {
 		account.OwnerID = owner.UserID
 	}
@@ -277,6 +283,7 @@ func (s *PoolService) RemoveAccount(ctx context.Context, key string) error {
 	if err := s.accounts.Forget(ctx, key); err != nil {
 		return err
 	}
+	auditnote.Note(ctx, "removed the account %s", s.emailOf(key))
 	s.unitOfWork.AfterCommit(ctx, func() {
 		if err := s.pool.Remove(key); err != nil {
 			log.Printf("vibemon serve: forget %s in the vault: %v", key, err)
@@ -301,6 +308,11 @@ func (s *PoolService) SetReserve(ctx context.Context, key string, percent float6
 	if !s.exists(key) {
 		return model.ErrNotFound
 	}
+	if percent == 0 {
+		auditnote.Note(ctx, "removed the reserve of %s", s.emailOf(key))
+	} else {
+		auditnote.Note(ctx, "kept %g %% of %s in reserve", percent, s.emailOf(key))
+	}
 	return s.pool.SetReserve(key, percent)
 }
 
@@ -316,6 +328,11 @@ func (s *PoolService) SetOrder(ctx context.Context, kind string, keys []string) 
 	if err := s.pool.SetOrder(kind, keys); err != nil {
 		return model.Invalid(err.Error())
 	}
+	names := make([]string, 0, len(keys))
+	for _, key := range keys {
+		names = append(names, s.emailOf(key))
+	}
+	auditnote.Note(ctx, "set the %s order: %s", kindLabel(kind), strings.Join(names, ", "))
 	return nil
 }
 
@@ -325,6 +342,7 @@ func (s *PoolService) Refresh(ctx context.Context) error {
 		return err
 	}
 	s.pool.Refresh()
+	auditnote.Note(ctx, "polled every account")
 	return nil
 }
 
@@ -340,9 +358,11 @@ func (s *PoolService) Share(ctx context.Context, key, userID string) error {
 	if a.owners[key] == userID {
 		return model.Invalid("the owner uses the account already")
 	}
-	if _, err := s.users.Get(ctx, userID); err != nil {
+	user, err := s.users.Get(ctx, userID)
+	if err != nil {
 		return err
 	}
+	auditnote.Note(ctx, "shared %s with %s", s.emailOf(key), displayOf(user))
 	_, err = s.accounts.Share(ctx, &model.AccountShare{AccountKey: key, UserID: userID, CreatedBy: a.who.UserID, CreatedAt: s.now()})
 	return err
 }
@@ -351,6 +371,9 @@ func (s *PoolService) Share(ctx context.Context, key, userID string) error {
 func (s *PoolService) Unshare(ctx context.Context, key, userID string) error {
 	if err := s.mustManage(ctx, key); err != nil {
 		return err
+	}
+	if user, err := s.users.Get(ctx, userID); err == nil {
+		auditnote.Note(ctx, "took %s back from %s", s.emailOf(key), displayOf(user))
 	}
 	return s.accounts.Unshare(ctx, key, userID)
 }
@@ -374,4 +397,42 @@ func (s *PoolService) mustManage(ctx context.Context, key string) error {
 
 func (s *PoolService) exists(key string) bool {
 	return slices.ContainsFunc(s.pool.Accounts(), func(account model.PoolAccount) bool { return account.Key == key })
+}
+
+// emailOf is the account's email as the pool shows it, the key when the pool does not know it yet.
+func (s *PoolService) emailOf(key string) string {
+	if key == "auto" {
+		return "auto"
+	}
+	for _, account := range s.pool.Accounts() {
+		if account.Key == key {
+			return account.Email
+		}
+	}
+	return key
+}
+
+func kindLabel(kind string) string {
+	if kind == model.KindCodex {
+		return "Codex"
+	}
+	return "Claude"
+}
+
+func methodLabel(method string) string {
+	switch method {
+	case MethodToken:
+		return "setup-token"
+	case MethodKey:
+		return "API key"
+	}
+	return "login"
+}
+
+// displayOf names a user in an audit sentence.
+func displayOf(user *model.User) string {
+	if user.Name != "" {
+		return user.Name
+	}
+	return user.Email
 }

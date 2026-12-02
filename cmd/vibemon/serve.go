@@ -23,6 +23,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/expfmt"
 
+	"github.com/mxcd/vibemon/internal/auditnote"
 	"github.com/mxcd/vibemon/internal/authentication"
 	"github.com/mxcd/vibemon/internal/controller"
 	"github.com/mxcd/vibemon/internal/core"
@@ -288,13 +289,15 @@ func newServices(c *configuration, db *database.Database, repositories *reposito
 		UserRepository: repositories.users})
 	set.pool, failures[2] = service.NewPoolService(&service.PoolServiceOptions{Pool: options.Pool, AccountRepository: repositories.accounts,
 		UserRepository: repositories.users, UnitOfWork: db})
-	set.audit, failures[3] = service.NewAuditService(&service.AuditServiceOptions{AuditRepository: repositories.audit})
+	set.audit, failures[3] = service.NewAuditService(&service.AuditServiceOptions{AuditRepository: repositories.audit, UserRepository: repositories.users})
 	return &set, errors.Join(failures[:]...)
 }
 
 func newEngine(db *database.Database, repositories *repositorySet, services *serviceSet, identities *authentication.Authentication, origin string) (*livewire.Engine, error) {
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{UserService: services.users, APIKeyService: services.keys,
-		PoolService: services.pool, AuditService: services.audit})
+		PoolService: services.pool, AuditService: services.audit,
+		// a socket frame's mutation gets a place for its audit sentence, as a REST request does
+		StartUnit: func(ctx context.Context, _ livewire.Unit) (context.Context, func()) { return auditnote.With(ctx), nil }})
 	if err != nil {
 		return nil, err
 	}

@@ -183,3 +183,42 @@ func TestRemovedAccountStaysWhenTheTransactionRollsBack(t *testing.T) {
 		t.Fatal("the vault forgot an account whose removal rolled back")
 	}
 }
+
+// Findings 15 and 16: an audit entry says what happened in a sentence with names, and who acted by
+// name; no credential in it.
+func TestAuditSaysWhatHappenedWithNames(t *testing.T) {
+	app := startTestApplication(t, "")
+	ada := app.signIn(t, "ada")
+	carolID := app.signIn(t, "carol").me()
+	ada.must(http.MethodPost, "/api/v1/accounts", map[string]any{"kind": "claude", "method": "token", "credential": "sk-ant-oat01-secret",
+		"email": "max@example.com"}, http.StatusCreated, nil)
+	ada.must(http.MethodPost, "/api/v1/accounts/11111111-1111-4111-8111-111111111111/shares", map[string]any{"userId": carolID}, http.StatusNoContent, nil)
+	ada.must(http.MethodPut, "/api/v1/users/"+carolID+"/role", map[string]any{"role": "admin"}, http.StatusOK, nil)
+	ada.withKey("read", "inference")
+	var audit struct {
+		Items []struct {
+			ActorName string `json:"actorName"`
+			Action    string `json:"action"`
+			Summary   string `json:"summary"`
+		} `json:"items"`
+	}
+	ada.must(http.MethodGet, "/api/v1/audit", nil, http.StatusOK, &audit)
+	said := map[string]string{}
+	for _, entry := range audit.Items {
+		if entry.ActorName == "" || strings.Contains(entry.Summary, "sk-ant") {
+			t.Fatalf("entry %+v", entry)
+		}
+		said[entry.Action] = entry.ActorName + ": " + entry.Summary
+	}
+	for action, want := range map[string]string{
+		"addAccount":   "Ada Lovelace: added the Claude account max@example.com (setup-token)",
+		"shareAccount": "Ada Lovelace: shared team@example.com with Carol Shaw",
+		"setUserRole":  "Ada Lovelace: made Carol Shaw an admin",
+		"createApiKey": "Ada Lovelace: issued the API key test read+inference (read, inference)",
+		"createUser":   "Ada Lovelace: signed in for the first time",
+	} {
+		if said[action] != want {
+			t.Errorf("%s: %q, want %q", action, said[action], want)
+		}
+	}
+}

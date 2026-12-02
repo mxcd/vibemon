@@ -49,7 +49,9 @@ export interface AuditItem {
   userId?: string
   actor: string
   realActor: string
+  actorName: string
   action: string
+  summary: string
   parameters: string
   status: number
   durationMs: number

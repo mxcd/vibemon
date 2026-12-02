@@ -32,7 +32,7 @@ func (r *AuditRepository) Write(ctx context.Context, entry *model.AuditEntry) er
 	err := r.queries(ctx).InsertAuditEntry(ctx, sqlc.InsertAuditEntryParams{
 		ID: entry.ID, At: entry.At, UserID: nullString(entry.UserID), Actor: entry.Actor, RealActor: entry.RealActor,
 		Action: entry.Action, Parameters: entry.Parameters, Status: int64(entry.Status), RequestID: entry.RequestID,
-		DurationMs: entry.Duration.Milliseconds(),
+		DurationMs: entry.Duration.Milliseconds(), Summary: entry.Summary,
 	})
 	if err != nil {
 		return mapError(err)
@@ -58,7 +58,7 @@ func (r *AuditRepository) List(ctx context.Context, userID string) ([]model.Audi
 		entries = append(entries, model.AuditEntry{
 			ID: row.ID, At: row.At.UTC(), UserID: row.UserID.String, Actor: row.Actor, RealActor: row.RealActor,
 			Action: row.Action, Parameters: row.Parameters, Status: int(row.Status), RequestID: row.RequestID,
-			Duration: millis(row.DurationMs),
+			Duration: millis(row.DurationMs), Summary: row.Summary,
 		})
 	}
 	return entries, nil

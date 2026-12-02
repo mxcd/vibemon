@@ -153,4 +153,8 @@ type AuditEntry struct {
 	Status     int
 	RequestID  string
 	Duration   time.Duration
+	// Summary is what the entry says in a sentence, with names; ActorName is who acted, read from the
+	// users when the log is listed (not stored).
+	Summary   string
+	ActorName string
 }

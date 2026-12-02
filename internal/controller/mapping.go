@@ -83,5 +83,6 @@ func toKeyItem(key model.APIKey) api.KeyItem {
 
 func toAuditItem(entry model.AuditEntry) api.AuditItem {
 	return api.AuditItem{ID: entry.ID, At: entry.At, UserID: entry.UserID, Actor: entry.Actor, RealActor: entry.RealActor,
-		Action: entry.Action, Parameters: entry.Parameters, Status: entry.Status, DurationMs: entry.Duration.Milliseconds()}
+		ActorName: entry.ActorName, Action: entry.Action, Summary: entry.Summary, Parameters: entry.Parameters, Status: entry.Status,
+		DurationMs: entry.Duration.Milliseconds()}
 }

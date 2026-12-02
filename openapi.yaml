@@ -149,6 +149,9 @@
           "actor": {
             "type": "string"
           },
+          "actorName": {
+            "type": "string"
+          },
           "at": {
             "format": "date-time",
             "type": "string"
@@ -170,6 +173,9 @@
             "format": "int64",
             "type": "integer"
           },
+          "summary": {
+            "type": "string"
+          },
           "userId": {
             "type": "string"
           }
@@ -179,7 +185,9 @@
           "at",
           "actor",
           "realActor",
+          "actorName",
           "action",
+          "summary",
           "parameters",
           "status",
           "durationMs"

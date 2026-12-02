@@ -45,6 +45,7 @@ type AuditLog struct {
 	Status     int64
 	RequestID  string
 	DurationMs int64
+	Summary    string
 }
 
 type UsageSample struct {

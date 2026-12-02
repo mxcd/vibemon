@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/govengers/livewire"
 
+	"github.com/mxcd/vibemon/internal/auditnote"
 	"github.com/mxcd/vibemon/internal/database"
 	"github.com/mxcd/vibemon/internal/model"
 )
@@ -34,7 +35,8 @@ func (s *LivewireAuditStore) Write(ctx context.Context, entry *livewire.AuditEnt
 		parameters = []byte("{}")
 	}
 	record := &model.AuditEntry{ID: uuid.Must(uuid.NewV7()).String(), At: database.Now(), Action: entry.Mutation,
-		Parameters: string(parameters), Status: entry.Status, RequestID: entry.RequestID, Duration: entry.Duration}
+		Parameters: string(parameters), Status: entry.Status, RequestID: entry.RequestID, Duration: entry.Duration,
+		Summary: auditnote.Take(ctx)}
 	if identity := entry.Identity; identity != nil {
 		record.Actor, record.RealActor = livewire.OwnerKey(identity), livewire.OwnerKey(identity.Real())
 		if identity.UserID != uuid.Nil {
