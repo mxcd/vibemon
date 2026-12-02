@@ -19,11 +19,19 @@ import (
 
 // The Codex auth proxy: codex started with openai_base_url=http://127.0.0.1:6662/backend-api/codex
 // sends its model traffic (/models, /responses) through here, and each request leaves with a pooled
-// ChatGPT account's credentials instead of the user's own. The account is sticky until a limit or a
-// dead login moves it to the next one in exec's Codex order, and the request that hit the limit is
-// sent again on that next account before codex sees anything.
+// ChatGPT account's credentials instead of the user's own. The account is sticky while requests keep
+// coming: a limit or a dead login moves it to the next one in exec's Codex order, and the request
+// that hit the limit is sent again on that next account before codex sees anything. Only after an
+// idle gap does the next request pick by pace again, so a running conversation is never moved to
+// spread the usage.
 
 const defaultCodexProxyAddr = "127.0.0.1:6662"
+
+// codexIdleRepick is how long nothing may have been in flight before the next request picks its
+// account afresh. Whether chatgpt.com accepts a conversation's encrypted reasoning items under an
+// account other than the one that produced them is unverified, so a gap this long stands for the end
+// of a conversation.
+const codexIdleRepick = 10 * time.Minute
 
 func codexProxyAddr() string {
 	if a := os.Getenv("VIBEMON_CODEX_PROXY_ADDR"); a != "" {
@@ -40,31 +48,37 @@ var errNoCodexAccount = errors.New("no pooled Codex account is usable (vibemon p
 type codexAccount struct {
 	Key, Email, Home string
 	// Spent: over exec's ceiling. The proxy does not start on such an account while another has
-	// headroom, but it does not leave one for it either: only a failure moves the sticky choice.
+	// headroom, but it does not leave one for it either: only a failure or an idle gap moves the
+	// sticky choice.
 	Spent bool
 }
 
-// codexPool lists the accounts the proxy may use, in exec's Codex order: rank drops benched and
-// logged-out accounts, and a second pass without a ceiling tells the spent ones apart.
-func codexPool() ([]codexAccount, error) {
+// codexPool lists the accounts the proxy may use, in exec's Codex order with current, the sticky
+// account, as the account in use: rank drops benched and logged-out accounts, and a second pass
+// without a ceiling adds the ones over exec's ceiling, marked Spent. An account over its reserve's
+// budget is in neither pass: a reserve is never the last resort.
+func codexPool(current string) ([]codexAccount, error) {
 	v, err := vaultLoader()
 	if err != nil {
 		return nil, err
 	}
 	p, st := loadPrefs(), readFleet()
 	o := codexPick
+	o.Current = current
 	fresh, _, _ := rank(v, p, &st, o)
 	o.Ceiling = math.Inf(1)
 	usable, _, _ := rank(v, p, &st, o)
-	headroom := map[string]bool{}
-	for _, c := range fresh {
-		headroom[c.Account.UUID] = true
-	}
 	pool := make([]codexAccount, 0, len(usable))
-	for _, c := range usable {
-		a := c.Account
-		pool = append(pool, codexAccount{Key: a.UUID, Email: a.Email, Home: codexHome(a.Email), Spent: !headroom[a.UUID]})
+	listed := map[string]bool{}
+	add := func(cs []candidate, spent bool) {
+		for _, c := range cs {
+			if a := c.Account; !listed[a.UUID] {
+				pool, listed[a.UUID] = append(pool, codexAccount{Key: a.UUID, Email: a.Email, Home: codexHome(a.Email), Spent: spent}), true
+			}
+		}
 	}
+	add(fresh, false)
+	add(usable, true)
 	return pool, nil
 }
 
@@ -74,7 +88,7 @@ type codexCreds struct {
 }
 
 type codexProxy struct {
-	pool func() ([]codexAccount, error)
+	pool func(current string) ([]codexAccount, error)
 	now  func() time.Time
 	next http.RoundTripper
 
@@ -82,11 +96,17 @@ type codexProxy struct {
 	current codexCreds // the sticky account, with its token as read at
 	at      time.Time
 	benched map[string]time.Time // benches this process decided on, kept even if the ledger write fails
+
+	// The exchanges in flight, streams included, and when the last one ended. A lock of their own: the
+	// end of a stream must not wait for another request's token refresh under mu.
+	activity sync.Mutex
+	inFlight int
+	lastEnd  time.Time
 }
 
 // newCodexProxy forwards to upstream with the path unchanged and swaps Authorization and
 // ChatGPT-Account-Id for the pooled account's. pool and now are the seams tests replace.
-func newCodexProxy(upstream *url.URL, pool func() ([]codexAccount, error), now func() time.Time) http.Handler {
+func newCodexProxy(upstream *url.URL, pool func(current string) ([]codexAccount, error), now func() time.Time) http.Handler {
 	p := &codexProxy{pool: pool, now: now, next: http.DefaultTransport, benched: map[string]time.Time{}}
 	rp := &httputil.ReverseProxy{
 		FlushInterval: -1, // SSE: each event goes out the moment it arrives
@@ -122,16 +142,58 @@ func newCodexProxy(upstream *url.URL, pool func() ([]codexAccount, error), now f
 	})
 }
 
-// RoundTrip sends one request with the sticky account and, when the answer is a usage limit or a
-// rejected token, once more with whatever replaces it. Every retry decision is made on the status
-// line, before the response goes back to the ReverseProxy, so nothing has reached codex yet; a
-// stream that fails after its 200 is codex's to handle.
+// RoundTrip counts the exchange as in flight until the ReverseProxy has closed its response body,
+// streamed to the end or cut off.
 func (p *codexProxy) RoundTrip(req *http.Request) (*http.Response, error) {
+	idle, end := p.begin()
+	resp, err := p.exchange(req, idle)
+	if err != nil {
+		end()
+		return nil, err
+	}
+	resp.Body = closeHook{resp.Body, end}
+	return resp, nil
+}
+
+// begin marks an exchange in flight and reports whether the proxy was idle before it: nothing in
+// flight and the last exchange over for codexIdleRepick. end marks it over, once however often it
+// is called.
+func (p *codexProxy) begin() (idle bool, end func()) {
+	p.activity.Lock()
+	defer p.activity.Unlock()
+	idle = p.inFlight == 0 && !p.lastEnd.IsZero() && p.now().Sub(p.lastEnd) >= codexIdleRepick
+	p.inFlight++
+	return idle, sync.OnceFunc(func() {
+		p.activity.Lock()
+		defer p.activity.Unlock()
+		p.inFlight--
+		p.lastEnd = p.now()
+	})
+}
+
+// closeHook runs done when the body is closed.
+type closeHook struct {
+	io.ReadCloser
+	done func()
+}
+
+func (h closeHook) Close() error {
+	err := h.ReadCloser.Close()
+	h.done()
+	return err
+}
+
+// exchange sends one request with the sticky account, or after an idle gap with the one the pool
+// ranks first (repick), and, when the answer is a usage limit or a rejected token, once more with
+// whatever replaces it. Every retry decision is made on the status line, before the response goes
+// back to the ReverseProxy, so nothing has reached codex yet; a stream that fails after its 200 is
+// codex's to handle.
+func (p *codexProxy) exchange(req *http.Request, repick bool) (*http.Response, error) {
 	body, replay, err := keepBody(req)
 	if err != nil {
 		return nil, err
 	}
-	c, err := p.creds(codexCreds{})
+	c, err := p.creds(codexCreds{}, repick)
 	if err != nil {
 		return nil, err
 	}
@@ -149,10 +211,10 @@ func (p *codexProxy) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		p.bench(c.codexAccount, until, reason)
 		note = fmt.Sprintf("%s: %s, benched until %s", c.Email, reason, until.Local().Format("02.01. 15:04"))
-		next, err = p.creds(codexCreds{})
+		next, err = p.creds(codexCreds{}, false)
 	case http.StatusUnauthorized:
 		note = c.Email + ": token rejected"
-		next, err = p.creds(c)
+		next, err = p.creds(c, false)
 	}
 	if note != "" {
 		var again string
@@ -176,20 +238,21 @@ func (p *codexProxy) send(req *http.Request, body []byte, replay bool, c codexCr
 
 // creds returns the account to send with. rejected, when set, is what upstream has just answered
 // 401 to: that account is refreshed (or picks up what codex refreshed meanwhile) before it is used
-// again. The lock is held across the reads and a refresh on purpose: a burst waits for one keychain
-// read and one refresh instead of starting one each.
-func (p *codexProxy) creds(rejected codexCreds) (codexCreds, error) {
+// again. repick drops the sticky account's claim to go first (order). The lock is held across the
+// reads and a refresh on purpose: a burst waits for one keychain read and one refresh instead of
+// starting one each.
+func (p *codexProxy) creds(rejected codexCreds, repick bool) (codexCreds, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()
-	if rejected.token == "" && p.current.token != "" && now.Sub(p.at) < proxyTokenTTL && !codexTokenStale(p.current.token, now) {
+	if !repick && rejected.token == "" && p.current.token != "" && now.Sub(p.at) < proxyTokenTTL && !codexTokenStale(p.current.token, now) {
 		return p.current, nil
 	}
-	pool, err := p.pool()
+	pool, err := p.pool(p.current.Key)
 	if err != nil {
 		return codexCreds{}, err
 	}
-	for _, a := range p.order(pool, now) {
+	for _, a := range p.order(pool, now, repick) {
 		stale := ""
 		if a.Key == rejected.Key {
 			stale = rejected.token
@@ -203,6 +266,9 @@ func (p *codexProxy) creds(rejected codexCreds) (codexCreds, error) {
 		if err != nil {
 			return codexCreds{}, err
 		}
+		if repick && p.current.Key != "" && p.current.Key != a.Key {
+			log.Printf("vibemon codex proxy: idle for %s, moving from %s to %s", codexIdleRepick, p.current.Email, a.Email)
+		}
 		p.current, p.at = c, now
 		return c, nil
 	}
@@ -210,13 +276,15 @@ func (p *codexProxy) creds(rejected codexCreds) (codexCreds, error) {
 }
 
 // order puts the sticky account first, then the rest with headroom, then the spent ones, which still
-// beat refusing the request outright.
-func (p *codexProxy) order(pool []codexAccount, now time.Time) []codexAccount {
+// beat refusing the request outright. After an idle gap (repick) the sticky account has no place of
+// its own: the pool's order holds, where rank keeps it first unless another account is clearly
+// further behind its schedule (stayPut).
+func (p *codexProxy) order(pool []codexAccount, now time.Time, repick bool) []codexAccount {
 	var first, rest, spent []codexAccount
 	for _, a := range pool {
 		switch until, ok := p.benched[a.Key]; {
 		case ok && now.Before(until):
-		case a.Key == p.current.Key:
+		case a.Key == p.current.Key && !repick:
 			first = append(first, a)
 		case a.Spent:
 			spent = append(spent, a)

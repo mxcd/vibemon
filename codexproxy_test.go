@@ -62,7 +62,7 @@ func (c *clock) add(d time.Duration) {
 
 // codexProxyTo starts the Codex proxy in front of upstream. Benches go to a throwaway fleet.json;
 // pool and now replace the vault, the real homes and the clock.
-func codexProxyTo(t *testing.T, upstream http.HandlerFunc, pool func() ([]codexAccount, error), now func() time.Time) string {
+func codexProxyTo(t *testing.T, upstream http.HandlerFunc, pool func(current string) ([]codexAccount, error), now func() time.Time) string {
 	t.Helper()
 	sandbox(t)
 	t.Setenv("VIBEMON_CODEX_PROXY_ADDR", "")
@@ -77,8 +77,8 @@ func codexProxyTo(t *testing.T, upstream http.HandlerFunc, pool func() ([]codexA
 	return p.URL
 }
 
-func poolOf(pool []codexAccount) func() ([]codexAccount, error) {
-	return func() ([]codexAccount, error) { return pool, nil }
+func poolOf(pool []codexAccount) func(string) ([]codexAccount, error) {
+	return func(string) ([]codexAccount, error) { return pool, nil }
 }
 
 func postCodex(t *testing.T, url, body string) (int, string) {
@@ -180,7 +180,7 @@ func TestCodexProxyStaysOnItsAccountUntilItFails(t *testing.T) {
 	var seen []string
 	clk := &clock{t: time.Now()}
 	base := codexProxyTo(t, func(w http.ResponseWriter, r *http.Request) { seen = append(seen, tagOf(r)) },
-		func() ([]codexAccount, error) { mu.Lock(); defer mu.Unlock(); return pool, nil }, clk.now)
+		func(string) ([]codexAccount, error) { mu.Lock(); defer mu.Unlock(); return pool, nil }, clk.now)
 
 	postCodex(t, base+"/backend-api/codex/responses", "{}")
 	mu.Lock()
@@ -418,8 +418,8 @@ func TestCodexProxyGuards(t *testing.T) {
 	}
 }
 
-// The pool is exec's ranking: its order, benches and logins, with spent accounts marked rather
-// than dropped.
+// The pool is exec's ranking: its order, benches and logins, with the accounts over exec's ceiling
+// after it, marked rather than dropped.
 func TestCodexPoolFollowsExecRanking(t *testing.T) {
 	sandbox(t)
 	codexHomes(t, "x@x.io", "y@x.io") // z is in the vault but never logged in
@@ -434,7 +434,7 @@ func TestCodexPoolFollowsExecRanking(t *testing.T) {
 	cacheUsage(map[string]Usage{"codex:y@x.io": {Session: Gauge{Percent: 95, ResetsAt: &later}, FetchedAt: time.Now()}})
 
 	got := func() string {
-		pool, err := codexPool()
+		pool, err := codexPool("")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -444,11 +444,110 @@ func TestCodexPoolFollowsExecRanking(t *testing.T) {
 		}
 		return strings.Join(out, ", ")
 	}
-	if g := got(); g != "y@x.io spent=true, x@x.io spent=false" {
+	if g := got(); g != "x@x.io spent=false, y@x.io spent=true" {
 		t.Errorf("pool = %s", g)
 	}
 	benchAccount("codex:x@x.io", later, "limit")
 	if g := got(); g != "y@x.io spent=true" {
 		t.Errorf("after the bench: %s", g)
+	}
+}
+
+// Sticky while requests keep coming, a long stream included; only after codexIdleRepick with nothing
+// in flight does the next request take the account the pool now ranks first. The pool is asked with
+// the sticky account as the one in use, so rank can keep it first within the margin.
+func TestCodexProxyRepicksOnlyAfterAnIdleGap(t *testing.T) {
+	logs := captureLog(t)
+	accounts := pooled(t, "a@x.io", "b@x.io")
+	var mu sync.Mutex
+	pool, asked := accounts, []string{}
+	clk := &clock{t: time.Now()}
+	release := make(chan struct{})
+	var seen []string
+	base := codexProxyTo(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, tagOf(r))
+		mu.Unlock()
+		if r.URL.Query().Has("stream") {
+			io.WriteString(w, "data: one\n\n")
+			w.(http.Flusher).Flush()
+			<-release
+		}
+	}, func(current string) ([]codexAccount, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		asked = append(asked, current)
+		return pool, nil
+	}, clk.now)
+	post := func(query string) { postCodex(t, base+"/backend-api/codex/responses"+query, "{}") }
+
+	post("")
+	mu.Lock()
+	pool = []codexAccount{accounts[1], accounts[0]} // b is now further behind its schedule
+	mu.Unlock()
+	clk.add(5 * time.Minute)
+	post("")
+
+	// A stream that runs past the gap holds the account for the request that follows it.
+	streaming := make(chan struct{})
+	go func() {
+		resp, err := http.Post(base+"/backend-api/codex/responses?stream", "application/json", strings.NewReader("{}"))
+		if err == nil {
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+		close(streaming)
+	}()
+	for {
+		mu.Lock()
+		n := len(seen)
+		mu.Unlock()
+		if n == 3 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	clk.add(codexIdleRepick + time.Minute)
+	post("")
+	close(release)
+	<-streaming
+
+	clk.add(codexIdleRepick - time.Second)
+	post("")
+	clk.add(codexIdleRepick)
+	post("")
+
+	if want := "a@x.io,a@x.io,a@x.io,a@x.io,a@x.io,b@x.io"; strings.Join(seen, ",") != want {
+		t.Errorf("accounts upstream = %v, want %s", seen, want)
+	}
+	if last := asked[len(asked)-1]; last != codexKey("a@x.io") {
+		t.Errorf("the pool must be asked with the sticky account in use, got %q", last)
+	}
+	if !strings.Contains(logs.String(), "moving from a@x.io to b@x.io") {
+		t.Errorf("the re-pick must be logged: %q", logs.String())
+	}
+}
+
+// A reserve is never the last resort: an account over exec's ceiling still serves when nothing else
+// can, one over its reserve's budget does not, and with only those left codex gets a 503.
+func TestCodexPoolNeverFallsBackOnAReserve(t *testing.T) {
+	base := codexProxyTo(t, func(w http.ResponseWriter, r *http.Request) {}, codexPool, time.Now)
+	codexHomes(t, "x@x.io", "y@x.io")
+	v := testVault()
+	vaultLoader = func() (Vault, error) { return v, nil }
+	t.Cleanup(func() { vaultLoader = loadVault })
+	if err := savePrefs(prefs{Reserve: map[string]float64{"codex:x@x.io": 30}}); err != nil {
+		t.Fatal(err)
+	}
+	later := time.Now().Add(48 * time.Hour)
+	cacheUsage(map[string]Usage{"codex:x@x.io": weekly(75, &later), "codex:y@x.io": weekly(95, &later)})
+
+	pool, err := codexPool("")
+	if err != nil || len(pool) != 1 || pool[0].Email != "y@x.io" || !pool[0].Spent {
+		t.Fatalf("pool = %+v, %v; want only y, marked spent", pool, err)
+	}
+	cacheUsage(map[string]Usage{"codex:y@x.io": weekly(100, &later)})
+	if status, body := postCodex(t, base+"/backend-api/codex/responses", "{}"); status != http.StatusServiceUnavailable || !strings.Contains(body, "no pooled Codex account") {
+		t.Errorf("only reserve-spent and limited accounts left: %d %q", status, body)
 	}
 }

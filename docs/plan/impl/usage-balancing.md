@@ -110,6 +110,13 @@ unverified, so the Codex proxy must not move a running conversation for balance.
   reserve budget. The proxy answers 503 as today when nothing else is left.
 - `exec --kind codex` is one turn per run: it takes the highest pace, no stickiness.
 
+As built: "idle" is nothing in flight, a stream counting until the ReverseProxy closes its body,
+and the last exchange over for `codexIdleRepick`, rather than only the time since the last request
+arrived: a reasoning stream that runs for minutes followed by a tool call would otherwise read as a
+gap. `codexPool(current)` takes the sticky key for rank's `Current` and lists the accounts in the
+order of the pass at exec's ceiling, the ones only the uncapped pass admits after them, so the proxy
+and exec agree on the order wherever the auto slot puts the accounts.
+
 ## Surfaces
 
 - `candidate.Pace` (`"pace"` in `pick --json`, 2 decimals), `vibemon pick` prints it per row.
