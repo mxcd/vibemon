@@ -26,6 +26,9 @@ from here invalidates the running session's token and logs the user out. `usageF
 account's token straight from the keychain and only ever refreshes *parked* accounts. `takeOver`
 (the auth proxy on a limit, auto-switch) refreshes the account it is about to switch to while that
 one is still parked, under `vault.lock`, and never the one it leaves.
+In server mode there is no active account: `serve` never reads Claude Code's login, refreshes every
+login in its vault and is the only process that may; `freshOAuth` re-reads the vault under
+`vault.lock` before it refreshes.
 
 **4. Classify HTTP failures before acting on them.**
 `/api/oauth/usage` rate limits per account. A 429 means "ask later"; only 400/401/403 mean the grant
@@ -131,7 +134,7 @@ ChatGPT logins are a second account kind and share none of the Claude machinery.
   The usage poll and `exec` still never refresh: the poll runs every tick for every account, and
   codex itself neither locks nor writes atomically, so every refresh is a rotation a running codex
   could race. The email and plan always come from the usage endpoint, never from what the user
-  typed.
+  typed. In server mode the poll refreshes a stale token too: no codex runs in a pooled home there.
 - **`~/.codex` is MaPa's interactive login and is never moved, symlinked, registered or
   refreshed.** It is not a pooled account: the proxy never sends with it, and `refreshCodexAuth`
   refuses it outright. Only `config.toml` is shared into a newly created home, by symlink, which is
@@ -169,6 +172,13 @@ ChatGPT logins are a second account kind and share none of the Claude machinery.
 | `proxy.go` | the auth proxy on `127.0.0.1:6661`: a request with a Claude Code session id leaves with its session's account (`sessions.go`), any other with the active account's token (read-only, 5 s cache, dropped on a 401); a usage-limit 429 (`anthropic-ratelimit-unified-status: rejected`) benches the account and, when it is the active login, switches to the first usable one in the order (`moveOffLimit`, one switch per burst, never back to an account the same request was refused on, at most as many passes as accounts) and sends the request again, until an account answers; inside the proxy an account is its token, never its uuid; the replay pieces both proxies share. A switch writes the keychain first and `~/.claude.json` second, and the proxy takes no lock, so a read can tear: `activeCreds` re-reads the identity around the token, which only rules out an old token with a new identity; a new token with the old identity passes, and `moveOffLimit` catches it by deciding under vault.lock, by the refused token, which account was refused. That token decision is load-bearing: do not drop it as redundant with the uuid |
 | `sessions.go` | session affinity on the auth proxy: `sessionBook` (session id to account, `sessions.json`, written when an assignment changes and at most every 10 minutes per session otherwise, 30 days without the session forget it, capped at `sessionBookCap`; a session keeps its account for as long as it can run, however long it was silent), `assignSession` (named accounts in list order; among the auto slot's, the fewest sessions seen within `sessionLoadWindow` within `switchMargin` of the first), `parkedCreds` and `refreshForSession` (rule 6, refreshes backed off by `backoffs`), `renewRejected` (a 401 on a parked token gets one refresh, or the same token when none comes of it, and a resend on the same account before the session moves), `activeKey` (a read a switch may have torn is read again), `loginCreds` (the hard reserve: 429 from the proxy), `loginServes` (the login as the place of last resort, recorded like any move), `sessionUnavailableError` (503 instead of an unrecorded change of account when the vault or keychain cannot be read); requests are judged by their model (`requestModel`, `modelFamily`, `poolView.forModel`) |
 | `codexproxy.go` | the Codex auth proxy on `127.0.0.1:6662`: codex's model traffic leaves with a pooled ChatGPT account (exec's Codex order, sticky while requests keep coming; only after `codexIdleRepick` with nothing in flight does the next request pick by pace, so a conversation is never moved for balance), a limit benches and sends the request again on the next account, a reserve is never the last resort, WebSockets get 426 |
+| `serve.go` | `vibemon serve`: `server.json` (`loadServerConfig`, `serverConfigPath`), the admission of a request in the order of plan 8.1, the two listeners, `serve.lock`, the drain on SIGTERM, `loadState` (a vault that does not parse refuses the start) |
+| `runtoken.go` | the run token `vmr1.<keyId>.<workerId>.<expiry>.<mac>`: `signRunToken`, `parseRunToken` (form, key id, MAC, expiry, in that order), `vibemon run-token` |
+| `runs.go` | the run table under `server.mu` (a leaf lock): `pick` (an account per run, `runsPerAccount`, a codex run keeps its sort), the ranking cache, totals and spend, `runs.json` (a torn one is set aside: `resetRuns`) |
+| `serveproxy.go` | the server's `RoundTripper`: the credential per account kind, `freshOAuth`, URL and `Host` per attempt, limit and 401 handling, the answer's header strip, standing from headers |
+| `meter.go` | the usage parsers (Anthropic and OpenAI, stream and JSON), `priceOf`, `costMicroUSD`, the embedded `prices.json` |
+| `holo.go` | the calls to holo: ended runs (`readGrants`, `firstGrants` before the first request), usage (`reportUsage`), retention of run records (`retain`) |
+| `metrics.go` | the hand-written Prometheus registry, its counters, and the gauges set at each scrape (`collectGauges`) |
 | `limits.go` | limit message classifier and reset-time parser |
 | `icon.go` | macOS only: the CRT tray glyph, drawn in code |
 | `main.go` | CLI subcommands and the app entrypoint |
@@ -183,7 +193,9 @@ too; `VIBEMON_STATE` overrides it): `prefs.json` (display,
 auto-switch, exec policies, reserves, the dashboard's column selection, never secrets), `fleet.json` (turns,
 benches, usage cache, written under a flock by every exec and by the monitor), `sessions.json`
 (which account each proxied session runs on, written by the auth proxy) and `history.jsonl` (usage
-samples, appended by every poll, compacted by size to 14 days).
+samples, appended by every poll, compacted by size to 14 days). `vibemon serve` adds `runs.json` (the
+run table, 0600, written at most once a second and at shutdown) and `serve.lock` beside them, and
+reads `server.json` (`--config`, `VIBEMON_CONFIG`, else the state directory).
 
 The dashboard is loopback only and not on port 6666: every browser refuses that port (IRC
 blocklist). `VIBEMON_WEB` overrides the address. It is read-only apart from the column and chart
@@ -192,6 +204,26 @@ answers 204 and the change reaches every open page over its stream (`GET /events
 htmx's `HX-Request` header and every request a loopback `Host`, which is what keeps a cross-site
 page or a DNS-rebound one out. Nothing it renders is a secret: a session id shows as its first 8
 characters, never more, and no token is ever in the state it renders.
+
+## Server mode
+
+`vibemon serve` (plan `docs/plan/impl/server-mode.md` on branch `plan/server-mode`, README "Server
+mode") is the hosted service of holo's factory. Its rules on top of the six above:
+
+- **The run token never goes upstream.** `Authorization` and `x-api-key` are removed and the
+  account's credential set per attempt; with no account nothing is sent. Nothing of a request
+  refused before its token checked out is logged.
+- **One server per state directory** (`serve.lock`), one replica, `Recreate`: each login has
+  exactly one refresher. The server never calls `switchTo`, `takeOver`, `moveOffLimit`,
+  `activeCreds` or `ccOAuth`, and never reads or writes Claude Code's credentials.
+- **Lock order:** `monitor.mu` (the poll), then `vault.lock` (`vaultLock`, which fails closed:
+  without the lock nothing is refreshed), then `fleet.json.lock`, and a Codex home's
+  `.vibemon-refresh.lock` alone or under `vault.lock`, never with `vault.lock` taken after it.
+  `server.mu` is a leaf: nothing else is taken while it is held, and no file or network call
+  happens under it.
+- **holo's contract** (plan section 6, holo's phase 2 C7.6 and C8): grants at
+  `GET /api/v1/vibemon-endpoints/{endpointId}/grants`, usage at `POST /api/v1/vibemon/usage`, both
+  with the endpoint's key; `holo.url` carries no path. Totals, never increments.
 
 ## Conventions
 
@@ -286,4 +318,7 @@ Linux has only run in a `golang` container (tests, and an offline smoke of the C
 headless start): unverified are a real `claude auth login` plus `capture` on a Linux box, the systemd
 unit under linger, and when a session off the proxy notices a switched `.credentials.json` (the
 bundle drops its cached token on an mtime change, but when a running session checks is not known,
-so the restart advice stands).
+so the restart advice stands). `vibemon serve` has run against local stand-ins, an `httptest` holo
+and in its image (both platforms, read-only, every capability dropped) only; its checks C1 to C15
+are open, each with what settles it, in the README's "What has been checked, what is open", and a
+line leaves that table when its check holds.

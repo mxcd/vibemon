@@ -316,7 +316,11 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 	// The CLI writes the orders and reserves while the app runs; they are read on every tick.
 	saved := loadPrefs()
 	if len(v) == 0 {
-		m.state = panelState{Notice: "No accounts yet: log in with Claude Code, then Capture (vibemon capture).", UpdatedAt: time.Now()}
+		notice := "No accounts yet: log in with Claude Code, then Capture (vibemon capture)."
+		if m.server {
+			notice = serverNoAccounts
+		}
+		m.state = panelState{Notice: notice, UpdatedAt: time.Now()}
 		m.publish()
 		return false
 	}

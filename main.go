@@ -187,13 +187,27 @@ func cmdCapture(args []string) error {
 	return nil
 }
 
+// serverNoAccounts is the empty vault's message where no Claude Code runs to capture from: a server
+// takes its accounts on stdin.
+const serverNoAccounts = "no accounts stored — pipe one in: vibemon add-token <email> < token.txt, " +
+	"vibemon capture --stdin < .credentials.json, vibemon codex add --auth-stdin < auth.json, or vibemon add-key <name> < key.txt"
+
+// noAccounts is desktop's message, or the server's where VIBEMON_CONFIG is set (the image sets it; a
+// desktop never needs it).
+func noAccounts(desktop string) string {
+	if os.Getenv("VIBEMON_CONFIG") != "" {
+		return serverNoAccounts
+	}
+	return desktop
+}
+
 func cmdList() error {
 	v, err := loadVault()
 	if err != nil {
 		return err
 	}
 	if len(v) == 0 {
-		fmt.Println("no accounts stored — run `vibemon capture` while Claude Code is logged in")
+		fmt.Println(noAccounts("no accounts stored — run `vibemon capture` while Claude Code is logged in"))
 		return nil
 	}
 	active := activeUUID(v)
@@ -403,7 +417,7 @@ func cmdUsage() error {
 		return err
 	}
 	if len(v) == 0 {
-		fmt.Println("no accounts stored — run `vibemon capture` first")
+		fmt.Println(noAccounts("no accounts stored — run `vibemon capture` first"))
 		return nil
 	}
 	active := activeUUID(v)

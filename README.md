@@ -9,7 +9,8 @@ watches every account you own — not just the one you are signed into — and s
 in a click.
 
 On Linux it runs headless: the same CLI, proxies, usage monitor and dashboard, without the menu bar
-(see [Linux](#linux-headless)).
+(see [Linux](#linux-headless)), and `vibemon serve` runs it as a hosted service for an agent factory
+whose sessions hold no login (see [Server mode](#server-mode-vibemon-serve)).
 
 <p align="center">
   <img src="docs/panel.png" alt="The vibemon panel: session, weekly and per-model gauges over a list of accounts" width="360">
@@ -153,6 +154,251 @@ What the menu bar's windows set lives in `~/.config/vibemon/prefs.json` instead,
 their vault key, which `jq 'map_values(.email)' ~/.config/vibemon/vault.json` lists, and a list may
 hold `"auto"` (see [Account order](#account-order-the-auto-slot-and-reserves)). Reserves are set with `vibemon reserve`,
 headless tokens with `vibemon add-token`.
+
+## Server mode (`vibemon serve`)
+
+`vibemon serve` runs vibemon as a hosted service for an agent factory
+([govengers/holo](https://github.com/govengers/holo)). The factory's sessions run in containers
+that hold no login, only the server's URL and a run token holo issued for that one run.
+
+- **Admission without a call to holo.** A request goes through only with a valid run token
+  (`vmr1.<keyId>.<workerId>.<expiry>.<mac>`, an HMAC with a secret the server shares with holo).
+  The token never goes upstream.
+- **One account per run.** Each run keeps one of the server's accounts for its whole life, at most
+  `runsPerAccount` live runs per subscription account. When a usage limit refuses the request, the
+  run moves to the next account before the session sees the limit.
+- **Three kinds of account in one ranking.** Subscription logins, setup-tokens and API keys. The
+  server is the only process that refreshes the logins it holds.
+- **Tokens and cost per run.** Counted per run, model and billing, priced from an embedded table
+  (`prices.json`), and reported to holo every 60 s. Every 10 s the server reads from holo which
+  runs have ended, and refuses their tokens.
+- **Endpoints and ports.** One public listener (`:6661`) carries both harnesses: Claude Code's
+  paths at the root, codex's under `/backend-api/codex`. Health and metrics are on `:6663`. The
+  dashboard stays on the pod's loopback. TLS belongs to the ingress or a reverse proxy in front.
+
+The menu bar app, a bare `vibemon` on Linux and `vibemon proxy` are not changed by it.
+
+> **One server, one volume, and the server alone holds its logins.** Refreshing a login ends the
+> refresh token that was used. `vibemon serve` refreshes every login it holds, so nothing else may:
+> run one replica, on one volume with one writer, and stop the old instance before the new one
+> starts. A login you give to a server must exist nowhere else: not in the vault of the menu bar
+> app, not in a Claude Code or codex home, not on a second server. Log in for the server in a
+> throwaway directory, pipe the file in, delete the directory. The same account on your laptop is
+> a login of its own.
+>
+> **A backup does not bring a login back.** The first refresh after a backup ended the token the
+> backup holds. Setup-tokens and API keys survive a restore; logins are logged in again. A server
+> that is down for four weeks loses its Claude logins.
+>
+> **Whoever holds a valid run token spends your accounts.** The server checks the token, the path
+> and nothing else about a client. Keep the token secrets and the volume as you keep the logins.
+>
+> **A subscription is yours.** Anthropic's terms allow the real Claude Code on your own
+> subscription and name API keys as the way for work on behalf of others. A factory that works
+> tickets of more than one person belongs on API-key accounts: `vibemon add-key`, then put the key
+> first in `vibemon order`.
+
+### Configuration: `server.json`
+
+Read once at start from `--config`, else `VIBEMON_CONFIG` (the image sets `/config/server.json`),
+else `$VIBEMON_STATE/server.json`. It holds no secret, only paths to them, so it can be a
+ConfigMap. [`deploy/server.example.json`](deploy/server.example.json) is a full example.
+`serve` exits with a message that names the field when anything in it is wrong.
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `listen` | `:6661` | the public listener: both harnesses |
+| `ops` | `:6663` | `/healthz`, `/readyz`, `/metrics`; never behind the ingress |
+| `runsPerAccount` | 3 | live runs per subscription account before the next one is used; 0 means no bound; a key account has none |
+| `runInflight` | 16 | requests of one run in flight at once; above it 429 with `Retry-After: 1` |
+| `maxInflight` | 64 | requests in flight on the listener; above it 503. Times the largest body (32 MiB) it bounds memory |
+| `drainSeconds` | 100 | how long SIGTERM waits for streams before it closes them |
+| `usageKeepDays` | 30 | how long a run's totals holo never acknowledged are kept and sent again |
+| `pricesFile` | empty | replaces the embedded `prices.json` |
+| `endpoints[].keyId` | required | the token secret's key id; two entries share one `holo` block during a rotation |
+| `endpoints[].harness` | required | `claude` or `codex`: which paths its tokens open |
+| `endpoints[].secretFile` | required | the token secret, at least 32 bytes; a file readable by others is refused |
+| `endpoints[].holo` | absent | `url`, `endpointId`, `keyFile`, all three required; without it no grants are read and no usage is pushed |
+| `endpoints[].holo.url` | required | holo's base URL **without a path** (`https://holo.example.org`, not `.../api/v1`): vibemon appends `/api/v1/vibemon-endpoints/{endpointId}/grants` and `/api/v1/vibemon/usage` itself |
+| `endpoints[].holo.keyFile` | required | the API key of the endpoint's machine user in holo; trimmed, never readable by others |
+
+holo's "Add endpoint" dialog prints the entry of `endpoints[]` with the paths left to you. The
+environment variable `VIBEMON_WEB` must be a loopback address or `off` in server mode.
+
+### Getting accounts in without a desktop
+
+Nothing interactive runs in the container: there is no shell, no `claude` and no `codex` in the
+image. Make a credential on any machine and pipe it in. The prefix is `kubectl -n vibemon exec -i
+deploy/vibemon --` or `docker exec -i vibemon`.
+
+| Account | Procedure |
+|---------|-----------|
+| Claude setup-token | `claude setup-token` on any machine with a browser; then `<prefix> vibemon add-token you@example.com < token.txt`; delete the file |
+| Claude login | on a Linux machine or container with `claude`: `CLAUDE_CONFIG_DIR=$(mktemp -d) claude auth login`; then `<prefix> vibemon capture --stdin < "$CLAUDE_CONFIG_DIR/.credentials.json"`; then delete that directory. Never log out there and never use it again. On macOS the login goes to the keychain, so do this on Linux |
+| ChatGPT login | `CODEX_HOME=$(mktemp -d) codex login`; then `<prefix> vibemon codex add --auth-stdin < "$CODEX_HOME/auth.json"`; delete the directory |
+| API key | `<prefix> vibemon add-key [--kind codex] [--budget 200] <name> < key.txt` (`--budget`: US dollars per month, counted by vibemon) |
+
+Then `<prefix> vibemon order auto <name of a key>` (the order; an order without a Claude account
+reads as `auto`, and a key the order does not name goes after every subscription account) and
+`<prefix> vibemon list`. A login whose capture could not be filed after its refresh is kept, and
+`<prefix> vibemon capture --pending` files it. `vibemon run-token --key <keyId> --worker <uuid>`
+prints a token for a smoke test.
+
+### Docker
+
+```sh
+docker volume create vibemon-data
+docker run -d --name vibemon --restart unless-stopped \
+  -p 127.0.0.1:6661:6661 -p 127.0.0.1:6663:6663 \
+  -v vibemon-data:/data -v /etc/vibemon:/config:ro -v /etc/vibemon/secrets:/secrets:ro \
+  --read-only --cap-drop ALL \
+  ghcr.io/mxcd/vibemon:v0.5.0
+docker exec -i vibemon vibemon add-token you@example.com < token.txt
+docker exec vibemon vibemon list
+```
+
+A reverse proxy on the host terminates TLS and forwards to `127.0.0.1:6661`. `/etc/vibemon` holds
+`server.json`. The secret files are owned by uid 65532 with mode 0400. `just image` builds the
+image locally.
+
+### Kubernetes
+
+[`deploy/kubernetes/`](deploy/kubernetes) holds plain manifests with a `kustomization.yaml`, and
+[`deploy/argocd-application.yaml`](deploy/argocd-application.yaml) points an ArgoCD `Application`
+at them at a tag.
+- **Deployment:** one replica, `strategy: Recreate` (the old pod stops before the new one starts:
+  one refresher), non-root, a read-only root, no service account token.
+- **Mounts:** `/data` (the claim), `/config` (the ConfigMap), `/secrets` (a Secret named
+  `vibemon-secrets`, shaped as `secret.example.yaml` shows and put in place by your own means; it is
+  not in the kustomization).
+- **Claim:** ArgoCD never prunes or deletes it (`Prune=false,Delete=false`), because it holds every
+  login.
+- **Network:** the Ingress routes `/` to port 6661 only. The NetworkPolicy admits 6661 from the
+  ingress controller and 6663 from monitoring.
+
+Adjust before the first deploy:
+
+- **NetworkPolicy namespaces:** `traefik` and `monitoring` are placeholders. On k3s, Traefik runs in
+  `kube-system`, and a Traefik on `hostNetwork` is not matched by a namespace selector at all: allow
+  its nodes with an `ipBlock`.
+- **`ReadWriteOncePod`** is enforced only for CSI volumes. On a non-CSI storage class (k3s
+  `local-path`) use `ReadWriteOnce`. Never use NFS: every lock is `flock`.
+- **The image:** the first tag's `publish` job creates `ghcr.io/mxcd/vibemon` as a private
+  package. Make it public in the package settings, or give the cluster a pull secret. The package's
+  first push must come from that workflow, never from a laptop, or the workflow can never write it.
+
+An upgrade is a new image tag: the pod stops, and the next one starts 10 to 20 s later. Sessions
+retry meanwhile. A rotation of a token secret takes three steps:
+1. Add the new key id and secret to the Secret and to `server.json`, and let the pod restart.
+2. Activate the new secret in holo.
+3. Remove the old pair once the longest `maxRunSeconds` of the endpoint's roles plus one hour has
+   passed (at most 25 h).
+
+**Recovery.** There is no shell in the image, so every way in is a verb of the binary on stdin
+(above).
+- **`runs.json` that does not parse** (a crash while it was written): `serve` moves it to
+  `runs.json.corrupt-<unix time>`, logs the path and the key accounts whose month's spend restarts
+  at 0, counts `vibemon_state_reset_total{file="runs.json"}`, and starts with an empty run table.
+  Before it admits the first request it reads the ended runs from holo, for at most 10 s.
+- **`vault.json` that does not parse** refuses the start, because it holds every login. The pod
+  crash-loops and the message names the file. Mending it needs a shell, so mount the claim
+  elsewhere:
+
+  ```sh
+  kubectl -n vibemon scale deploy/vibemon --replicas 0
+  kubectl -n vibemon run fix --rm -it --restart Never --image busybox:1.37 --overrides \
+    '{"spec":{"securityContext":{"runAsUser":65532},"volumes":[{"name":"d","persistentVolumeClaim":{"claimName":"vibemon-data"}}],
+      "containers":[{"name":"fix","image":"busybox:1.37","stdin":true,"tty":true,"volumeMounts":[{"name":"d","mountPath":"/data"}]}]}}'
+  kubectl -n vibemon scale deploy/vibemon --replicas 1
+  ```
+
+  With Docker: `docker run --rm -it -v vibemon-data:/data busybox:1.37`.
+- **Logins after a restore from a backup:** log in again (see the boxed paragraph above).
+
+### Dashboard, health, metrics, alerts
+
+- **Dashboard:** `kubectl -n vibemon port-forward deploy/vibemon 6660:6660`, then
+  <http://localhost:6660>. No account is "active" on a server.
+- **`/healthz`:** 200 while the process serves.
+- **`/readyz`:** 200 when the vault can be read. "No usable account" does not make it unready; the
+  admission's 503 says more.
+- **`/metrics`:** Prometheus text format. Label values come from closed sets: the harness (`claude`,
+  `codex`), an account's email or a key's name, a model of the price table or `other`. Never a
+  worker, run, token or key id.
+
+| Metric | Type | What it says |
+|--------|------|--------------|
+| `vibemon_build_info{version}` | gauge | the running build |
+| `vibemon_proxy_requests_total{harness,code}`, `vibemon_proxy_refused_total{harness,reason}` | counters | requests, and admission's refusals by reason (`missing`, `mac`, `expired`, `ended`, `path`, `run-busy`, `no-account`, ...) |
+| `vibemon_proxy_inflight{harness}` | gauge | requests in flight |
+| `vibemon_runs{harness,account}` | gauge | live runs per account |
+| `vibemon_account_usable{harness,account}` | gauge | 1 when the account can take a new run now **for some model** (an account full on one model's window still serves the others) |
+| `vibemon_account_needs_login{harness,account}` | gauge | 1 when the account's **credential must be renewed or replaced**: a dead login, or a login, setup-token or key upstream rejected |
+| `vibemon_account_window_percent{harness,account,window}` | gauge | `session` and `weekly` utilisation |
+| `vibemon_account_moves_total{harness,reason}` | counter | runs moved (`limit`, `login`, `removed`) |
+| `vibemon_refresh_total{harness,outcome}` | counter | the server's login refreshes |
+| `vibemon_usage_tokens_total`, `vibemon_usage_cost_usd_total` | counters | metered tokens and cost |
+| `vibemon_usage_unpriced_tokens_total{harness}`, `vibemon_usage_unreadable_total{harness}` | counters | tokens of a model without a price (counted at the vendor's highest price), answers the meter could not read |
+| `vibemon_usage_unreported_runs` | gauge | runs whose totals holo has not acknowledged |
+| `vibemon_usage_dropped_runs_total` | counter | run records deleted after `usageKeepDays` without holo's acknowledgement |
+| `vibemon_holo_calls_total{call,outcome}` | counter | grants and usage calls: `ok`, `failed` (holo unreachable), `refused` (401/403/404/400: a configuration error) |
+| `vibemon_holo_grants_age_seconds` | gauge | age of the oldest endpoint's last answered grants read (from the start until the first) |
+| `vibemon_state_reset_total{file}` | counter | state files set aside at start because they did not parse |
+
+Alert rules worth having:
+
+```yaml
+groups:
+  - name: vibemon
+    rules:
+      - alert: VibemonCredentialDead          # renew it: capture --stdin, add-token, add-key, codex add --auth-stdin
+        expr: vibemon_account_needs_login == 1
+      - alert: VibemonNoUsableAccount         # every account of a harness is benched, full on every model, or dead
+        expr: max by (harness) (vibemon_account_usable) == 0
+        for: 5m
+      - alert: VibemonHoloGrantsStale         # ended runs' tokens stay valid while this grows
+        expr: vibemon_holo_grants_age_seconds > 120
+      - alert: VibemonHoloConfigError         # a wrong holo.endpointId or keyFile; before holo's release 2b, usage 404s count here too
+        expr: increase(vibemon_holo_calls_total{outcome="refused"}[15m]) > 0
+      - alert: VibemonUsageUnreported         # holo does not acknowledge usage: the backlog grows
+        expr: vibemon_usage_unreported_runs > 0 and delta(vibemon_usage_unreported_runs[1h]) > 0
+        for: 1h
+      - alert: VibemonUnpricedModel           # a model the price table lacks: costs are upper bounds; update pricesFile
+        expr: increase(vibemon_usage_unpriced_tokens_total[1h]) > 0
+      - alert: VibemonStateReset              # runs.json was torn and set aside: check the log for lost spend
+        expr: increase(vibemon_state_reset_total[1h]) > 0
+```
+
+**Logs** go to stderr. Each request whose token was valid gets one line: method, the escaped path
+cut at 200 bytes, status, worker id, account, and a refusal's reason. A token, an `Authorization` or
+`x-api-key` value, a body or a query string never appears in the log. Requests refused before their
+token checked out are counted, not logged.
+
+### What has been checked, what is open
+
+Everything below `serve`'s admission ran against local stand-ins and an `httptest` holo at holo's
+exact paths. The image was built for amd64 and arm64 and run as above, read-only with every
+capability dropped. It answered `/healthz`, refused a request without a token, admitted one from
+`vibemon run-token`, took a key over `docker exec -i`, and set aside a torn `runs.json`. None of the
+checks that need a real upstream, a real session or a cluster has run yet:
+
+| Check | Open: what settles it |
+|-------|-----------------------|
+| C1 a setup-token answers a login-free Claude Code | `add-token`, a `run-token`, one `claude -p` against `serve`; if refused, once more with `anthropic-beta: oauth-2025-04-20` appended (one line in `serveproxy.go`) |
+| C2 a login from `claude auth login` in a throwaway dir is filed and refreshed by the server | the procedure above, then a request after the token's `expiresAt`: `vibemon_refresh_total{outcome="ok"}` grows and the request is answered |
+| C3 chatgpt.com answers a login-free codex through a pooled login, with `response.usage` | `codex add --auth-stdin`, one codex session against `serve`; its run's totals in `runs.json` have no `unpriced` |
+| C4 the move on a real usage limit | the first real limit on the server: `vibemon_account_moves_total{reason="limit"}` grows and no session saw the 429 |
+| C5 extra usage is paid from the plan | an account's usage page before and after holo's first factory run |
+| C6 OpenCode | holo's phase 2; on a subscription expected to fail, on a key one session against `serve` |
+| C7 API keys answer both harnesses; whether a codex run may move between accounts | one Anthropic and one OpenAI key: a Claude Code session, a codex session with a compaction and its model list; then one codex run moved by hand login to key and login to login |
+| C8 a long session needs no path beyond the allow list | one real session per harness (tools, subagent, compaction, a wait for a person): `vibemon_proxy_refused_total{reason="path"}` stays 0, or the log names the paths to add |
+| C9 Traefik passes a ten-minute stream and a 30 MiB body; the dashboard by port forward | the `deploy/kubernetes` manifests on a cluster |
+| C10 a stream cut by a restart: what the session does, and that the count is a lower bound | restart `serve` during a long answer; read the session and the run's totals |
+| C11 the 5 hour window's header names | one answer of an account whose plan has a 5 hour window |
+| C12 how Claude Code and codex show the 503 `no-account` and the 429 `run-busy` | bench every account by hand, send one request; `runInflight` 1 and two codex requests at once |
+| C13 a second login of the same account elsewhere is a grant of its own | the account of C2 also logged in on a laptop for three days, neither side needs a new login |
+| C14 the macOS build | `just check` on a Mac before the tag |
+| C15 an Anthropic key without credit answers 400 with `credit balance` | seen when it happens |
 
 ## Getting your accounts in
 

@@ -603,3 +603,17 @@ func TestServeSecondSignalCutsTheDrain(t *testing.T) {
 		t.Errorf("serve must exit holding vault.lock after a cut drain too: %v", err)
 	}
 }
+
+// An empty vault's message names the server's ways in where the image runs (VIBEMON_CONFIG set), and
+// stays the desktop's elsewhere.
+func TestNoAccountsWording(t *testing.T) {
+	sandbox(t)
+	t.Setenv("VIBEMON_CONFIG", "")
+	if out := captureStdout(t, func() { cmdList() }); !strings.Contains(out, "while Claude Code is logged in") {
+		t.Errorf("desktop: %q", out)
+	}
+	t.Setenv("VIBEMON_CONFIG", "/config/server.json")
+	if out := captureStdout(t, func() { cmdList() }); !strings.Contains(out, "capture --stdin") || strings.Contains(out, "Claude Code is logged in") {
+		t.Errorf("image: %q", out)
+	}
+}
