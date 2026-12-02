@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -468,6 +469,43 @@ func TestWebEventsEndOnAFailedWrite(t *testing.T) {
 	defer webClients.Unlock()
 	if len(webClients.m) != 0 {
 		t.Error("a broken stream must unregister its client")
+	}
+}
+
+// A tab that stops reading, its socket still open, is dropped once a write has waited the write
+// timeout: the stream ends and its client is gone.
+func TestWebEventsDropAReaderThatStopped(t *testing.T) {
+	m := webFixture(t)
+	timeout := webWriteTimeout
+	webWriteTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { webWriteTimeout = timeout })
+	srv := httptest.NewServer(m.webHandler())
+	t.Cleanup(srv.Close)
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() }) // before srv.Close, which waits for open requests
+	fmt.Fprint(conn, "GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+	clients := func() int {
+		webClients.Lock()
+		defer webClients.Unlock()
+		return len(webClients.m)
+	}
+	waitFor(t, func() bool { return clients() == 1 })
+	// The client reads nothing: notices of a megabyte each fill the socket's buffers until a write
+	// cannot land.
+	big := strings.Repeat("x", 1<<20)
+	give := time.Now().Add(20 * time.Second)
+	for i := 0; clients() > 0; i++ {
+		if time.Now().After(give) {
+			t.Fatal("the stream kept a reader that stopped reading")
+		}
+		m.mu.Lock()
+		m.state.Notice = fmt.Sprint(i, big)
+		m.mu.Unlock()
+		webWake()
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 

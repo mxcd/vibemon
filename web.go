@@ -454,9 +454,11 @@ const (
 	// leaving the hour. Nothing goes out when nothing changed.
 	webRefresh  = 10 * time.Second
 	webKeepOpen = 30 * time.Second
-	// webWriteTimeout is how long one write to a stream may take before the stream is given up.
-	webWriteTimeout = 10 * time.Second
 )
+
+// webWriteTimeout is how long one write to a stream may take before the stream is given up; a var
+// for the test that stops reading.
+var webWriteTimeout = 10 * time.Second
 
 // webEvents streams the page's changes as "swap" events, each a JSON list of the elements to replace
 // by id (sentFragments.update). The first one after a connect carries every section.
