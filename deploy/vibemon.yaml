@@ -1,0 +1,96 @@
+# An example deployment of vibemon serve with the dashboard: one replica (each login has exactly one
+# refresher, and serve.lock holds one server per state directory), Recreate on a rollout, the state
+# on a volume, the configuration from a Secret. Adjust the host, the storage class and the Secret.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: vibemon
+stringData:
+  DATABASE_URL: postgres://vibemon:change-me@postgres:5432/vibemon?sslmode=disable
+  VIBEMON_PUBLIC_URL: https://vibemon.example.com
+  VIBEMON_OIDC_ISSUER: https://kc.example.com/realms/example
+  VIBEMON_OIDC_CLIENT_ID: vibemon
+  VIBEMON_OIDC_CLIENT_SECRET: change-me
+  VIBEMON_SESSION_KEY: change-me # openssl rand -base64 32
+  VIBEMON_ADMIN_EMAILS: admin@example.com
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: vibemon-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vibemon
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: { app: vibemon }
+  template:
+    metadata:
+      labels: { app: vibemon }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+      terminationGracePeriodSeconds: 120 # serve drains streams for up to drainSeconds (100)
+      containers:
+        - name: vibemon
+          image: ghcr.io/mxcd/vibemon:latest
+          envFrom:
+            - secretRef: { name: vibemon }
+          ports:
+            - { name: public, containerPort: 6661 }
+            - { name: ops, containerPort: 6663 }
+          livenessProbe:
+            httpGet: { path: /healthz, port: ops }
+          readinessProbe:
+            httpGet: { path: /readyz, port: ops }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+      volumes:
+        - name: data
+          persistentVolumeClaim: { claimName: vibemon-data }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vibemon
+spec:
+  selector: { app: vibemon }
+  ports:
+    - { name: public, port: 6661, targetPort: public }
+    - { name: ops, port: 6663, targetPort: ops }
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: vibemon
+spec:
+  rules:
+    - host: vibemon.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: vibemon
+                port: { name: public }
+  tls:
+    - hosts: [vibemon.example.com]
+      secretName: vibemon-tls

@@ -488,6 +488,72 @@ On Linux there is no tray menu: set `"autoSwitch": true` in `prefs.json` and res
 preferred account of earlier versions is gone: put that account first in the order instead (a
 leftover `"preferred"` in `prefs.json` is ignored).
 
+## A shared server: `vibemon serve`
+
+`vibemon serve` runs the same accounts as a server several people use: they sign in to a dashboard
+with your IdP (OIDC), add their accounts, share them with each other and issue API keys; Claude Code
+and codex send through the server's proxy with such a key, on the accounts their user may use, with
+the ranking, rotation and refreshes described above. The server is each login's only refresher.
+
+### Run it
+
+The image is `ghcr.io/mxcd/vibemon:<version>` (linux/amd64 and linux/arm64, distroless, user 65532),
+built from `docker/vibemon.Dockerfile`; `deploy/vibemon.yaml` is an example deployment (one replica,
+`Recreate`, a volume on `/data`). Everything is configured by environment:
+
+| Variable | Default | |
+|---|---|---|
+| `VIBEMON_PUBLIC_URL` | `http://127.0.0.1:6661` | the dashboard's origin as browsers reach it, `https://vibemon.example.com` |
+| `VIBEMON_OIDC_ISSUER`, `VIBEMON_OIDC_CLIENT_ID`, `VIBEMON_OIDC_CLIENT_SECRET` | none | the IdP; without an issuer there is no dashboard and no API, only run tokens |
+| `VIBEMON_SESSION_KEY` | none | 32 bytes, `openssl rand -base64 32`; changing it signs everyone out |
+| `VIBEMON_ADMIN_EMAILS` | none | the admins, by the email the IdP verified |
+| `DATABASE_URL` | SQLite at `$VIBEMON_STATE/vibemon.db` | PostgreSQL, `postgres://user:password@host:5432/vibemon` |
+| `VIBEMON_STATE` | `/data/state` in the image | the vault (`vault.json`), prefs, fleet, runs |
+| `VIBEMON_CODEX_HOMES` | `/data/codex` in the image | the pooled ChatGPT logins |
+| `VIBEMON_LISTEN`, `VIBEMON_OPS_LISTEN` | `:6661`, `:6663` | the public listener (proxy, dashboard, API) and the ops listener (`/healthz`, `/readyz`, `/metrics`, never behind the ingress) |
+| `VIBEMON_INSECURE_COOKIE` | `false` | plain http off loopback, for a local trial only |
+
+At the IdP, make a confidential client with the redirect URI `<VIBEMON_PUBLIC_URL>/auth/oidc/sso/callback`
+(Keycloak: client authentication on, standard flow, that redirect URI, the web origin). Run tokens of a
+holo factory still come from `server.json` (`--config`, `VIBEMON_CONFIG` or `$VIBEMON_STATE/server.json`);
+with an IdP that file is optional.
+
+### Users, accounts and keys
+
+- Whoever passes the IdP is a user; `VIBEMON_ADMIN_EMAILS` makes admins, and admins make more in the
+  dashboard. A user who is deactivated loses every session and key at the next request.
+- An account added in the dashboard (a Claude Code `.credentials.json`, a `claude setup-token`, a codex
+  `auth.json` or an API key) belongs to who added it; accounts from before (the CLI) belong to the
+  admins. The owner shares an account with other users, who may then send with it; only owners and
+  admins change or remove it, and only admins set the order.
+- API keys (`vmk_...`) act as their user, capped by their scopes: `read` (usage, runs, history,
+  accounts), `write` (accounts, reserves, shares; includes read), `inference` (send model requests
+  through the pool). A key never manages keys. Every change is in the audit log.
+
+### Use it from a Mac
+
+```sh
+export VIBEMON_SERVER=https://vibemon.example.com
+export VIBEMON_SERVER_KEY=vmk_...           # a key with inference (and read for status)
+eval "$(vibemon remote env)"                 # ANTHROPIC_BASE_URL and ANTHROPIC_API_KEY for Claude Code
+claude
+vibemon remote status                        # the server's accounts you may use, with their windows
+```
+
+Claude Code then sends every request to the server, which keeps each session on one account. codex
+takes the provider line `vibemon remote env` prints. The menu bar panel does not follow a server yet.
+
+### Hand your Mac's accounts over
+
+```sh
+VIBEMON_SERVER_KEY=vmk_... vibemon handover --server https://vibemon.example.com   # a key with write
+```
+
+Quit the menu bar app first. It sends every account but Claude Code's own login (and never
+`~/.codex`), the pooled ChatGPT logins, their usage history of the last 14 days and their reserves;
+once the server answered that it stored them, the Mac forgets them and renames each pooled home's
+`auth.json`, so nothing here refreshes them again. They belong to the key's user on the server.
+
 ## How it works
 
 Usage comes from `GET https://api.anthropic.com/api/oauth/usage`, the same endpoint `/usage` renders

@@ -26,8 +26,8 @@ The macOS menu bar app, its plain-HTML panel and settings window, a bare `vibemo
 
 - The order said "SQLite stays the default (current local history)". There is no SQLite in
   vibemon: the history is `history.jsonl`, the rest JSON files and the keychain or vault file.
-  SQLite is new here; the desktop app keeps its files, and serve's history stays
-  `history.jsonl` for now (single instance, see D7).
+  SQLite is new here; the desktop app keeps its files. serve's history moved into the database
+  with the scope additions (D13).
 - The server-mode plan (`plan/server-mode` branch, section 2) ruled out an HTTP admin API, a
   dashboard login and a database. This plan reverses those three by MaPa's order of 02.12.2026.
 
@@ -46,7 +46,11 @@ The macOS menu bar app, its plain-HTML panel and settings window, a bare `vibemo
 | D9 | Inference: serve's public listener admits `vmk_` keys with `inference` scope next to run tokens. A key's run is `key:<key id>:<session>` (Claude Code's `x-claude-code-session-id`, else `default`), so each session keeps its account like a holo run; `pick` only offers the key user's accounts. Usage is metered per run as for holo runs and never reported to holo. | Reuses the admission, ranking, rotation and refresh of `serveproxy.go` unchanged. |
 | D10 | One public listener: `/v1/`, `/backend-api/`, `/api/hello` go to the existing admission; `/api/v1`, `/auth`, `/assets` and the app go to the new router (gin). The loopback htmx dashboard (`VIBEMON_WEB`) stays as it is in serve and on the desktop. | V2 of the server-mode plan (one host, one port) holds; the desktop dashboard is not touched. |
 | D11 | The dashboard: Vue 3 + TS + vue-router + vue-i18n + date-fns (govengers/ui D3), pieces copied from govengers/ui @ 9fe8ba1, quick mode, preset `neutral`, livewire's generated TypeScript client (`cmd/generate`). Built by `just web-build` with bun into `internal/web/dist`, embedded. The "no npm, no frontend build step" rule of `CLAUDE.md` now covers the Wails panel only. | The order. Charts reuse `webchart.go`'s server-side SVG (an object read answers them), so the rundown is not drawn twice. |
-| D12 | New server config through govengers/config v2 (env, validated at start), wide events through govengers/wide-event-logger, metrics through client_golang on the ops listener next to serve's hand-written ones (both rendered on `/metrics`). `server.json` stays for the run-token endpoints. | The standards for new code; converting the existing metrics and `server.json` is outside this order. |
+| D12 | New server config through govengers/config v2 (env, validated at start, no `.env` read: a CLI runs in any directory), wide events through govengers/wide-event-logger, metrics through client_golang on the ops listener next to serve's hand-written ones (both rendered on `/metrics`). `server.json` stays for the run-token endpoints and is optional with an IdP. | The standards for new code; converting the existing metrics and `server.json` is outside this order. |
+| D13 | serve keeps its usage history in the database (`usage_samples`, 28 days), through a `HistoryStore` core consults; a `history.jsonl` in the state directory is moved in once at the start. The desktop keeps the file. | Scope addition 3: a handed-over history (65k lines) pre-populates the charts. |
+| D14 | Handover: one command on the Mac (`vibemon handover --server`) sends the accounts, the pooled ChatGPT logins, their history and reserves to `POST /api/v1/handover` (scope write) under vault.lock and each home's refresh lock, and forgets them only after the 2xx; one confirmation before. Claude Code's active login and `~/.codex` are never sent. No offline file bundle. | One refresher at every moment; a confirmation after the import would leave both holding the tokens if declined. |
+| D15 | The Mac as a client: Claude Code and codex point at the server with an inference key (`vibemon remote env`), `vibemon remote status` reads the overview with a read key. The menu bar panel does not follow a server. | Works with phase 6 as built; the panel's remote mode is a change to the desktop app the order keeps unchanged. |
+| D16 | The image: `docker/vibemon.Dockerfile` (bun, then Go cross-compiled with `CGO_ENABLED=0`, distroless nonroot 65532, `/data` volume), `deploy/vibemon.yaml` as an example. Release on a tag `v*`: tests, the image to `ghcr.io/mxcd/vibemon` (version, tag, `sha-<short>`, amd64 and arm64), linux and darwin binaries, the GitHub release. | Scope additions 1 and 2. |
 
 ## Configuration (new, all optional unless OIDC is wanted)
 
@@ -91,6 +95,38 @@ The macOS menu bar app, its plain-HTML panel and settings window, a bare `vibemo
 - Moving `history.jsonl`, `runs.json`, `fleet.json` or `prefs.json` into the database.
 - The desktop dashboard's move to the Vue app.
 
-## Status
+## Scope additions (02.12.2026, during the run)
 
-Updated as phases land; the final state is in the last section of this file.
+MaPa added through the coordinator: the k3d deployment (image, env-only config, probes,
+non-root), the release workflow, the handover of a Mac's accounts and history to the server, and
+the Mac as a client of the server. They are D13 to D16 and phases 8 to 10.
+
+## Status (02.12.2026, end of the run)
+
+| Phase | State |
+|---|---|
+| 1 plan | done |
+| 2 layout (`internal/core`, `cmd/vibemon`) | done |
+| 3 persistence (SQLite, PostgreSQL, sqlc, goose, both dialects in the tests) | done |
+| 4 users, keys, checks, OIDC | done |
+| 5 API (livewire registry, router, serve bootstrap) | done |
+| 6 inference with keys on serve's proxy | done |
+| 7 dashboard (Vue, govengers/ui, embedded, browser test) | done |
+| 8 image, env config, CI and release workflows | done; the workflows have not run on GitHub yet |
+| 9 handover and history in the database | done |
+| 10 the Mac as a client | `vibemon remote` and the client setup; the menu bar panel's remote mode is open |
+| docs | README, CLAUDE.md, this plan |
+
+Open, by design or for later:
+
+- The menu bar panel and the local auth proxy do not follow a remote server (D15).
+- Sessions live in memory on both dialects: govengers/auth v1.4.0 has no PostgreSQL session
+  backend (main has `session/postgresbackend`, untagged); a restart asks for a new login.
+- API keys hash with argon2id as ordered; SHA-256 is enough for a 256-bit secret (D6).
+- No idempotency, filter or presence store for livewire; the clients' Idempotency-Key is not
+  checked, so a retried mutation runs again.
+- A newly added account shows up once the poll it triggers has published (a second or two); until
+  then sharing or removing it answers 404.
+- Not run against the real world: a real Keycloak login, a real handover of MaPa's accounts, the
+  image on the k3d cluster, the release workflow, the CI `web` job (bun and the Playwright browser
+  download on a runner).
