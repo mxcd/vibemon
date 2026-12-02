@@ -117,7 +117,7 @@ func runServe(args []string) error {
 		engine.MountApp(app.router)
 		engine.AdmitKeys(keyAdmission(app.services))
 		engine.AddReadiness(app.database.Ping)
-		if err := engine.UseHistory(&databaseHistory{repository: app.repositories.history}); err != nil {
+		if err := engine.UseHistory(startDatabaseHistory(ctx, app.repositories.history)); err != nil {
 			engine.Close()
 			return err
 		}
@@ -325,31 +325,70 @@ func keyAdmission(services *serviceSet) *core.KeyAdmission {
 }
 
 // databaseHistory is core's history store on the database: serve's polls and a handed-over history
-// in one place, kept historyRetention (plan, scope 3).
+// in one place, kept historyRetention (plan, scope 3). Append only queues: one writer goroutine
+// stores the samples, outside any mutation's transaction (a poll may append while a mutation holds
+// SQLite's write lock, review round 1, finding 7) and outside vault.lock.
 type databaseHistory struct {
 	repository *repository.HistoryRepository
-	sweptAt    time.Time
+	queue      chan []model.UsageSample
+	done       chan struct{}
 }
 
 // historyRetention is how long samples stay: twice the rundown's longest range.
 const historyRetention = 28 * 24 * time.Hour
 
+// historyQueue is how many appends wait for the writer: a poll appends once per tick.
+const historyQueue = 256
+
+// startDatabaseHistory starts the writer; it stores what was queued and stops when ctx ends.
+func startDatabaseHistory(ctx context.Context, history *repository.HistoryRepository) *databaseHistory {
+	h := &databaseHistory{repository: history, queue: make(chan []model.UsageSample, historyQueue), done: make(chan struct{})}
+	go h.write(ctx)
+	return h
+}
+
 func (h *databaseHistory) Append(samples []model.UsageSample) error {
-	ctx := context.Background()
-	if _, err := h.repository.Append(ctx, samples); err != nil {
-		return err
+	select {
+	case h.queue <- samples:
+		return nil
+	default:
+		return errors.New("the history writer is behind: samples dropped")
 	}
-	if now := time.Now(); now.Sub(h.sweptAt) > time.Hour { // the monitor's one goroutine appends
-		h.sweptAt = now
-		if _, err := h.repository.DeleteBefore(ctx, now.Add(-historyRetention)); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (h *databaseHistory) Since(since time.Time) ([]model.UsageSample, error) {
 	return h.repository.Since(context.Background(), since)
+}
+
+// write stores every queued append and sweeps the old samples once an hour.
+func (h *databaseHistory) write(ctx context.Context) {
+	defer close(h.done)
+	sweep := time.NewTicker(time.Hour)
+	defer sweep.Stop()
+	store := func(samples []model.UsageSample) {
+		if _, err := h.repository.Append(context.WithoutCancel(ctx), samples); err != nil {
+			log.Printf("vibemon serve: %d usage samples not stored: %v", len(samples), err)
+		}
+	}
+	for {
+		select {
+		case samples := <-h.queue:
+			store(samples)
+		case <-sweep.C:
+			if _, err := h.repository.DeleteBefore(ctx, time.Now().Add(-historyRetention)); err != nil {
+				log.Printf("vibemon serve: old usage samples not deleted: %v", err)
+			}
+		case <-ctx.Done():
+			for {
+				select {
+				case samples := <-h.queue:
+					store(samples)
+				default:
+					return
+				}
+			}
+		}
+	}
 }
 
 // pumpPoolChanges publishes the virtual table pool when the engine's state changed, at most twice a
