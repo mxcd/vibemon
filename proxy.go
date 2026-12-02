@@ -247,6 +247,14 @@ attempts:
 			break attempts
 		}
 		refused = append(refused, c)
+		var full *allReservedError
+		if errors.As(err, &full) {
+			// What is left is the login, held back by its reserve: the proxy's own refusal says so,
+			// not the 429 of the account refused before.
+			resp.Body.Close()
+			log.Printf("vibemon proxy: %s %s: %s", req.Method, req.URL.Path, strings.TrimPrefix(note, "; "))
+			return nil, err
+		}
 		if err == nil && slices.ContainsFunc(refused, func(r proxyCreds) bool { return r.token == next.token }) {
 			err = fmt.Errorf("%s was refused already", next.email)
 		}

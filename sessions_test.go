@@ -970,3 +970,27 @@ func TestUnlistedLoginKeepsItsReserve(t *testing.T) {
 		t.Errorf("the unlisted login past its reserve served the session: %d %s, upstream %v", status, body, r.seen())
 	}
 }
+
+// A limit on the session's account with only the login left, held back by its reserve: the answer is
+// the proxy's own refusal with its message and notice, not the first account's 429. (Review round 2.)
+func TestSessionLimitEndingAtAReservedLogin(t *testing.T) {
+	r := sessionProxy(t, "B-ACCESS")
+	if err := savePrefs(prefs{Order: []string{"uuid-b"}, Reserve: map[string]float64{"uuid-a": 25}}); err != nil {
+		t.Fatal(err)
+	}
+	half := time.Now().Add(84 * time.Hour)
+	setUsage(t, map[string]Usage{"uuid-a": weekly(80, &half)})
+	status, h, body := postFull(t, r.base, "s1")
+	if status != 429 || !strings.Contains(body, "at its limit or its reserve") || h.Get("Anthropic-Ratelimit-Unified-Status") != "rejected" {
+		t.Errorf("%d %v %s", status, h, body)
+	}
+	if got := strings.Join(r.seen(), " "); got != "B-ACCESS:s1" {
+		t.Errorf("upstream saw %s", got)
+	}
+	if n := r.seenNotices(); len(n) != 1 {
+		t.Errorf("notices %q", n)
+	}
+	if st := readFleet(); st.Bench["uuid-b"].Until.IsZero() || len(st.Bench) != 1 {
+		t.Errorf("b, refused upstream, must be benched, and nothing else: %v", st.Bench)
+	}
+}
