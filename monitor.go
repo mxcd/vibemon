@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"sync"
 	"time"
 )
@@ -23,8 +24,10 @@ const (
 	backoffCap  = 30 * time.Minute
 
 	// The least time between two automatic switches. Each one costs the sessions on the auth proxy
-	// their prompt cache.
+	// their prompt cache. A switch away from an account that could go on only balances the usage,
+	// and waits longer.
 	autoSwitchCooldown = 5 * time.Minute
+	balanceDwell       = 15 * time.Minute
 
 	// Appended to every switch notice: only sessions outside the auth proxy hold their token.
 	switchHint = "Sessions on the auth proxy follow now, others after a restart."
@@ -325,7 +328,9 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 	for k, u := range polled {
 		fleet.Usage[k] = u
 	}
-	ranked, _, _ := rank(v, saved, &fleet, switchPick)
+	o := switchPick
+	o.Current = active
+	ranked, _, _ := rank(v, saved, &fleet, o)
 	for i, c := range ranked {
 		for j := range accounts {
 			if accounts[j].UUID == c.Account.UUID {
@@ -336,7 +341,7 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 
 	var autoOrder []string
 	for _, o := range []pickOptions{switchPick, codexPick} {
-		keys, _ := prefs{}.accountOrder(v, "/", o.Kind, judgeAll(v, saved, &fleet, o, time.Now()))
+		keys, _ := prefs{}.accountOrder(v, "/", o.Kind, judgeAll(v, saved, &fleet, o, time.Now()), "")
 		autoOrder = append(autoOrder, keys...)
 	}
 	m.state = panelState{Accounts: accounts, UpdatedAt: time.Now(), Order: m.order,
@@ -364,12 +369,13 @@ func usableByHand(v Vault, st *fleetState, uuid string) bool {
 	return len(run) == 1
 }
 
-// autoRotate keeps Claude Code on the first account the order ranks usable (ranked, a switchPick)
-// while auto-switch is armed. That covers the active account running out or being benched, one
-// listed ahead of it coming back, and its weekly window resetting, which sends it to the back of the
-// auto slot. Nothing else moves the ranking, so this does not switch back and forth. A switch made by
-// hand holds until that account is no longer usable (usable: usableByHand, up to its real limit, its
-// reserve included). Caller must hold m.mu.
+// autoRotate keeps Claude Code on the first account the order ranks usable (ranked, a switchPick with
+// the active account as Current) while auto-switch is armed. That covers the active account running
+// out, being benched or reaching its reserve, one listed ahead of it coming back, and another in the
+// auto slot falling clearly further behind its schedule (stayPut), which is what balances the
+// accounts. Leaving an account that cannot go on waits autoSwitchCooldown after the last switch, a
+// balance switch balanceDwell. A switch made by hand holds until that account is no longer usable
+// (usable: usableByHand, up to its real limit, its reserve included). Caller must hold m.mu.
 //
 // Sessions on the auth proxy follow at once; any other keeps its token until it restarts.
 //
@@ -382,7 +388,14 @@ func (m *monitor) autoRotate(active string, ranked []candidate, usable func(uuid
 	}
 	m.lastActive = active
 	// An account vibemon has not captured is never switched away from: its login exists nowhere else.
-	if !m.autoSwitch || active == "" || time.Since(m.lastAutoSwitch) < autoSwitchCooldown {
+	if !m.autoSwitch || active == "" {
+		return false
+	}
+	wait := autoSwitchCooldown
+	if slices.ContainsFunc(ranked, func(c candidate) bool { return c.Account.UUID == active }) {
+		wait = balanceDwell
+	}
+	if time.Since(m.lastAutoSwitch) < wait {
 		return false
 	}
 	if m.held == active && usable(active) {

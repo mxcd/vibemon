@@ -74,3 +74,33 @@ func TestAutoRotateFollowsTheOrderAndHoldsAManualSwitch(t *testing.T) {
 		t.Error("an uncaptured login must never be switched away from")
 	}
 }
+
+// A switch away from an account that could go on only balances the usage: such switches are
+// balanceDwell apart, while an account that can not go on is left after autoSwitchCooldown.
+func TestAutoRotateDwellsBetweenBalanceSwitches(t *testing.T) {
+	_, _, _, v := switchFixture(t)
+	later := time.Now().Add(24 * time.Hour).UnixMilli()
+	v["uuid-a"].OAuth.ExpiresAt, v["uuid-b"].OAuth.ExpiresAt = later, later
+	v["uuid-a"].OAuthAccount = json.RawMessage(`{"accountUuid":"uuid-a","emailAddress":"a@x.io"}`)
+	order := func(keys ...string) []candidate {
+		var out []candidate
+		for _, k := range keys {
+			out = append(out, candidate{Account: v[k]})
+		}
+		return out
+	}
+	usable := func(string) bool { return true }
+	m := &monitor{vault: v, autoSwitch: true, lastActive: "uuid-a", lastAutoSwitch: time.Now().Add(-10 * time.Minute)}
+
+	if m.autoRotate("uuid-a", order("uuid-b", "uuid-a"), usable) {
+		t.Fatal("a can go on: ten minutes after the last switch is too soon to balance")
+	}
+	if !m.autoRotate("uuid-a", order("uuid-b"), usable) {
+		t.Fatal("a can not go on: the cooldown is over, b must take over")
+	}
+	m.lastAutoSwitch = time.Now().Add(-16 * time.Minute)
+	v["uuid-a"].OAuth.ExpiresAt = later // the switch re-captured a's live token from the fixture
+	if !m.autoRotate("uuid-b", order("uuid-a", "uuid-b"), usable) {
+		t.Fatal("b can go on, but the dwell is over: a, first in the order, must take over")
+	}
+}

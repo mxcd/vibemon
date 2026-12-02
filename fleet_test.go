@@ -161,7 +161,7 @@ func TestRankFollowsProjectOrderAndSkipsSpent(t *testing.T) {
 func TestAccountOrderFailsClosed(t *testing.T) {
 	v := testVault()
 	p := prefs{Projects: []projectPolicy{{Path: "/p", Accounts: []string{"gone"}}}}
-	keys, proj := p.accountOrder(v, "/p", kindClaude, nil)
+	keys, proj := p.accountOrder(v, "/p", kindClaude, nil, "")
 	if proj == nil || len(keys) != 0 {
 		t.Fatalf("want no keys under a stale project policy, got %v", keys)
 	}
@@ -179,13 +179,13 @@ func emails(cs []candidate) []string {
 func TestAccountOrderEmptyIsTheAutoSlot(t *testing.T) {
 	v := testVault()
 	cands := map[string]candidate{"c": {standing: standing{Pace: 3}}, "codex:y@x.io": {standing: standing{Pace: 2}}}
-	if keys, _ := (prefs{}).accountOrder(v, "/x", kindClaude, cands); strings.Join(keys, " ") != "c a b d" {
+	if keys, _ := (prefs{}).accountOrder(v, "/x", kindClaude, cands, ""); strings.Join(keys, " ") != "c a b d" {
 		t.Fatalf("an empty Claude order must mean every account by pace, got %v", keys)
 	}
-	if keys, _ := (prefs{}).accountOrder(v, "/x", kindCodex, cands); strings.Join(keys, " ") != "codex:y@x.io codex:x@x.io" {
+	if keys, _ := (prefs{}).accountOrder(v, "/x", kindCodex, cands, ""); strings.Join(keys, " ") != "codex:y@x.io codex:x@x.io" {
 		t.Fatalf("an empty Codex order too, got %v", keys)
 	}
-	keys, _ := prefs{Order: []string{"b", "b", "a"}}.accountOrder(v, "/x", kindClaude, cands)
+	keys, _ := prefs{Order: []string{"b", "b", "a"}}.accountOrder(v, "/x", kindClaude, cands, "")
 	if len(keys) != 2 || keys[0] != "b" || keys[1] != "a" {
 		t.Fatalf("duplicates must collapse, got %v", keys)
 	}
@@ -219,9 +219,77 @@ func TestRankAccountsAutoSlot(t *testing.T) {
 		{"reserves only", []string{"auto", "c", "a"}, "f d b e c a"},
 	}
 	for _, tc := range cases {
-		if got := strings.Join(rankAccounts(tc.order, all, cands), " "); got != tc.want {
+		if got := strings.Join(rankAccounts(tc.order, all, cands, ""), " "); got != tc.want {
 			t.Errorf("%s: %s, want %s", tc.name, got, tc.want)
 		}
+	}
+}
+
+// The account in use keeps its place in the pool against small moves: only a pace more than
+// switchMargin times its own, on an account with minSwitchHeadroom left, goes ahead of it.
+func TestRankAccountsKeepsTheAccountInUse(t *testing.T) {
+	all := []string{"a", "b", "c", "d"}
+	base := map[string]candidate{
+		"a": {standing: standing{Pace: 1.0, Headroom: 30}},
+		"b": {standing: standing{Pace: 1.2, Headroom: 50}}, // within the margin
+		"c": {standing: standing{Pace: 1.3, Headroom: 1}},  // past it, but nearly spent
+		"d": {standing: standing{Pace: 1.6, Headroom: 40}}, // clearly further behind
+	}
+	cases := []struct {
+		name    string
+		order   []string
+		current string
+		change  func(map[string]candidate)
+		want    string
+	}{
+		{"nobody in use: by pace", []string{"auto"}, "", nil, "d c b a"},
+		{"moves past the margin", []string{"auto"}, "a", nil, "d a c b"},
+		{"stays within it, ahead of a nearly spent one", []string{"auto"}, "a", func(c map[string]candidate) { c["d"] = candidate{standing: standing{Pace: 0.5, Headroom: 40}} }, "a c b d"},
+		{"stays when nothing beats it", []string{"auto"}, "a", func(c map[string]candidate) { c["d"] = candidate{standing: standing{Pace: 1.25, Headroom: 40}} }, "a c d b"},
+		{"an unusable account in use keeps nothing", []string{"auto"}, "a", func(c map[string]candidate) { c["a"] = candidate{Reason: "benched", standing: c["a"].standing} }, "d c b a"},
+		{"named in the list: the list decides", []string{"a", "auto"}, "a", nil, "a d c b"},
+	}
+	for _, tc := range cases {
+		cands := map[string]candidate{}
+		for k, c := range base {
+			cands[k] = c
+		}
+		if tc.change != nil {
+			tc.change(cands)
+		}
+		if got := strings.Join(rankAccounts(tc.order, all, cands, tc.current), " "); got != tc.want {
+			t.Errorf("%s: %s, want %s", tc.name, got, tc.want)
+		}
+	}
+}
+
+// The same through rank, on real numbers: the active login stays while another is a little further
+// behind its schedule and gives way once it is clearly so.
+func TestRankKeepsTheActiveLoginWithinTheMargin(t *testing.T) {
+	v := testVault()
+	soon := time.Now().Add(84 * time.Hour) // half the week left
+	st := &fleetState{Usage: map[string]Usage{
+		"a": weekly(50, &soon), // on schedule: pace 1
+		"b": weekly(44, &soon), // pace 1.12
+		"d": weekly(70, &soon), // ahead: pace 0.6
+	}, Bench: map[string]benchEntry{}}
+	o := switchPick
+	o.Current = "a"
+	pick := func() string {
+		run, _, _ := rank(v, prefs{}, st, o)
+		return strings.Join(emails(run), " ")
+	}
+	if got := pick(); got != "a@x.io b@x.io d@x.io" {
+		t.Errorf("within the margin: %s", got)
+	}
+	st.Usage["b"] = weekly(30, &soon) // pace 1.4
+	if got := pick(); got != "b@x.io a@x.io d@x.io" {
+		t.Errorf("past the margin: %s", got)
+	}
+	st.Bench["a"] = benchEntry{Until: time.Now().Add(time.Hour), Reason: "5h limit"}
+	st.Usage["b"] = weekly(44, &soon)
+	if got := pick(); got != "b@x.io d@x.io" {
+		t.Errorf("an account in use that is benched holds nothing: %s", got)
 	}
 }
 

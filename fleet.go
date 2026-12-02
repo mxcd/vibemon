@@ -199,6 +199,10 @@ type pickOptions struct {
 	// Login: a Claude account runs on its own login (the auth proxy and auto-switch make it Claude
 	// Code's), not on a headless token, so that login must be there and not need re-auth.
 	Login bool
+	// Current is the account in use, which the auto slot keeps first while it can (stayPut): the
+	// active Claude login for auto-switch and the auth proxy, the Codex proxy's sticky account. exec
+	// and pick name none and take the highest pace.
+	Current string
 }
 
 // switchPick is how the active Claude account is chosen, by the auth proxy on a limit and by
@@ -220,7 +224,7 @@ func rank(v Vault, p prefs, st *fleetState, o pickOptions) (runnable, skipped []
 		o.Kind = kindClaude
 	}
 	cands := judgeAll(v, p, st, o, time.Now())
-	keys, project := p.accountOrder(v, o.Dir, o.Kind, cands)
+	keys, project := p.accountOrder(v, o.Dir, o.Kind, cands, o.Current)
 	if o.Only != "" {
 		keys = nil
 		if a, err := findByEmail(v, o.Kind, o.Only); err == nil {

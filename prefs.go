@@ -213,8 +213,8 @@ func cleanPath(p string) string {
 // names accounts must never widen to "anyone" behind the user's back, unless it says so with the
 // auto slot. A list that names none of the requested kind was written before that kind existed and
 // excludes nothing, so the next source down applies. cands, every account of kind judged by rank,
-// place the auto slot's accounts (rankAccounts).
-func (p prefs) accountOrder(v Vault, dir, kind string, cands map[string]candidate) (keys []string, project *projectPolicy) {
+// and current, the account in use, place the auto slot's accounts (rankAccounts).
+func (p prefs) accountOrder(v Vault, dir, kind string, cands map[string]candidate, current string) (keys []string, project *projectPolicy) {
 	if kind == "" {
 		kind = kindClaude
 	}
@@ -251,7 +251,7 @@ func (p prefs) accountOrder(v Vault, dir, kind string, cands map[string]candidat
 			listed, seen[k] = append(listed, k), true
 		}
 	}
-	return rankAccounts(listed, every, cands), project
+	return rankAccounts(listed, every, cands, current), project
 }
 
 // autoSlot is the one entry of an order that names no account. It stands for every account of the
@@ -266,9 +266,10 @@ const autoSlot = "auto"
 // The slot sorts by pace (standingOf), highest first: the account furthest behind its schedule, whose
 // quota is closest to being lost at a reset, goes first, and drops back as it is used, so every
 // account ends near its budget at the reset of the window that binds it. Ties (accounts without
-// numbers, or with every window fresh) go by the sooner reset of that window, then by key. cands
-// holds every account of all.
-func rankAccounts(order, all []string, cands map[string]candidate) []string {
+// numbers, or with every window fresh) go by the sooner reset of that window, then by key. The
+// ranking moves with every request; current, the account in use, keeps its place against small
+// moves (stayPut). cands holds every account of all.
+func rankAccounts(order, all []string, cands map[string]candidate, current string) []string {
 	slot := slices.Index(order, autoSlot)
 	if slot < 0 {
 		return order
@@ -293,7 +294,38 @@ func rankAccounts(order, all []string, cands map[string]candidate) []string {
 		}
 		return strings.Compare(a, b)
 	})
-	return slices.Concat(order[:slot], pool, order[slot+1:])
+	return slices.Concat(order[:slot], stayPut(pool, cands, current), order[slot+1:])
+}
+
+const (
+	// switchMargin is how many times its pace another account needs before the one in use gives way.
+	switchMargin = 1.25
+	// minSwitchHeadroom is the fewest points a switch target must have left on every gating window:
+	// one with less would be spent again before the switch had paid for the prompt caches it costs.
+	minSwitchHeadroom = 2
+)
+
+// stayPut keeps current, the account in use, first in the pool while it is runnable: every switch of
+// the active login costs each running session its prompt cache, so the pool must not follow each
+// percent. Only an account whose pace beats current's by more than switchMargin, with at least
+// minSwitchHeadroom points left, goes ahead of it; the rest keep their order behind it. When current
+// is not runnable, the pool is taken as it is.
+func stayPut(pool []string, cands map[string]candidate, current string) []string {
+	cur, ok := cands[current]
+	if !ok || cur.Reason != "" || !slices.Contains(pool, current) {
+		return pool
+	}
+	var ahead, behind []string
+	for _, k := range pool {
+		switch c := cands[k]; {
+		case k == current:
+		case c.Pace > cur.Pace*switchMargin && c.Headroom >= minSwitchHeadroom:
+			ahead = append(ahead, k)
+		default:
+			behind = append(behind, k)
+		}
+	}
+	return slices.Concat(ahead, []string{current}, behind)
 }
 
 // ofKind keeps the entries of one kind, and the auto slot, which takes the kind of the order it is in.

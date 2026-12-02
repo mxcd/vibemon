@@ -327,6 +327,7 @@ func moveOffLimit(limited proxyCreds, earlier []proxyCreds, until time.Time, rea
 	benchAccount(active, until, reason)
 	head := fmt.Sprintf("%s hit its %s (benched until %s)", from.Email, reason, until.Local().Format("02.01. 15:04"))
 	o := switchPick
+	o.Current = active
 	for _, c := range earlier {
 		if k := holder(v, c); k != "" {
 			o.Exclude = append(o.Exclude, v[k].Email)
