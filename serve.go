@@ -270,12 +270,16 @@ type server struct {
 	benchedHere map[string]time.Time       // by vault key: benched by this process
 	// refreshBackoff: accounts whose last refresh failed (not rejected), asked again after it.
 	refreshBackoff backoffs
-	spend          map[string]monthSpend // by vault key of a key account
-	unpricedSeen   map[string]bool       // models logged as unpriced since the start
-	standingAt     map[string]time.Time  // by vault key: when headers last wrote its windows
-	grantsOK       map[string]bool       // by endpointId: the last grants read answered 200
-	isolate        map[string]bool       // workers whose batch holo answered 400: sent alone next pass
-	holoOutcome    map[string]string     // by call and endpointId: the last outcome logged
+	spend          map[string]monthSpend    // by vault key of a key account
+	unpricedSeen   map[string]bool          // models logged as unpriced since the start
+	standingAt     map[string]time.Time     // by vault key: when headers last wrote its windows
+	grantsOK       map[string]bool          // by endpointId: the last grants read answered 200
+	grantsAt       map[string]time.Time     // by endpointId: when a grants read last answered 200
+	started        time.Time                // the grants age counts from here until a first read answers
+	scrapeMu       sync.Mutex               // one /metrics at a time (collect, then render)
+	inflightOf     map[string]*atomic.Int64 // by harness, for the gauge; fixed keys, so read without a lock
+	isolate        map[string]bool          // workers whose batch holo answered 400: sent alone next pass
+	holoOutcome    map[string]string        // by call and endpointId: the last outcome logged
 }
 
 type runTokenKey struct{}
@@ -284,8 +288,10 @@ func newServer(cfg *serverConfig) *server {
 	s := &server{cfg: cfg, metrics: newMetrics(), now: time.Now, upstream: defaultUpstream, next: http.DefaultTransport,
 		runs: map[string]*run{}, ended: map[string]map[string]bool{}, rankings: map[string]rankView{}, benchedHere: map[string]time.Time{},
 		spend: map[string]monthSpend{}, unpricedSeen: map[string]bool{}, standingAt: map[string]time.Time{},
-		grantsOK: map[string]bool{}, isolate: map[string]bool{}, holoOutcome: map[string]string{}}
+		grantsOK: map[string]bool{}, grantsAt: map[string]time.Time{}, isolate: map[string]bool{}, holoOutcome: map[string]string{}}
 	s.backend = s.proxyHandler()
+	s.started = s.now()
+	s.inflightOf = map[string]*atomic.Int64{kindClaude: {}, kindCodex: {}}
 	refreshMetrics.Store(s.metrics)
 	return s
 }
@@ -323,6 +329,8 @@ func (s *server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK) // it carries no credential, and nothing goes upstream (fact 9)
 		return
 	}
+	defer s.inflightOf[harness].Add(-1)
+	s.inflightOf[harness].Add(1)
 	defer s.inflight.Add(-1)
 	if s.inflight.Add(1) > int64(s.cfg.MaxInflight) {
 		s.refuse(w, r, harness, "busy", nil)
@@ -438,7 +446,14 @@ func (s *server) refuseWith(w http.ResponseWriter, r *http.Request, harness, rea
 func (s *server) opsHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
-	mux.Handle("GET /metrics", s.metrics)
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
+		// One scrape at a time: collect resets the account gauges before it sets them, and a
+		// concurrent render would see them half written.
+		s.scrapeMu.Lock()
+		defer s.scrapeMu.Unlock()
+		s.collectGauges()
+		s.metrics.ServeHTTP(w, r)
+	})
 	// Ready when the configuration loaded (it did, or there would be no server) and the vault reads.
 	// No usable account does not make it unready: the 503 of admission says more.
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {

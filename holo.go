@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -53,6 +54,8 @@ func (s *server) holoLoops(ctx context.Context) {
 	if len(s.cfg.holos) == 0 {
 		return
 	}
+	// The intervals are read once, here: a goroutine never reads the vars a test sets.
+	grantsIn, usageIn := grantsEvery, usageEvery
 	every := func(d time.Duration, pass func()) {
 		t := time.NewTicker(d)
 		defer t.Stop()
@@ -65,14 +68,16 @@ func (s *server) holoLoops(ctx context.Context) {
 			}
 		}
 	}
-	go func() {
+	var grants sync.WaitGroup
+	grants.Go(func() {
 		s.readGrants(ctx)
-		every(grantsEvery, func() { s.readGrants(ctx) })
-	}()
-	every(usageEvery, func() {
+		every(grantsIn, func() { s.readGrants(ctx) })
+	})
+	every(usageIn, func() {
 		s.reportUsage(ctx)
 		s.retain()
 	})
+	grants.Wait() // returns only when both loops have ended
 }
 
 // holoCall sends one request with the endpoint's key and reads the answer (at most 1 MiB).
@@ -134,6 +139,9 @@ func (s *server) readGrants(ctx context.Context) {
 		outcome := outcomeOf(status, err)
 		s.mu.Lock()
 		s.grantsOK[h.EndpointID] = outcome == "ok"
+		if outcome == "ok" {
+			s.grantsAt[h.EndpointID] = s.now()
+		}
 		s.mu.Unlock()
 		switch {
 		case outcome == "ok":
