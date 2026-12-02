@@ -131,7 +131,7 @@ func (s *server) credentials(kind string, a *Account, stale string) (credential,
 			if usable {
 				return current, nil
 			}
-			return credential{kind: "login"}, &refreshWaitError{a.Email, until}
+			return current, &refreshWaitError{a.Email, until}
 		}
 		next, rerr := refreshCodexAuth(home, sent, s.now())
 		if rerr != nil {
@@ -262,7 +262,7 @@ func (s *server) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	var resp *http.Response
-	note, stale, forced := "", "", false
+	note, stale, forced, resent := "", "", false, false
 	// moveOn benches a and picks the run's next account; false when there is none. A why of "" keeps
 	// the bench in this process (a refresh backing off) and counts no move.
 	moveOn := func(until time.Time, reason, why string) bool {
@@ -279,7 +279,7 @@ func (s *server) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		note += fmt.Sprintf("; %s: %s", a.Email, reason)
 		// The next account gets its own refresh on a 401: forced is per account.
-		refused[a.UUID], stale, forced = true, "", false
+		refused[a.UUID], stale, forced, resent = true, "", false, false
 		next, err := s.pick(tok.Worker, kind, refused)
 		if err != nil {
 			note += "; " + err.Error()
@@ -306,6 +306,12 @@ attempts:
 				break attempts
 			}
 			continue
+		case errors.As(err, &backingOff) && stale != "" && !resent:
+			// The refresh after a 401 failed for a passing reason, or is held back: a 401 can pass, so the
+			// request goes out once more on the same account with the same token. Only a second 401, or a
+			// dead login, moves the run (the desktop proxy's rule since 3a9e269).
+			c, resent = credential{bearer: stale, accountID: c.accountID, kind: "login"}, true
+			note += "; refresh failing, sent again as it was"
 		case errors.As(err, &backingOff):
 			if !moveOn(backingOff.until, "refresh failing", "") {
 				if resp == nil {
@@ -341,9 +347,18 @@ attempts:
 			break
 		}
 		if c.kind == "login" && !forced {
-			// Once per request: refresh the login that was rejected and send again with it.
+			// Once per account: refresh the login that was rejected and send again with it.
 			forced, stale = true, c.bearer
 			note += "; " + a.Email + ": token rejected, refreshing"
+			continue
+		}
+		if resent {
+			// Rejected again while its refresh is failing: the run moves, the account sits out in this
+			// process until the backoff ends; nothing says the login is dead.
+			until, _ := s.backingOff(a.UUID)
+			if !moveOn(until, "token rejected, refresh failing", "") {
+				break
+			}
 			continue
 		}
 		if !moveOn(s.now().Add(24*time.Hour), deadReason(kind, a, c), "login") {

@@ -613,3 +613,38 @@ func TestRefreshCounterCountsRefreshes(t *testing.T) {
 		t.Fatalf("the poll's refresh must count: %v", got)
 	}
 }
+
+// A 401 whose refresh fails for a passing reason gets one resend on the same account with the same
+// token (the desktop proxy's rule, 3a9e269): a passing 401 keeps the run where it is; a second 401
+// moves it, and nothing benches the login as dead.
+func TestServe401WithAFailingRefreshIsSentOnceMore(t *testing.T) {
+	var mu sync.Mutex
+	rejected := 0
+	once := func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if rejected++; rejected == 1 {
+			w.WriteHeader(401)
+			return
+		}
+		io.WriteString(w, "{}")
+	}
+	answers := map[string]http.HandlerFunc{"tok-a@x.io": once}
+	s, stub := proxyServe(t, claudeLogins("a@x.io", "b@x.io"), ordered(nil, "a@x.io", "b@x.io"), answers)
+	calls := failingTokenEndpoint(t)
+	if w := send(s, kindClaude, 1); w.Code != 200 || s.runs[workerID(1)].Account != "u-a@x.io" || *calls != 1 || len(stub.requests()) != 2 {
+		t.Fatalf("a passing 401: %d on %s, %d refreshes, %d requests", w.Code, s.runs[workerID(1)].Account, *calls, len(stub.requests()))
+	}
+
+	answers["tok-a@x.io"] = func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(401) }
+	if w := send(s, kindClaude, 2); w.Code != 200 || s.runs[workerID(2)].Account != "u-b@x.io" {
+		t.Fatalf("a second 401 moves the run: %d on %s", w.Code, s.runs[workerID(2)].Account)
+	}
+	st := readFleet()
+	if _, ok := st.benched("u-a@x.io"); ok {
+		t.Error("a failing refresh says nothing about the login: no bench in fleet.json")
+	}
+	if saved, _ := loadVault(); saved["u-a@x.io"].NeedsReauth {
+		t.Error("no needsReauth either")
+	}
+}
