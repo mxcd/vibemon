@@ -244,6 +244,8 @@ var refusals = map[string]struct {
 	"body":        {http.StatusRequestEntityTooLarge, "request_too_large", "request body above 32 MiB", 0},
 	"run-busy":    {http.StatusTooManyRequests, "rate_limit_error", "too many requests of this run at once", 1},
 	"no-account":  {http.StatusServiceUnavailable, "overloaded_error", "no account can answer", 60},
+	"key":         {http.StatusUnauthorized, "authentication_error", "API key refused", 0},
+	"key-scope":   {http.StatusForbidden, "permission_error", "the API key may not send model requests (scope inference)", 0},
 }
 
 type server struct {
@@ -284,6 +286,9 @@ type server struct {
 	app http.Handler
 	// moreMetrics writes the app's metrics after serve's own on /metrics; nil without.
 	moreMetrics func(io.Writer) error
+	// keys admits users' API keys (servekeys.go); nil without the app.
+	keys   *KeyAdmission
+	usable map[string]usableAccounts // by user id, under mu
 }
 
 type runTokenKey struct{}
@@ -292,7 +297,8 @@ func newServer(cfg *serverConfig) *server {
 	s := &server{cfg: cfg, metrics: newMetrics(), now: time.Now, upstream: defaultUpstream, next: http.DefaultTransport,
 		runs: map[string]*run{}, ended: map[string]map[string]bool{}, rankings: map[string]rankView{}, benchedHere: map[string]time.Time{},
 		spend: map[string]monthSpend{}, unpricedSeen: map[string]bool{}, standingAt: map[string]time.Time{},
-		grantsOK: map[string]bool{}, grantsAt: map[string]time.Time{}, isolate: map[string]bool{}, holoOutcome: map[string]string{}}
+		grantsOK: map[string]bool{}, grantsAt: map[string]time.Time{}, isolate: map[string]bool{}, holoOutcome: map[string]string{},
+		usable: map[string]usableAccounts{}}
 	s.backend = s.proxyHandler()
 	s.started = s.now()
 	s.inflightOf = map[string]*atomic.Int64{kindClaude: {}, kindCodex: {}}
@@ -347,6 +353,10 @@ func (s *server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	defer s.inflight.Add(-1)
 	if s.inflight.Add(1) > int64(s.cfg.MaxInflight) {
 		s.refuse(w, r, harness, "busy", nil)
+		return
+	}
+	if text := presentedCredential(r.Header); s.keys != nil && s.keys.LooksLikeKey(text) {
+		s.serveKey(w, r, harness, text)
 		return
 	}
 	tok, reason := parseRunToken(r.Header, s.cfg.secrets, s.now())

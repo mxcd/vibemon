@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/govengers/auth"
 	"github.com/govengers/auth/password"
 	"github.com/govengers/auth/session"
 	"github.com/govengers/config/v2"
@@ -27,6 +28,7 @@ import (
 	"github.com/mxcd/vibemon/internal/controller"
 	"github.com/mxcd/vibemon/internal/core"
 	"github.com/mxcd/vibemon/internal/database"
+	"github.com/mxcd/vibemon/internal/model"
 	"github.com/mxcd/vibemon/internal/repository"
 	"github.com/mxcd/vibemon/internal/server"
 	"github.com/mxcd/vibemon/internal/service"
@@ -109,6 +111,7 @@ func runServe(args []string) error {
 		}
 		defer app.close()
 		engine.MountApp(app.router)
+		engine.AdmitKeys(keyAdmission(app.services))
 		engine.AddMetrics(func(writer io.Writer) error { return writeMetrics(writer, app.metrics) })
 		pumpPoolChanges(ctx, app.database)
 		log.Printf("vibemon serve: dashboard at %s (database: %s)", configuration.PublicURL, app.database.Dialect())
@@ -280,6 +283,25 @@ func newEngine(db *database.Database, repositories *repositorySet, services *ser
 	}
 	return livewire.NewEngine(&livewire.EngineOptions{Registry: registry, ChangeFeed: db.Feed(), IdentitySource: identities,
 		Transactor: db, AuditStore: audit, AllowedOrigins: []string{origin}})
+}
+
+// keyAdmission lets users' keys with the inference scope through serve's proxy, on the accounts
+// their users may use (plan D9).
+func keyAdmission(services *serviceSet) *core.KeyAdmission {
+	return &core.KeyAdmission{
+		LooksLikeKey: service.LooksLikeAPIKey,
+		Resolve: func(ctx context.Context, text string) (string, string, error) {
+			userID, keyID, err := services.keys.ResolveForInference(ctx, text)
+			switch {
+			case errors.Is(err, auth.ErrUnauthenticated):
+				return "", "", core.ErrKeyRefused
+			case errors.Is(err, model.ErrForbidden):
+				return "", "", core.ErrKeyNotForInference
+			}
+			return userID, keyID, err
+		},
+		Usable: services.pool.UsableAccounts,
+	}
 }
 
 // pumpPoolChanges publishes the virtual table pool when the engine's state changed, at most twice a

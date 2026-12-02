@@ -263,7 +263,11 @@ func (s *server) RoundTrip(req *http.Request) (*http.Response, error) {
 		family = modelFamily(requestModel(body)) // codex's body is zstd: nothing is read from it
 	}
 	refused := map[string]bool{}
-	a, err := s.pick(tok.Worker, kind, family, refused)
+	placeable, err := s.placeable(req.Context(), tok.Worker)
+	if err != nil {
+		return nil, err
+	}
+	a, err := s.pickFor(tok.Worker, kind, family, refused, placeable)
 	if err != nil {
 		return nil, err
 	}
@@ -280,7 +284,7 @@ func (s *server) RoundTrip(req *http.Request) (*http.Response, error) {
 		note += fmt.Sprintf("; %s: %s", a.Email, reason)
 		// The next account gets its own refresh on a 401: forced is per account.
 		refused[a.UUID], stale, forced, resent = true, "", false, false
-		next, err := s.pick(tok.Worker, kind, family, refused)
+		next, err := s.pickFor(tok.Worker, kind, family, refused, placeable)
 		if err != nil {
 			note += "; " + err.Error()
 			return false

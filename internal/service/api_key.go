@@ -304,3 +304,17 @@ func containsScope(scopes []model.Scope, scope model.Scope) bool {
 	}
 	return false
 }
+
+// ResolveForInference is the user and the id of a presented key that may send model requests
+// through the pool: auth.ErrUnauthenticated as Resolve answers it, model.ErrForbidden for a key
+// without the inference scope.
+func (s *APIKeyService) ResolveForInference(ctx context.Context, text string) (userID, keyID string, err error) {
+	identity, err := s.Resolve(ctx, text)
+	if err != nil {
+		return "", "", err
+	}
+	if !identity.Permits(authorization.ResourceInference, auth.AccessWrite) {
+		return "", "", model.ErrForbidden
+	}
+	return identity.UserID.String(), identity.Subject, nil
+}

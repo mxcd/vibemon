@@ -116,6 +116,11 @@ func (e *noAccountError) Error() string {
 // account while the ranking still offers it, else the first in the order below its bound of live
 // runs, else the one with the fewest. The run's account is recorded as the one picked.
 func (s *server) pick(worker, kind, family string, refused map[string]bool) (*Account, error) {
+	return s.pickFor(worker, kind, family, refused, nil)
+}
+
+// pickFor is pick among the accounts placeable allows; nil allows every one.
+func (s *server) pickFor(worker, kind, family string, refused map[string]bool, placeable func(key string) bool) (*Account, error) {
 	view, err := s.ranking(kind, family)
 	if err != nil {
 		return nil, err
@@ -136,7 +141,7 @@ func (s *server) pick(worker, kind, family string, refused map[string]bool) (*Ac
 	for _, c := range view.runnable {
 		a := c.Account
 		if refused[a.UUID] || now.Before(s.benchedHere[a.UUID]) || sort != nil && (a.APIKey != "") != *sort ||
-			s.overBudgetLocked(a, now) {
+			s.overBudgetLocked(a, now) || placeable != nil && !placeable(a.UUID) {
 			continue
 		}
 		if a.UUID == r.Account {
