@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/govengers/auth"
-	"github.com/govengers/auth/password"
 	"github.com/govengers/auth/session"
 	"github.com/govengers/config/v2"
 	"github.com/govengers/livewire"
@@ -141,13 +140,11 @@ func runServe(args []string) error {
 }
 
 // applicationOptions is what the dashboard and its API are built from: the configuration, the pool
-// they show (core's engine; a stand-in in tests), where SQLite lives without DATABASE_URL, and the
-// API keys' hash cost (nil: argon2id's defaults).
+// they show (core's engine; a stand-in in tests) and where SQLite lives without DATABASE_URL.
 type applicationOptions struct {
-	Configuration  *configuration
-	Pool           service.Pool
-	SQLitePath     string
-	HashParameters *password.Parameters
+	Configuration *configuration
+	Pool          service.Pool
+	SQLitePath    string
 	// Events is where the wide events go: stderr, the journal, by default.
 	Events io.Writer
 }
@@ -287,7 +284,7 @@ func newServices(c *configuration, db *database.Database, repositories *reposito
 	set.users, failures[0] = service.NewUserService(&service.UserServiceOptions{UserRepository: repositories.users,
 		AuditRepository: repositories.audit, UnitOfWork: db, AdminEmails: c.AdminEmails})
 	set.keys, failures[1] = service.NewAPIKeyService(&service.APIKeyServiceOptions{APIKeyRepository: repositories.keys,
-		UserRepository: repositories.users, HashParameters: options.HashParameters})
+		UserRepository: repositories.users})
 	set.pool, failures[2] = service.NewPoolService(&service.PoolServiceOptions{Pool: options.Pool, AccountRepository: repositories.accounts,
 		UserRepository: repositories.users})
 	set.audit, failures[3] = service.NewAuditService(&service.AuditServiceOptions{AuditRepository: repositories.audit})

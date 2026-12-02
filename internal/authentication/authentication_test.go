@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/govengers/auth"
-	"github.com/govengers/auth/password"
 
 	"github.com/mxcd/vibemon/internal/model"
 	"github.com/mxcd/vibemon/internal/oidctest"
@@ -39,8 +38,7 @@ func TestLoginSessionAndKeys(t *testing.T) {
 	audit, _ := repository.NewAuditRepository(options)
 	userService, _ := service.NewUserService(&service.UserServiceOptions{UserRepository: users, AuditRepository: audit,
 		UnitOfWork: db, AdminEmails: []string{"ada@example.com"}})
-	keyService, _ := service.NewAPIKeyService(&service.APIKeyServiceOptions{APIKeyRepository: keys, UserRepository: users,
-		HashParameters: &password.Parameters{Memory: 1024, Iterations: 1, Parallelism: 1, SaltLength: 16, KeyLength: 32}})
+	keyService, _ := service.NewAPIKeyService(&service.APIKeyServiceOptions{APIKeyRepository: keys, UserRepository: users})
 
 	mux := http.NewServeMux()
 	server := httptest.NewServer(mux)

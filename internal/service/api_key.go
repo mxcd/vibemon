@@ -4,17 +4,16 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/govengers/auth"
-	"github.com/govengers/auth/password"
 
 	"github.com/mxcd/vibemon/internal/actor"
 	"github.com/mxcd/vibemon/internal/authorization"
@@ -29,65 +28,39 @@ const (
 	keyIDBytes     = 16 // 32 hex characters, the row's id
 	keySecretBytes = 32 // 43 base64url characters
 	keyNameMaximum = 100
-	// verifiedFor is how long a verified (or refused) key text is remembered: the argon2id cost is
-	// paid once a minute per key, while the key's row is read on every request (plan D6).
-	verifiedFor     = time.Minute
-	verifiedMaximum = 10000
 	// touchEvery bounds the last-use writes of a busy key.
 	touchEvery = time.Minute
 )
 
-// APIKeyServiceOptions configures the APIKeyService. The repositories are required; HashParameters
-// default to password.DefaultParameters, VerifySlots (argon2id verifications at once) to 2.
+// APIKeyServiceOptions configures the APIKeyService; the repositories are required.
 type APIKeyServiceOptions struct {
 	APIKeyRepository *repository.APIKeyRepository
 	UserRepository   *repository.UserRepository
-	HashParameters   *password.Parameters
-	VerifySlots      int
 	Clock            Clock
 }
 
 // APIKeyService issues, lists and revokes a user's API keys and resolves a presented key to its
-// user's identity.
+// user's identity. A key's secret is 256 random bits, kept as its SHA-256 and compared in constant
+// time (plan D6, review round 1): a slow hash buys nothing against a secret nobody can guess, and
+// every request of every key reads the key's row, so a revocation acts at once.
 type APIKeyService struct {
-	keys       *repository.APIKeyRepository
-	users      *repository.UserRepository
-	parameters password.Parameters
-	now        Clock
-	slots      chan struct{}
-	dummyHash  string
-
-	mutex    sync.Mutex
-	verified map[[sha256.Size]byte]verification
+	keys  *repository.APIKeyRepository
+	users *repository.UserRepository
+	now   Clock
 }
 
-// verification is what a key text was found to be: the key it verified for, "" when refused.
-type verification struct {
-	keyID string
-	until time.Time
-}
-
-// NewAPIKeyService builds the service; it hashes one dummy secret, which an unknown key id is
-// verified against so its answer takes as long as a wrong secret's.
+// NewAPIKeyService builds the service.
 func NewAPIKeyService(options *APIKeyServiceOptions) (*APIKeyService, error) {
 	if options == nil || options.APIKeyRepository == nil || options.UserRepository == nil {
 		return nil, errors.New("service: APIKeyServiceOptions needs the APIKeyRepository and the UserRepository")
 	}
-	parameters := password.DefaultParameters()
-	if options.HashParameters != nil {
-		parameters = *options.HashParameters
-	}
-	slots := options.VerifySlots
-	if slots <= 0 {
-		slots = 2
-	}
-	dummyHash, err := password.Hash(rand.Text(), parameters)
-	if err != nil {
-		return nil, err
-	}
-	return &APIKeyService{keys: options.APIKeyRepository, users: options.UserRepository, parameters: parameters,
-		now: clockOr(options.Clock), slots: make(chan struct{}, slots), dummyHash: dummyHash,
-		verified: map[[sha256.Size]byte]verification{}}, nil
+	return &APIKeyService{keys: options.APIKeyRepository, users: options.UserRepository, now: clockOr(options.Clock)}, nil
+}
+
+// secretHash is how a key's secret is stored: its SHA-256 in hex.
+func secretHash(secret string) string {
+	sum := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(sum[:])
 }
 
 // CreateAPIKeyInput is a key to issue: a name, its scopes, and when it expires (nil: never).
@@ -125,11 +98,7 @@ func (s *APIKeyService) Create(ctx context.Context, input CreateAPIKeyInput) (*C
 	rand.Read(id)
 	rand.Read(secret)
 	encodedSecret := base64.RawURLEncoding.EncodeToString(secret)
-	hash, err := password.Hash(encodedSecret, s.parameters)
-	if err != nil {
-		return nil, err
-	}
-	key := model.APIKey{ID: hex.EncodeToString(id), UserID: who.UserID, Name: name, Scopes: scopes, SecretHash: hash,
+	key := model.APIKey{ID: hex.EncodeToString(id), UserID: who.UserID, Name: name, Scopes: scopes, SecretHash: secretHash(encodedSecret),
 		CreatedAt: now, ExpiresAt: input.ExpiresAt}
 	if err := s.keys.Create(ctx, &key); err != nil {
 		return nil, err
@@ -180,32 +149,16 @@ func (s *APIKeyService) Resolve(ctx context.Context, text string) (*auth.Identit
 	if !ok {
 		return nil, refusedKey("malformed key")
 	}
-	digest := sha256.Sum256([]byte(text))
 	now := s.now()
-	remembered, known := s.remembered(digest, now)
-	if known && remembered.keyID == "" {
-		return nil, refusedKey("wrong key")
-	}
 	key, err := s.keys.Get(ctx, id)
 	if errors.Is(err, model.ErrNotFound) {
-		if !known {
-			_ = s.verify(ctx, secret, s.dummyHash) // the same time as a wrong secret
-			s.remember(digest, "", now)
-		}
 		return nil, refusedKey("unknown key")
 	}
 	if err != nil {
 		return nil, err
 	}
-	if !known || remembered.keyID != key.ID {
-		if err := s.verify(ctx, secret, key.SecretHash); err != nil {
-			if errors.Is(err, errWrongSecret) {
-				s.remember(digest, "", now)
-				return nil, refusedKey("wrong key")
-			}
-			return nil, err
-		}
-		s.remember(digest, key.ID, now)
+	if subtle.ConstantTimeCompare([]byte(secretHash(secret)), []byte(key.SecretHash)) != 1 {
+		return nil, refusedKey("wrong key")
 	}
 	if !key.Usable(now) {
 		return nil, refusedKey("revoked or expired key")
@@ -228,49 +181,6 @@ func (s *APIKeyService) Resolve(ctx context.Context, text string) (*auth.Identit
 		identity.Roles = []string{auth.RoleAdmin} // a key without write is no admin (govengers/auth's rule)
 	}
 	return identity, nil
-}
-
-var errWrongSecret = errors.New("wrong secret")
-
-// verify checks secret against hash in one of the verify slots: argon2id takes 64 MiB each.
-func (s *APIKeyService) verify(ctx context.Context, secret, hash string) error {
-	select {
-	case s.slots <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	defer func() { <-s.slots }()
-	ok, err := password.Verify(secret, hash)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return errWrongSecret
-	}
-	return nil
-}
-
-func (s *APIKeyService) remembered(digest [sha256.Size]byte, now time.Time) (verification, bool) {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-	found, ok := s.verified[digest]
-	if !ok || !now.Before(found.until) {
-		return verification{}, false
-	}
-	return found, true
-}
-
-func (s *APIKeyService) remember(digest [sha256.Size]byte, keyID string, now time.Time) {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-	if len(s.verified) >= verifiedMaximum {
-		for remembered, found := range s.verified {
-			if !now.Before(found.until) || len(s.verified) >= verifiedMaximum {
-				delete(s.verified, remembered)
-			}
-		}
-	}
-	s.verified[digest] = verification{keyID: keyID, until: now.Add(verifiedFor)}
 }
 
 // parseKey splits vmk_<32 hex>.<43 base64url> into id and secret.

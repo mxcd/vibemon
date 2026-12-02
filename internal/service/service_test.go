@@ -3,13 +3,15 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/govengers/auth"
-	"github.com/govengers/auth/password"
 
 	"github.com/mxcd/vibemon/internal/actor"
 	"github.com/mxcd/vibemon/internal/database"
@@ -19,9 +21,6 @@ import (
 )
 
 func TestMain(m *testing.M) { os.Exit(testdatabase.Main(m).Run()) }
-
-// cheapHash keeps the tests fast; production uses password.DefaultParameters.
-var cheapHash = &password.Parameters{Memory: 1024, Iterations: 1, Parallelism: 1, SaltLength: 16, KeyLength: 32}
 
 type fixture struct {
 	db       *database.Database
@@ -47,8 +46,7 @@ func newFixture(t *testing.T, db *database.Database) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.keys, err = NewAPIKeyService(&APIKeyServiceOptions{APIKeyRepository: keyRepository, UserRepository: userRepository,
-		HashParameters: cheapHash, Clock: clock})
+	f.keys, err = NewAPIKeyService(&APIKeyServiceOptions{APIKeyRepository: keyRepository, UserRepository: userRepository, Clock: clock})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,5 +248,36 @@ func TestParseKey(t *testing.T) {
 		if got := LooksLikeAPIKey(text); got != want {
 			t.Errorf("LooksLikeAPIKey(%q) = %v", text, got)
 		}
+	}
+}
+
+// Review round 1, MAJOR 6: a key is kept as the SHA-256 of its secret, and a flood of well-formed
+// unknown keys costs a lookup each, nothing a real key waits behind.
+func TestUnknownKeysCostNothingAKeyWaitsFor(t *testing.T) {
+	f := newFixture(t, testdatabase.SQLite(t))
+	ctx, _ := f.login(t, "bob", "bob@example.com", true)
+	created, err := f.keys.Create(ctx, CreateAPIKeyInput{Name: "real", Scopes: []model.Scope{model.ScopeRead}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(created.Key.SecretHash) != 64 || strings.HasPrefix(created.Key.SecretHash, "$argon2") {
+		t.Fatalf("stored hash %q is no SHA-256", created.Key.SecretHash)
+	}
+	start := time.Now()
+	var wait sync.WaitGroup
+	for i := range 200 {
+		wait.Go(func() {
+			unknown := fmt.Sprintf("vmk_%032x.%s", i, created.Text[len(created.Text)-43:])
+			if _, err := f.keys.Resolve(context.Background(), unknown); !errors.Is(err, auth.ErrUnauthenticated) {
+				t.Errorf("an unknown key: %v", err)
+			}
+		})
+	}
+	wait.Wait()
+	if _, err := f.keys.Resolve(context.Background(), created.Text); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("200 unknown keys and one real one took %s", took)
 	}
 }

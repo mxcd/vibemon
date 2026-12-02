@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/govengers/auth/password"
 
 	"github.com/mxcd/vibemon/internal/controller"
 	"github.com/mxcd/vibemon/internal/oidctest"
@@ -67,8 +66,7 @@ func startWrappedApplication(t testing.TB, databaseURL string, wrap func(app *te
 			OIDCClientSecret: "secret", SessionKey: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=", AdminEmails: []string{"ada@example.com"},
 			InsecureCookie: true},
 		Pool: pool, SQLitePath: filepath.Join(t.TempDir(), "vibemon.db"),
-		HashParameters: &password.Parameters{Memory: 1024, Iterations: 1, Parallelism: 1, SaltLength: 16, KeyLength: 32},
-		Events:         io.Discard,
+		Events: io.Discard,
 	})
 	if err != nil {
 		cancel()
