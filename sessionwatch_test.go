@@ -84,6 +84,18 @@ func TestAuthProxyFeedsTheWatch(t *testing.T) {
 	if _, seen := watch.snapshot()["evil0000-session"]; seen {
 		t.Error("a request the Host check refused must not show")
 	}
+
+	// The proxy's own answers (its 429 and 503, here a 502 for an upstream gone) are a session's last
+	// status like any other.
+	up.Close()
+	req, _ = http.NewRequest(http.MethodPost, p.URL+"/v1/messages", strings.NewReader("{}"))
+	req.Header.Set(sessionHeader, "abcdef12-stream")
+	if resp, err := http.DefaultClient.Do(req); err == nil {
+		resp.Body.Close()
+	}
+	if got := watch.snapshot()["abcdef12-stream"]; got.Status != http.StatusBadGateway || got.InFlight != 0 {
+		t.Errorf("after the proxy's own answer: %+v", got)
+	}
 }
 
 // waitFor polls cond for up to two seconds: the end of a proxied exchange lands after the client

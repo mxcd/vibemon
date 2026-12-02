@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 )
@@ -61,14 +62,25 @@ func (w *sessionWatch) answered(id string, status int) {
 	w.change(id, func(t *sessionTraffic) { t.Status = status })
 }
 
-// end also forgets the sessions the book would have forgotten by now, so the map stays as small as
-// the book.
+// end also forgets the sessions idle past restingAfter, whose status the dashboard no longer lists,
+// and beyond sessionBookCap the longest idle ones, so ids a client invents cannot grow the map.
 func (w *sessionWatch) end(id string) {
 	w.change(id, func(t *sessionTraffic) { t.InFlight-- })
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	var idle []string
 	for k, t := range w.sessions {
-		if t.InFlight == 0 && time.Since(t.At) >= sessionForget {
+		switch {
+		case t.InFlight > 0:
+		case time.Since(t.At) >= restingAfter:
+			delete(w.sessions, k)
+		default:
+			idle = append(idle, k)
+		}
+	}
+	if over := len(w.sessions) - sessionBookCap; over > 0 {
+		slices.SortFunc(idle, func(a, b string) int { return w.sessions[a].At.Compare(w.sessions[b].At) })
+		for _, k := range idle[:min(over, len(idle))] {
 			delete(w.sessions, k)
 		}
 	}

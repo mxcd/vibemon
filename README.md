@@ -47,9 +47,9 @@ While the menu bar app runs it also serves a dashboard at <http://127.0.0.1:6660
   headless turns, sessions, credentials, fetch time, errors). Under each account sits its crew: one
   small pixel mascot per session the auth proxy runs on it, hopping while a request is in flight,
   standing when the last request is under 5 minutes old, dozing (dimmed, with a "z") up to an
-  hour; older sessions are only counted. Beside the crew, how many there are ("3 sessions, 1
-  working"); point at a mascot for its session's short id, state and last request. The Codex proxy's
-  sticky account gets one mascot while it is in use.
+  hour; older sessions, still pinned to the account, are only counted. Beside the crew, how many
+  there are ("3 sessions, 1 working"); point at a mascot for its session's short id, state and last
+  request. The Codex proxy's sticky account gets one mascot while it is in use; an API key has none.
 - **Session detail** (collapsed; a crew opens it): per account the sessions by the first 8
   characters of their id, a mark while a request is in flight, the last answer's status and when
   each was last seen; requests without a session id, and the Codex proxy's sticky account. When a

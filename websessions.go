@@ -17,7 +17,7 @@ const (
 	stateWorking = "working" // a request of it is in flight
 	stateAwake   = "awake"   // its last request is under awakeFor old
 	stateIdle    = "idle"    // under restingAfter old
-	stateResting = "resting" // older: not drawn, only counted
+	stateResting = "resting" // older: not drawn, only counted; still pinned to its account
 )
 
 const (
@@ -129,10 +129,13 @@ func (c crew) Label() string {
 	for _, s := range []struct {
 		n    int
 		word string
-	}{{c.Working, stateWorking}, {c.Awake, stateAwake}, {c.Idle, stateIdle}, {c.Resting, stateResting}} {
+	}{{c.Working, stateWorking}, {c.Awake, stateAwake}, {c.Idle, stateIdle}} {
 		if s.n > 0 {
 			parts = append(parts, fmt.Sprintf("%d %s", s.n, s.word))
 		}
+	}
+	if c.Resting > 0 {
+		parts = append(parts, fmt.Sprintf("%d resting, still pinned here", c.Resting))
 	}
 	return strings.Join(parts, ", ")
 }
@@ -181,7 +184,7 @@ func (g sessionGroup) Count() string {
 		out = fmt.Sprintf("%d of %d sessions", len(g.Lines), n)
 	}
 	if g.Resting > 0 {
-		out += fmt.Sprintf(", +%d resting", g.Resting)
+		out += fmt.Sprintf(", +%d resting, still pinned here", g.Resting)
 	}
 	return out
 }

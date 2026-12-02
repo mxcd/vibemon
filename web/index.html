@@ -457,12 +457,13 @@
 
 {{define "row"}}{{$a := .A}}{{$u := .A.Usage}}{{$p := .P}}<tr id="{{.ID}}" class="{{if $a.Active}}active{{end}}">
     {{range $p.Columns}}{{if index $p.Shown .ID}}
-      {{if eq .ID "email"}}<td class="email"><div class="acct">{{if $a.Rank}}<span class="rank" title="place in the order auto-switch and the auth proxy move in">{{$a.Rank}}</span>{{end}}{{$a.Email}}{{if $a.Active}}<span class="tag">active</span>{{end}}</div>{{template "crew" ($p.Sessions.Crew $a.UUID $a.Kind)}}</td>
+      {{if eq .ID "email"}}<td class="email"><div class="acct">{{if $a.Rank}}<span class="rank" title="place in the order auto-switch and the auth proxy move in">{{$a.Rank}}</span>{{end}}{{$a.Email}}{{if $a.Active}}<span class="tag">active</span>{{end}}</div>{{if not $a.APIKey}}{{template "crew" ($p.Sessions.Crew $a.UUID $a.Kind)}}{{end}}</td>
       {{else if eq .ID "plan"}}<td class="dim">{{$a.Plan}}</td>
       {{else if eq .ID "org"}}<td class="dim">{{$a.OrgName}}</td>
       {{else if eq .ID "status"}}<td>
         {{- if $a.NeedsReauth}}<span class="badge" title="{{if eq $a.Kind "codex"}}vibemon codex add {{$a.Email}}{{else}}log in with Claude Code as this account, then Capture{{end}}">needs login</span>
         {{- else if $a.BenchedUntil}}<span class="badge" title="{{$a.BenchReason}}">benched <time data-until="{{ms $a.BenchedUntil}}">{{until $a.BenchedUntil}}</time></span>
+        {{- else if $a.APIKey}}<span class="dim">serve only</span>
         {{- else if $a.Active}}active
         {{- else if eq $a.Kind "codex"}}<span class="dim">in pool</span>
         {{- else}}<span class="dim">parked</span>{{end}}</td>

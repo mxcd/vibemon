@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -73,7 +74,7 @@ func TestCrewCapAndLabel(t *testing.T) {
 	if c.Shown[0].State != stateWorking || c.Shown[1].State != stateWorking {
 		t.Errorf("working sessions come first: %v", c.Shown[:2])
 	}
-	if got := c.Label(); got != "18 sessions, 2 working, 15 awake, 1 idle, 3 resting" {
+	if got := c.Label(); got != "18 sessions, 2 working, 15 awake, 1 idle, 3 resting, still pinned here" {
 		t.Errorf("label %q", got)
 	}
 	var b strings.Builder
@@ -84,7 +85,7 @@ func TestCrewCapAndLabel(t *testing.T) {
 	if n := strings.Count(html, `<span class="mascot `); n != crewCap {
 		t.Errorf("%d mascots drawn, want %d", n, crewCap)
 	}
-	for _, want := range []string{`aria-label="18 sessions, 2 working, 15 awake, 1 idle, 3 resting"`, `<span class="more">+6</span>`,
+	for _, want := range []string{`aria-label="18 sessions, 2 working, 15 awake, 1 idle, 3 resting, still pinned here"`, `<span class="more">+6</span>`,
 		`<b>18</b> sessions, 2 working`, `<use href="#m-working"/>`, `title="work0000, working, last seen `} {
 		if !strings.Contains(html, want) {
 			t.Errorf("crew lacks %q:\n%s", want, html)
@@ -96,7 +97,7 @@ func TestCrewCapAndLabel(t *testing.T) {
 		want string
 	}{
 		{crew{}, "no live sessions"},
-		{crew{Resting: 2}, "no live sessions, 2 resting"},
+		{crew{Resting: 2}, "no live sessions, 2 resting, still pinned here"},
 		{crew{Awake: 1}, "1 session, 1 awake"},
 		{crew{Codex: true}, "not used by the Codex proxy"},
 		{crew{Codex: true, Sticky: true, InFlight: 2}, "Codex proxy's sticky account, working, 2 exchanges in flight"},
@@ -171,7 +172,7 @@ func TestSessionsView(t *testing.T) {
 	if len(a) != 2 || a[0].Short != "aaaaaaaa" || a[0].State != stateWorking || a[1].Short != "bbbbbbbb" || a[1].Status != 200 || a[1].State != stateAwake {
 		t.Errorf("a's sessions, in flight first: %+v", a)
 	}
-	if b := v.Groups[1]; len(b.Lines) != 0 || b.Resting != 1 || b.Count() != "0 sessions, +1 resting" {
+	if b := v.Groups[1]; len(b.Lines) != 0 || b.Resting != 1 || b.Count() != "0 sessions, +1 resting, still pinned here" {
 		t.Errorf("b's resting session is only counted: %+v %q", b, b.Count())
 	}
 	if c := v.Crews["a"]; c.Working != 1 || c.Awake != 1 || v.Live != 3 {
@@ -300,9 +301,50 @@ func TestSessionGroupCount(t *testing.T) {
 	for _, tc := range []struct {
 		lines, more, resting int
 		want                 string
-	}{{1, 0, 0, "1 session"}, {3, 0, 0, "3 sessions"}, {10, 4, 0, "10 of 14 sessions"}, {2, 0, 2, "2 sessions, +2 resting"}} {
+	}{{1, 0, 0, "1 session"}, {3, 0, 0, "3 sessions"}, {10, 4, 0, "10 of 14 sessions"}, {2, 0, 2, "2 sessions, +2 resting, still pinned here"}} {
 		if got := (sessionGroup{Lines: make([]sessionLine, tc.lines), More: tc.more, Resting: tc.resting}).Count(); got != tc.want {
 			t.Errorf("%d+%d+%d: %q, want %q", tc.lines, tc.more, tc.resting, got, tc.want)
 		}
+	}
+}
+
+// An API key (vibemon serve's alone) has no windows and never takes a session: its row has no bars,
+// no chart and no crew, and says what it is.
+func TestAPIKeyRow(t *testing.T) {
+	m := webFixture(t)
+	m.state.Accounts = append(m.state.Accounts, panelAccount{UUID: "key:ci", Kind: kindClaude, Email: "ci", Plan: "API key",
+		APIKey: true, Error: "API key: used by vibemon serve only"})
+	m.watch = newSessionWatch(nil)
+	m.sessions = &sessionBook{path: sessionsPath(), entries: map[string]sessionEntry{}}
+	if err := recordHistory(map[string]Usage{"a": *m.state.Accounts[0].Usage}, m.state.UpdatedAt.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	body := get(t, m.webHandler(), "/")
+	row := rowHTML(t, body, "key:ci")
+	for _, want := range []string{`<div class="acct">ci</div></td>`, `<span class="dim">serve only</span>`, "API key"} {
+		if !strings.Contains(row, want) {
+			t.Errorf("the key's row lacks %q:\n%s", want, row)
+		}
+	}
+	for _, unwanted := range []string{`class="bar"`, `class="crew`, `class="mascot`} {
+		if strings.Contains(row, unwanted) {
+			t.Errorf("the key's row must not carry %q", unwanted)
+		}
+	}
+	if strings.Contains(body, `<div class="who">ci</div>`) {
+		t.Error("a key has no usage to chart")
+	}
+}
+
+// A client inventing session ids cannot grow the watch past the book's own cap.
+func TestSessionWatchIsBounded(t *testing.T) {
+	w := newSessionWatch(nil)
+	for i := range sessionBookCap + 50 {
+		id := fmt.Sprintf("s%05d", i)
+		w.begin(id)
+		w.end(id)
+	}
+	if n := len(w.snapshot()); n > sessionBookCap {
+		t.Errorf("%d sessions held, cap %d", n, sessionBookCap)
 	}
 }

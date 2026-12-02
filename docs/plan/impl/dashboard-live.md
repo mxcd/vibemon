@@ -119,7 +119,9 @@ the Sessions column, which a column set saved before 02.12. lacks).
     above it;
   - awake: last request under 5 minutes ago, nothing in flight: standing still, full colour;
   - idle: last request 5 to 60 minutes ago: sitting with closed eyes, dimmed, a pixel "z";
-  - resting: older (the book keeps a session a day): not drawn, counted in the detail ("+2 resting").
+  - resting: older: not drawn, counted in the detail ("+2 resting, still pinned here"). Since
+    session-stays-put (ad326a5) a session keeps its account however long it was silent and the book
+    keeps it 30 days, so a resting session is still that account's, and the count says so.
 
   Borders: 5:00 is idle, 60:00 is resting (`sessionState`, table-driven test). Working comes from
   the watch's in-flight counter alone, which `wrap` decrements in a `defer`, so a finished, failed or
@@ -204,6 +206,14 @@ Dates and times go through one helper each side: `localTime` with the German lay
 - On connect a stream sends everything once rather than diffing against the page it was loaded
   with: one swap right after load, and the same path a reconnect takes.
 - A pace that has run out reads "budget spent" rather than "pace 0".
+- Rebased onto ad326a5 (server mode, session-stays-put): an API key account (`pa.APIKey`, serve
+  only, no usage windows, never takes a session) gets a row with "serve only" as its status, no
+  bars, no chart and no crew. The watch forgets idle sessions after `restingAfter` (it only feeds
+  the last hour's detail) and holds at most `sessionBookCap`, now that the book keeps pins 30 days.
+  The proxy's own 429 and 503 are written by its ErrorHandler inside the watched handler, so they
+  show as a session's last status like any other. Server mode's listeners and `/metrics` are
+  separate from the dashboard and its `guard`; CI runs `just check` and the race tests, where
+  `TestWebE2EServer` and `TestWebPreview` skip without their variables.
 - Riker's screenshot review (02.12.2026): pace in neutral words ("over schedule", "under
   schedule") instead of a coloured "ahead"/"behind", the keep label moved into the band's corner,
   the session detail collapsed by default.

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -718,8 +719,8 @@ func TestChartsAreCached(t *testing.T) {
 }
 
 // webShowcase is the fixture the preview, the browser test and the screenshots render: two weeks of
-// history with a night the monitor was off, a reserve, sessions in every state on the proxy, and the
-// Codex proxy's sticky account with an exchange in flight.
+// history with a night the monitor was off, a reserve, sessions in every state on the proxy, the
+// Codex proxy's sticky account with an exchange in flight, and an API key.
 func webShowcase(t *testing.T) *monitor {
 	t.Helper()
 	m := webFixture(t)
@@ -729,6 +730,8 @@ func webShowcase(t *testing.T) *monitor {
 	a.Reserve = 25
 	a.Usage.Session.Percent, a.Usage.Session.ResetsAt = 52, ptr(resets["session"])
 	m.state.Accounts[2].Usage.Extra = nil
+	m.state.Accounts = slices.Insert(m.state.Accounts, 2, panelAccount{UUID: "key:ci", Kind: kindClaude, Email: "ci", Plan: "API key",
+		APIKey: true, Error: "API key: used by vibemon serve only"})
 
 	// ramp is a window's usage at at: climbing from 0 at its start to peak at its end, a different
 	// peak per window, and exactly now's number in the current one.

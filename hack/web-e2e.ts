@@ -58,7 +58,7 @@ try {
   const states = await page.$$eval(`${crewA} .mascot`, (ms: Element[]) => ms.map((m) => m.className.replace("mascot ", "")).join(" "));
   check(states === "working awake idle", `a's crew draws working, awake, idle (${states})`);
   const label = await page.getAttribute(crewA, "aria-label");
-  check(label === "3 sessions, 1 working, 1 awake, 1 idle, 2 resting", `a's crew says what it shows (${label})`);
+  check(label === "3 sessions, 1 working, 1 awake, 1 idle, 2 resting, still pinned here", `a's crew says what it shows (${label})`);
   check(/^\d\d:\d\d$/.test((await page.getAttribute(`${crewA} .mascot.idle`, "title"))!.split("last seen ")[1]), "a mascot's title has the last seen time as HH:mm");
   check((await page.$$("#accounts tr:has(td.email:has-text('b@x.io')) .mascot.idle")).length === 1, "b's idle session sits on b's row");
   check((await page.$$("#accounts tr:has(td.email:has-text('c@x.io')) .mascot.working")).length === 1, "the Codex proxy's sticky account shows one working mascot");
