@@ -1,0 +1,1 @@
+import{h as e}from"./index-DH4X3PWz.js";function t(t){if(t instanceof e){let e=Object.values(t.fields).filter(e=>e!==``);return e.length>0?e.join(`; `):t.message}return t instanceof Error?t.message:String(t)}export{t};

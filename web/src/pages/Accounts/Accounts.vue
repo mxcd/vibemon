@@ -135,13 +135,16 @@ const saveOrder = (kind: 'claude' | 'codex') => attempt(() => connection.value.c
     <div class="accounts__list">
       <Card v-for="account in managed" :key="account.id" :data-account="account.id">
         <template #header>
-          <h3 class="accounts__email">{{ account.email }}</h3>
-        </template>
-        <template #actions>
-          <Badge size="sm">{{ account.kind }}</Badge>
-          <Badge v-if="account.ownerId === me.data.value?.id" variant="accent" size="sm">{{ t('app.accounts.owned') }}</Badge>
-          <Badge v-else-if="!account.ownerId" size="sm">{{ t('app.accounts.admins') }}</Badge>
-          <Badge v-else size="sm" data-owner>{{ t('app.accounts.ownedBy', { name: nameOf.get(account.ownerId) ?? '?' }) }}</Badge>
+          <div class="accounts__heading-block">
+            <h3 class="accounts__email">{{ account.email }}</h3>
+            <!-- under the heading, never beside it: a long email keeps whole words (review round 3, finding 6) -->
+            <span class="accounts__badges">
+              <Badge size="sm">{{ account.kind }}</Badge>
+              <Badge v-if="account.ownerId === me.data.value?.id" variant="accent" size="sm">{{ t('app.accounts.owned') }}</Badge>
+              <Badge v-else-if="!account.ownerId" size="sm">{{ t('app.accounts.admins') }}</Badge>
+              <Badge v-else size="sm" data-owner>{{ t('app.accounts.ownedBy', { name: nameOf.get(account.ownerId) ?? '?' }) }}</Badge>
+            </span>
+          </div>
         </template>
         <div class="accounts__body">
           <p class="accounts__meta">{{ account.plan }}<template v-if="account.apiKey"> · API key</template><template v-if="account.reserve > 0"> · keeps {{ percent(account.reserve) }}</template></p>
@@ -234,7 +237,9 @@ const saveOrder = (kind: 'claude' | 'codex') => attempt(() => connection.value.c
 <style scoped>
 .accounts__heading { margin: var(--ui-space-6) 0 var(--ui-space-3); font-size: var(--ui-text-lg); }
 .accounts__list, .accounts__orders { display: grid; gap: var(--ui-space-4); grid-template-columns: repeat(auto-fill, minmax(20rem, 1fr)); }
-.accounts__email { margin: 0; font-size: var(--ui-text-md); overflow-wrap: anywhere; }
+.accounts__heading-block { display: grid; gap: var(--ui-space-2); min-inline-size: 0; }
+.accounts__email { margin: 0; font-size: var(--ui-text-md); overflow-wrap: break-word; }
+.accounts__badges { display: flex; flex-wrap: wrap; gap: var(--ui-space-1); }
 .accounts__body, .accounts__form { display: grid; gap: var(--ui-space-3); }
 .accounts__meta { margin: 0; color: var(--ui-muted); font-size: var(--ui-text-sm); }
 .accounts__row { display: flex; flex-wrap: wrap; gap: var(--ui-space-2); align-items: end; }
