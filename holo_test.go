@@ -184,11 +184,60 @@ func TestGrantsFailureKeepsTheLastList(t *testing.T) {
 	s.readGrants(bg)
 	stub.grants[holoEndpointX] = func() (int, string) { return 502, "" }
 	s.readGrants(bg)
+	// A 200 without "workers" (a maintenance page, an auth proxy) must not re-admit every ended run.
+	stub.grants[holoEndpointX] = func() (int, string) { return 200, `{"status":"ok"}` }
+	s.readGrants(bg)
 	if !s.endedLocked(runToken{KeyID: claudeKeyID, Worker: workerID(1)}) {
 		t.Fatal("a failed read must keep the last list")
 	}
-	if n := s.metrics.get("vibemon_holo_calls_total", "call", "grants", "outcome", "failed"); n != 2 {
+	if n := s.metrics.get("vibemon_holo_calls_total", "call", "grants", "outcome", "failed"); n != 3 {
 		t.Fatalf("failed reads counted %v", n)
+	}
+	stub.grants[holoEndpointX] = func() (int, string) { return 200, `{"workers":null}` }
+	s.readGrants(bg)
+	if s.endedLocked(runToken{KeyID: claudeKeyID, Worker: workerID(1)}) || s.metrics.get("vibemon_holo_calls_total", "call", "grants", "outcome", "ok") != 2 {
+		t.Fatal(`"workers": null is an empty list`)
+	}
+}
+
+// A usage call that hangs must not hold back the grants read (6.2's 10 s).
+func TestHoloLoopsGrantsDoNotWaitForUsage(t *testing.T) {
+	defer func(g, u time.Duration) { grantsEvery, usageEvery = g, u }(grantsEvery, usageEvery)
+	grantsEvery, usageEvery = time.Millisecond, time.Millisecond
+	inUsage, release, reads := make(chan struct{}, 1), make(chan struct{}), make(chan struct{}, 100)
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/vibemon/usage" {
+			select {
+			case inUsage <- struct{}{}:
+			default:
+			}
+			<-release
+			return
+		}
+		select {
+		case reads <- struct{}{}:
+		default:
+		}
+		w.Write([]byte(`{"workers":[]}`))
+	}))
+	defer hs.Close()
+	defer close(release)
+	s := holoServe(t, &holoStub{})
+	for _, h := range s.cfg.holos {
+		h.URL = hs.URL
+	}
+	meteredRun(s, workerID(1), claudeKeyID, "claude-opus-5-5", false, 1)
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	go s.holoLoops(ctx)
+	<-inUsage
+	for len(reads) > 0 { // reads before the usage call hung
+		<-reads
+	}
+	select {
+	case <-reads:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no grants read while a usage call hangs")
 	}
 }
 
@@ -379,6 +428,18 @@ func TestUsageBadRequestIsolatesTheRun(t *testing.T) {
 	s.reportUsage(bg)
 	if c := stub.takeCalls(); len(c) != 0 {
 		t.Fatalf("the others are acknowledged and the bad one refused: %d calls", len(c))
+	}
+	// An isolated run above 500 entries still goes in calls of at most 500.
+	big := workerID(9)
+	for m := range 300 {
+		meteredRun(s, big, claudeKeyID, fmt.Sprintf("claude-m%d", m), false, 1)
+	}
+	s.mu.Lock()
+	s.isolate[big] = true
+	s.mu.Unlock()
+	s.reportUsage(bg)
+	if c := stub.takeCalls(); len(c) != 2 || len(c[0].entries) != usageBatchMax || len(c[1].entries) != 100 || s.runs[big].Acked != s.runs[big].Seq {
+		t.Fatalf("an isolated run of 600 entries: %d calls", len(c))
 	}
 	if !s.runs[bad].Refused || s.runs[workerID(1)].Refused || s.runs[workerID(1)].Acked != s.runs[workerID(1)].Seq {
 		t.Fatalf("runs: %+v %+v", s.runs[bad], s.runs[workerID(1)])

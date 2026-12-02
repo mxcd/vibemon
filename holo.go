@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -18,9 +19,13 @@ import (
 // with the usage pass the retention of run records. holo calls nothing; both go with the endpoint's
 // own API key.
 
+// vars, not constants: a test runs the loops at a millisecond.
+var (
+	grantsEvery = 10 * time.Second
+	usageEvery  = 60 * time.Second
+)
+
 const (
-	grantsEvery   = 10 * time.Second
-	usageEvery    = 60 * time.Second
 	usageBatchMax = 500              // entries per call (holo's ReportVibemonUsageRequest)
 	ackedKeep     = 10 * time.Minute // an acknowledged ended run's record after its last request
 	holoTimeout   = 20 * time.Second
@@ -42,26 +47,32 @@ type usageEntry struct {
 	Unpriced bool `json:"unpriced,omitempty"`
 }
 
-// holoLoops runs both calls until ctx ends.
+// holoLoops runs both calls until ctx ends, each on its own goroutine: a usage pass (several calls
+// of up to 20 s) must not hold back the grants read, whose 10 s is the replay window of 6.2.
 func (s *server) holoLoops(ctx context.Context) {
 	if len(s.cfg.holos) == 0 {
 		return
 	}
-	grants, usage := time.NewTicker(grantsEvery), time.NewTicker(usageEvery)
-	defer grants.Stop()
-	defer usage.Stop()
-	s.readGrants(ctx)
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-grants.C:
-			s.readGrants(ctx)
-		case <-usage.C:
-			s.reportUsage(ctx)
-			s.retain()
+	every := func(d time.Duration, pass func()) {
+		t := time.NewTicker(d)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				pass()
+			}
 		}
 	}
+	go func() {
+		s.readGrants(ctx)
+		every(grantsEvery, func() { s.readGrants(ctx) })
+	}()
+	every(usageEvery, func() {
+		s.reportUsage(ctx)
+		s.retain()
+	})
 }
 
 // holoCall sends one request with the endpoint's key and reads the answer (at most 1 MiB).
@@ -116,13 +127,9 @@ func (s *server) tell(call string, h *holoConfig, outcome, line string) {
 func (s *server) readGrants(ctx context.Context) {
 	for _, h := range s.cfg.holos {
 		status, raw, err := holoCall(ctx, h, http.MethodGet, h.grantsURL(), nil)
-		var answer struct {
-			Workers []string `json:"workers"`
-		}
+		var answer []string
 		if err == nil && status == http.StatusOK {
-			if jerr := json.Unmarshal(raw, &answer); jerr != nil {
-				err = fmt.Errorf("answer unreadable: %w", jerr)
-			}
+			err = readWorkers(raw, &answer)
 		}
 		outcome := outcomeOf(status, err)
 		s.mu.Lock()
@@ -130,8 +137,8 @@ func (s *server) readGrants(ctx context.Context) {
 		s.mu.Unlock()
 		switch {
 		case outcome == "ok":
-			workers := answer.Workers[:0]
-			for _, w := range answer.Workers {
+			workers := answer[:0]
+			for _, w := range answer {
 				if w = strings.ToLower(w); uuidRE.MatchString(w) {
 					workers = append(workers, w)
 				}
@@ -146,6 +153,24 @@ func (s *server) readGrants(ctx context.Context) {
 			s.tell("grants", h, outcome, fmt.Sprintf("holo unreachable (%d); the last list of ended runs is kept", status))
 		}
 	}
+}
+
+// readWorkers reads a grants answer. One without a "workers" key (a maintenance page or an auth
+// proxy answering 200) is unreadable, so it cannot empty the list and re-admit every ended run;
+// "workers": null is an empty list.
+func readWorkers(raw []byte, workers *[]string) error {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return fmt.Errorf("answer unreadable: %w", err)
+	}
+	list, ok := doc["workers"]
+	if !ok {
+		return errors.New("answer unreadable: no workers")
+	}
+	if err := json.Unmarshal(list, workers); err != nil {
+		return fmt.Errorf("answer unreadable: %w", err)
+	}
+	return nil
 }
 
 // pending is one run's entries as a pass sent them, and the seq they stand for.
@@ -184,6 +209,14 @@ func batches(runs []pending, isolate map[string]bool) [][]pending {
 	var out [][]pending
 	var cur []pending
 	n := 0
+	// split sends every full usageBatchMax of a run in a call of its own and returns the rest.
+	split := func(p pending) pending {
+		for len(p.entries) > usageBatchMax {
+			out = append(out, []pending{{worker: p.worker, seq: p.seq, entries: p.entries[:usageBatchMax]}})
+			p.entries = p.entries[usageBatchMax:]
+		}
+		return p
+	}
 	flush := func() {
 		if len(cur) > 0 {
 			out = append(out, cur)
@@ -197,16 +230,13 @@ func batches(runs []pending, isolate map[string]bool) [][]pending {
 		if n+len(p.entries) > usageBatchMax {
 			flush()
 		}
-		for len(p.entries) > usageBatchMax {
-			out = append(out, []pending{{worker: p.worker, seq: p.seq, entries: p.entries[:usageBatchMax]}})
-			p.entries = p.entries[usageBatchMax:]
-		}
+		p = split(p)
 		cur, n = append(cur, p), n+len(p.entries)
 	}
 	flush()
 	for _, p := range runs {
 		if isolate[p.worker] {
-			out = append(out, []pending{p})
+			out = append(out, []pending{split(p)})
 		}
 	}
 	return out
