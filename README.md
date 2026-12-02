@@ -557,7 +557,8 @@ Quit the menu bar app first, and let running `vibemon exec` turns end. It sends 
 Claude Code's own login (and never `~/.codex`; an unreadable keychain stops it), the pooled ChatGPT
 logins, their usage history of the last 14 days and their reserves, over https only (plain http to a
 loopback address excepted) and without following a redirect. The server takes only accounts that are
-new to it or already yours (an admin may replace any), keeps a login it has refreshed since, and
+new to it or already yours (an admin also the admins' own, never another user's), keeps a login it has
+refreshed since, and
 answers with a receipt; the Mac forgets exactly the accounts the receipt names and deletes each pooled
 home's `auth.json`, so no refresh token of them stays here. When the answer is lost, it asks the
 server which of them it holds. They belong to the key's user on the server.
