@@ -66,14 +66,15 @@ Every render is a list of sections, each with a stable element id:
 | sessions | `sessions` | none |
 | charts, with the range switch | `charts` | one per chart, `chart-<hash>` |
 
-A section with parts has a key: the shown columns and the accounts in order for the table, the
-range and the list of charts for the charts. The ids are an FNV hash of the account key (and gauge
-label), so no email or uuid ends up as an id.
+A section with parts is compared by its skeleton: its HTML with each part's HTML cut out, so any
+change outside the parts (a column, an account, a chart or the range came or went, a heading) sends
+the section whole, and nothing has to list what the parts depend on. The ids are an FNV hash of the
+account key (and gauge label), so no email or uuid ends up as an id.
 
 ### The stream
 
 `GET /events` (behind `guard`) renders the sections and sends what the client does not have yet as
-one `swap` event: the whole section when its key changed (or on connect, when the client has
+one `swap` event: the whole section when its skeleton changed (or on connect, when the client has
 nothing), otherwise only the parts and leaf sections whose HTML changed. The comparison ignores the
 text of `<time>` elements, which the browser ticks itself (countdowns, "seen 12 s ago"), so a render
 a minute later does not count as a change. Each client is woken by `webWake` (every `publish`, every

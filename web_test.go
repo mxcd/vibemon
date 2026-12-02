@@ -196,43 +196,56 @@ func TestWebFragmentSwapsStamp(t *testing.T) {
 
 func TestSentFragmentsUpdate(t *testing.T) {
 	sf := newSentFragments()
-	page := func(row2, chart, stamp, key string) []section {
+	row1 := `<tr id="r1">one <time data-until="9">5m</time></tr>`
+	page := func(row2, chart, stamp, extraRow string) []section {
+		rows := []fragment{{"r1", row1}, {"r2", `<tr id="r2">` + row2 + `</tr>`}}
+		if extraRow != "" {
+			rows = append(rows, fragment{"r3", extraRow})
+		}
+		html := `<section id="accounts"><table>`
+		for _, r := range rows {
+			html += "\n  " + r.HTML
+		}
 		return []section{
 			{ID: "stamp", HTML: `<span id="stamp">` + stamp + `</span>`},
-			{ID: "accounts", Key: key, HTML: `<section id="accounts"><tr id="r1">one <time data-until="9">5m</time></tr><tr id="r2">` + row2 + `</tr></section>`,
-				Parts: []fragment{{"r1", `<tr id="r1">one <time data-until="9">5m</time></tr>`}, {"r2", `<tr id="r2">` + row2 + `</tr>`}}},
-			{ID: "charts", Key: "c", HTML: `<section id="charts">` + chart + `</section>`, Parts: []fragment{{"c1", chart}}},
+			{ID: "accounts", HTML: html + "</table></section>", Parts: rows},
+			{ID: "charts", HTML: `<section id="charts">` + chart + `</section>`, Parts: []fragment{{"c1", chart}}},
 		}
 	}
-	first := sf.update(page("two", `<div id="c1">x</div>`, "1", "k"))
+	first := sf.update(page("two", `<div id="c1">x</div>`, "1", ""))
 	for _, id := range []string{`id="stamp"`, `id="accounts"`, `id="charts"`} {
 		if !strings.Contains(first, id) {
 			t.Errorf("the first send must carry every section, lacks %s", id)
 		}
 	}
-	if got := sf.update(page("two", `<div id="c1">x</div>`, "1", "k")); got != "" {
+	if got := sf.update(page("two", `<div id="c1">x</div>`, "1", "")); got != "" {
 		t.Errorf("nothing changed, sent %q", got)
 	}
 	// A countdown's text is the browser's to tick: a later render is not a change for it.
-	next := page("two", `<div id="c1">x</div>`, "1", "k")
-	next[1].HTML = strings.Replace(next[1].HTML, ">5m<", ">4m<", 1)
-	next[1].Parts[0].HTML = strings.Replace(next[1].Parts[0].HTML, ">5m<", ">4m<", 1)
-	if got := sf.update(next); got != "" {
+	ticked := page("two", `<div id="c1">x</div>`, "1", "")
+	ticked[1].HTML = strings.Replace(ticked[1].HTML, ">5m<", ">4m<", 1)
+	ticked[1].Parts[0].HTML = strings.Replace(ticked[1].Parts[0].HTML, ">5m<", ">4m<", 1)
+	if got := sf.update(ticked); got != "" {
 		t.Errorf("a ticked countdown went out: %q", got)
 	}
-	if got := sf.update(page("TWO", `<div id="c1">x</div>`, "1", "k")); got != "<tr id=\"r2\">TWO</tr>\n" {
+	if got := sf.update(page("TWO", `<div id="c1">x</div>`, "1", "")); got != "<tr id=\"r2\">TWO</tr>\n" {
 		t.Errorf("one row changed, sent %q", got)
 	}
-	if got := sf.update(page("TWO", `<div id="c1">x</div>`, "2", "k")); got != "<span id=\"stamp\">2</span>\n" {
+	if got := sf.update(page("TWO", `<div id="c1">x</div>`, "2", "")); got != "<span id=\"stamp\">2</span>\n" {
 		t.Errorf("the stamp changed, sent %q", got)
 	}
-	if got := sf.update(page("2", `<div id="c1">x</div>`, "2", "k2")); !strings.HasPrefix(got, `<section id="accounts">`) {
-		t.Errorf("a new key sends the section whole, sent %q", got)
+	if got := sf.update(page("TWO", `<div id="c1">x</div>`, "2", `<tr id="r3">new</tr>`)); !strings.HasPrefix(got, `<section id="accounts">`) {
+		t.Errorf("a new row sends the section whole, sent %q", got)
 	}
-	changedOutside := page("2", `<div id="c1">x</div>`, "2", "k2")
+	changedOutside := page("TWO", `<div id="c1">x</div>`, "2", `<tr id="r3">new</tr>`)
 	changedOutside[2].HTML = `<section id="charts" data-range="7d"><div id="c1">x</div></section>`
 	if got := sf.update(changedOutside); !strings.HasPrefix(got, `<section id="charts" data-range="7d">`) {
 		t.Errorf("a change outside every part sends the section whole, sent %q", got)
+	}
+	both := page("THREE", `<div id="c1">x</div>`, "2", `<tr id="r3">newer</tr>`)
+	both[2] = changedOutside[2]
+	if got := sf.update(both); got != "<tr id=\"r2\">THREE</tr>\n<tr id=\"r3\">newer</tr>\n" {
+		t.Errorf("two rows changed, sent %q", got)
 	}
 }
 

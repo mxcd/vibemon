@@ -224,12 +224,11 @@ func (m *monitor) page(now time.Time) *webPage {
 	return p
 }
 
-// section is a part of the page the stream keeps current, by element id. The table and the charts
-// have parts that change alone, and a key that changes whenever the parts no longer fit the section
-// (a column, an account, a chart or the range came or went); then the section goes whole.
+// section is a part of the page the stream keeps current, by element id. The table's rows and the
+// charts are parts that can go alone.
 type section struct {
-	ID, HTML, Key string
-	Parts         []fragment
+	ID, HTML string
+	Parts    []fragment
 }
 
 type fragment struct{ ID, HTML string }
@@ -240,20 +239,17 @@ func (p *webPage) sections() ([]section, error) {
 		{ID: "stamp", HTML: r.html("stamp", p)},
 		{ID: "notice", HTML: r.html("notice", p)},
 	}
-	accounts := section{ID: "accounts", Key: fmt.Sprint(p.ModelName, p.Shown)}
+	accounts := section{ID: "accounts"}
 	for _, a := range p.State.Accounts {
 		row := rowOf(p, a)
-		accounts.Key += "|" + row.ID + a.Kind
 		accounts.Parts = append(accounts.Parts, fragment{row.ID, r.html("row", row)})
 	}
 	accounts.HTML = r.html("accounts", p)
 	out = append(out, accounts, section{ID: "sessions", HTML: r.html("sessions", p)})
 
-	charts := section{ID: "charts", Key: fmt.Sprint(p.Range, p.Charted)}
+	charts := section{ID: "charts"}
 	for _, row := range p.Charts {
-		charts.Key += "|" + row.Email
 		for _, c := range row.Charts {
-			charts.Key += " " + c.ID
 			charts.Parts = append(charts.Parts, fragment{c.ID, r.html("chart", c)})
 		}
 	}
@@ -279,19 +275,23 @@ var timeText = regexp.MustCompile(`(?s)(<time\b[^>]*>).*?(</time>)`)
 
 func settled(html string) string { return timeText.ReplaceAllString(html, "$1$2") }
 
-// sentFragments is what one stream has sent, by element id, with <time> text dropped (settled), and
-// the key each section was sent under.
-type sentFragments struct {
-	html, keys map[string]string
-}
+// sentFragments is what one stream has sent, by element id, with <time> text dropped (settled). A
+// section with parts is kept as its skeleton: its HTML with each part's cut out.
+type sentFragments struct{ html map[string]string }
 
-func newSentFragments() *sentFragments {
-	return &sentFragments{html: map[string]string{}, keys: map[string]string{}}
+func newSentFragments() *sentFragments { return &sentFragments{html: map[string]string{}} }
+
+func skeleton(s section) string {
+	sk := settled(s.HTML)
+	for _, p := range s.Parts {
+		sk = strings.Replace(sk, settled(p.HTML), "\x00"+p.ID, 1)
+	}
+	return sk
 }
 
 // update returns the HTML the client lacks, top-level elements each with its id, and records it as
-// sent: a section it never had, or whose key changed, goes whole; otherwise only its changed parts.
-// A section that changed outside every part goes whole as well.
+// sent: a section it never had, or whose skeleton changed (a column, an account, a chart or the
+// range came or went), goes whole; otherwise only its parts that changed.
 func (sf *sentFragments) update(sections []section) string {
 	var b strings.Builder
 	send := func(html string) {
@@ -299,30 +299,21 @@ func (sf *sentFragments) update(sections []section) string {
 		b.WriteByte('\n')
 	}
 	for _, s := range sections {
-		norm := settled(s.HTML)
+		sk := skeleton(s)
 		old, known := sf.html[s.ID]
-		if known && old == norm {
-			continue
-		}
-		sf.html[s.ID] = norm
-		var changed []fragment
-		if known && sf.keys[s.ID] == s.Key {
+		sf.html[s.ID] = sk
+		if !known || old != sk {
+			send(s.HTML)
 			for _, p := range s.Parts {
-				if sf.html[p.ID] != settled(p.HTML) {
-					changed = append(changed, p)
-				}
+				sf.html[p.ID] = settled(p.HTML)
 			}
+			continue
 		}
 		for _, p := range s.Parts {
-			sf.html[p.ID] = settled(p.HTML)
-		}
-		if len(changed) == 0 {
-			sf.keys[s.ID] = s.Key
-			send(s.HTML)
-			continue
-		}
-		for _, p := range changed {
-			send(p.HTML)
+			if n := settled(p.HTML); sf.html[p.ID] != n {
+				sf.html[p.ID] = n
+				send(p.HTML)
+			}
 		}
 	}
 	return b.String()
