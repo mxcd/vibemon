@@ -40,7 +40,13 @@ func (d *Database) begin(ctx context.Context, readOnly bool) (*Transaction, erro
 	if readOnly {
 		options = &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
 	}
-	tx, err := d.db.BeginTx(ctx, options)
+	var tx *sql.Tx
+	var err error
+	if connection, ok := ctx.Value(connectionKey{}).(*sql.Conn); ok {
+		tx, err = connection.BeginTx(ctx, options) // on the reserved connection: no wait for the pool
+	} else {
+		tx, err = d.db.BeginTx(ctx, options)
+	}
 	if err != nil {
 		return nil, err
 	}

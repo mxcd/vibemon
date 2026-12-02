@@ -222,33 +222,41 @@ func (s *PoolService) AddAccount(ctx context.Context, input AddAccountInput) (*m
 	if credential == "" {
 		return nil, model.Invalid("the credential is empty")
 	}
+	if input.Method == MethodKey && input.BudgetUSD < 0 {
+		return nil, model.Invalid("a budget is not negative")
+	}
 	var written []string // existing keys the write reaches: its account and every entry it merges
-	admit := func(key string, exists bool) error {
-		if !exists {
-			return claimFresh(ctx, s.accounts, key, who.UserID, s.now())
-		}
-		if err := writableBy(ctx, s.accounts, s.users, who, key); err != nil {
-			return err
-		}
-		written = append(written, key)
-		return nil
-	}
 	var key string
-	switch {
-	case input.Kind == model.KindClaude && input.Method == MethodLogin:
-		key, err = s.pool.AddClaudeLogin([]byte(credential), admit)
-	case input.Kind == model.KindClaude && input.Method == MethodToken:
-		key, err = s.pool.AddClaudeToken(input.Email, credential, admit)
-	case input.Kind == model.KindCodex && input.Method == MethodLogin:
-		key, err = s.pool.AddCodexLogin([]byte(credential), input.Email, admit)
-	case input.Method == MethodKey && (input.Kind == model.KindClaude || input.Kind == model.KindCodex):
-		if input.BudgetUSD < 0 {
-			return nil, model.Invalid("a budget is not negative")
+	// The owners are read and a new key claimed under vault.lock, through Exclusive: on PostgreSQL the
+	// claim commits before vault.lock is released, not with this mutation's transaction after it, so an
+	// admin's write that waits for the lock finds the key the user's (the window left after review
+	// round 3).
+	err = s.unitOfWork.Exclusive(ctx, func(claimContext context.Context) error {
+		admit := func(key string, exists bool) error {
+			if !exists {
+				return claimFresh(claimContext, s.accounts, key, who.UserID, s.now())
+			}
+			if err := writableBy(claimContext, s.accounts, s.users, who, key); err != nil {
+				return err
+			}
+			written = append(written, key)
+			return nil
 		}
-		key, err = s.pool.AddAPIKey(input.Kind, input.Name, credential, input.BudgetUSD, admit)
-	default:
-		return nil, model.Invalid("unknown kind or method")
-	}
+		var err error
+		switch {
+		case input.Kind == model.KindClaude && input.Method == MethodLogin:
+			key, err = s.pool.AddClaudeLogin([]byte(credential), admit)
+		case input.Kind == model.KindClaude && input.Method == MethodToken:
+			key, err = s.pool.AddClaudeToken(input.Email, credential, admit)
+		case input.Kind == model.KindCodex && input.Method == MethodLogin:
+			key, err = s.pool.AddCodexLogin([]byte(credential), input.Email, admit)
+		case input.Method == MethodKey && (input.Kind == model.KindClaude || input.Kind == model.KindCodex):
+			key, err = s.pool.AddAPIKey(input.Kind, input.Name, credential, input.BudgetUSD, admit)
+		default:
+			err = model.Invalid("unknown kind or method")
+		}
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}

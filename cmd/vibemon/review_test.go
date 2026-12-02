@@ -406,3 +406,29 @@ func TestAnOrphanShareNeverReachesTheNextAccount(t *testing.T) {
 		t.Fatalf("carol reaches bob's account through an old share: %v", emails)
 	}
 }
+
+// The window left after review round 3, on PostgreSQL: a user's addAccount claims a new key; an
+// admin's write of that account placed after the user's vault write and before the user's mutation
+// commits finds the key the user's, because the claim committed before vault.lock was released.
+func TestAddAccountClaimIsVisibleBeforeTheMutationCommits(t *testing.T) {
+	app := startTestApplication(t, testdatabase.PostgresURL(t))
+	ada, carol := app.signIn(t, "ada"), app.signIn(t, "carol")
+	publish := app.pool.onChange
+	var fired atomic.Bool
+	var adminStatus int
+	var adminBody []byte
+	app.pool.onChange = func() {
+		publish()
+		if fired.CompareAndSwap(false, true) {
+			// carol's vault write is done, her mutation has not committed: the admin writes now and
+			// waits for the answer, which on PostgreSQL nothing of carol's holds up
+			adminStatus, adminBody = ada.do(http.MethodPost, "/api/v1/accounts", map[string]any{"kind": "claude", "method": "token",
+				"credential": "sk-ant-oat01-the-admins-real-token", "email": "boss@example.com"})
+		}
+	}
+	carol.must(http.MethodPost, "/api/v1/accounts", map[string]any{"kind": "claude", "method": "token", "credential": "sk-ant-oat01-carols",
+		"email": "boss@example.com"}, http.StatusCreated, nil)
+	if adminStatus != http.StatusBadRequest || !strings.Contains(string(adminBody), "belongs to Carol Shaw") {
+		t.Fatalf("the admin's write in the gap: %d %s", adminStatus, adminBody)
+	}
+}
