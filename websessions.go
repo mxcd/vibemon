@@ -220,6 +220,9 @@ func (v sessionsView) Crew(key, kind string) crew {
 	return c
 }
 
+// unplacedKey groups the sessions the proxy answered or sent without placing them; no account has it.
+const unplacedKey = "\x00unplaced"
+
 // sortLines puts sessions in flight first, then the most recently seen.
 func sortLines(lines []sessionLine) { slices.SortFunc(lines, byRecency) }
 
@@ -247,13 +250,26 @@ func (m *monitor) sessionsView(state panelState, now time.Time) sessionsView {
 		view.Loose = &l
 	}
 	byAccount := map[string][]sessionLine{}
-	for id, e := range book.entriesSince(time.Time{}) {
+	booked := book.entriesSince(time.Time{})
+	for id, e := range booked {
 		t := traffic[id]
 		seen := e.Seen
 		if t.At.After(seen) {
 			seen = t.At
 		}
 		byAccount[e.Account] = append(byAccount[e.Account], newSessionLine(shortID(id), seen, t.InFlight, t.Status, now))
+	}
+	// Traffic of a session the book has no account for: the proxy refused it itself (its own 429
+	// or 503) or sent it as the login without recording it (the pool could not be read).
+	var unplaced []sessionLine
+	for id, t := range traffic {
+		if _, ok := booked[id]; ok || id == "" {
+			continue
+		}
+		// Not pinned anywhere, so nothing to count once it has rested.
+		if l := newSessionLine(shortID(id), t.At, t.InFlight, t.Status, now); l.State != stateResting {
+			unplaced = append(unplaced, l)
+		}
 	}
 	add := func(key, email string, lines []sessionLine) {
 		sortLines(lines)
@@ -285,6 +301,9 @@ func (m *monitor) sessionsView(state panelState, now time.Time) sessionsView {
 	}
 	if len(unknown) > 0 {
 		add("", "an account no longer stored", unknown)
+	}
+	if len(unplaced) > 0 {
+		add(unplacedKey, "not placed on an account", unplaced)
 	}
 
 	if p := runningCodexProxy.Load(); p != nil {

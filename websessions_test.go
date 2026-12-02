@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -349,5 +351,53 @@ func TestSessionWatchIsBounded(t *testing.T) {
 	}
 	if n := len(w.snapshot()); n > sessionBookCap {
 		t.Errorf("%d sessions held, cap %d", n, sessionBookCap)
+	}
+}
+
+// A session the proxy sends without placing it (here as the login, the pool unreadable) has no
+// entry in the book; the page still shows it, in flight and with its last status, and counts it.
+func TestUnplacedSessionShows(t *testing.T) {
+	m := webFixture(t)
+	m.watch = newSessionWatch(nil)
+	m.sessions = &sessionBook{path: sessionsPath(), entries: map[string]sessionEntry{}}
+	poolReader = func() (poolView, error) { return poolView{}, errors.New("vault unreadable") }
+	t.Cleanup(func() { poolReader = readPoolView })
+	release := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Write([]byte("event: message_start\n\n"))
+		w.(http.Flusher).Flush()
+		<-release
+	}))
+	defer up.Close()
+	u, _ := url.Parse(up.URL)
+	read := func() (proxyCreds, error) { return proxyCreds{token: "tok", email: "a@x.io"}, nil }
+	p := httptest.NewServer(newAuthProxy(u, read, proxyHooks{watch: m.watch}, m.sessions))
+	defer p.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, p.URL+"/v1/messages", strings.NewReader("{}"))
+	req.Header.Set(sessionHeader, "0ddba11a-unplaced")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bufio.NewReader(resp.Body).ReadString('\n'); err != nil {
+		t.Fatal(err)
+	}
+	if m.sessions.has("0ddba11a-unplaced") {
+		t.Fatal("the session must go out unplaced for this test")
+	}
+	v := m.sessionsView(m.state, time.Now())
+	last := v.Groups[len(v.Groups)-1]
+	if last.Email != "not placed on an account" || len(last.Lines) != 1 || last.Lines[0].Short != "0ddba11a" || last.Lines[0].State != stateWorking || v.Live != 1 {
+		t.Fatalf("unplaced group %+v, live %d", last, v.Live)
+	}
+	close(release)
+	resp.Body.Close()
+	waitFor(t, func() bool { return m.watch.snapshot()["0ddba11a-unplaced"].InFlight == 0 })
+	body := get(t, m.webHandler(), "/")
+	if !strings.Contains(body, "not placed on an account") || !strings.Contains(body, `<span class="mono">0ddba11a</span>`) ||
+		!strings.Contains(body, `title="200 OK">200</span>`) || !strings.Contains(body, "1 live on the auth proxy") {
+		t.Error("the page lists the unplaced session with its status and counts it")
 	}
 }

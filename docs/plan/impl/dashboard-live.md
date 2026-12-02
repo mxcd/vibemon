@@ -155,6 +155,11 @@ the Sessions column, which a column set saved before 02.12. lacks).
   from its in-flight count and the end of its last exchange (`codexProxy.live`), in the same states;
   every other Codex row says "not in use".
 - **`prefers-reduced-motion`**: no hop; the pose and the badge pixels still say the state.
+- **Not placed**: a session the proxy answers itself (its own 429 or 503) or sends as the login
+  without recording it (the pool could not be read) has traffic in the watch and no entry in the
+  book. It is listed in the detail as its own group, "not placed on an account", and counted in the
+  live count; it has no row to sit on, so no mascot. Fix round 1 (review MAJOR): the first build
+  walked only the book and lost these.
 - **The detail**: the old Sessions section is now a collapsed "Session detail" (per account the
   sessions by short id with in-flight mark, last answer and last seen; resting ones counted; the
   requests without a session id; the Codex proxy). A crew is a link that opens it at its account.
