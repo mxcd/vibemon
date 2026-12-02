@@ -557,23 +557,30 @@ below keeps it that way: the Mac stops refreshing first, the server takes the lo
 it last.
 
 You need an API key of an admin (`VIBEMON_ADMIN_EMAILS`) with scope `write`: reserves and the order
-are admin only. The accounts belong to that key's user on the server; share them from there.
+are admin only. The accounts belong to that key's user on the server; share them from there. Read
+the key without echo, so it stays out of the shell history, and revoke it in the dashboard (API keys)
+once the move is done; a key cannot revoke keys.
 
 ```sh
-export SERVER=https://vibemon.example.com KEY=vmk_...
+export SERVER=https://vibemon.example.com
+read -rs KEY && export KEY   # paste the vmk_ key, then Enter
 ```
 
 **1. Stop the refreshers on the Mac.** Stop the menu bar app (with `just autostart` it is a
 LaunchAgent with KeepAlive, so quitting it is not enough) and any `vibemon proxy`, and let running
 `vibemon exec` turns on these accounts end. Then `vibemon usage` once: it refreshes every parked
-login that is about to expire, so the copy you send is live. The server refuses an expired Claude
-login (it cannot tell whose it is without spending the grant), and it refreshes one that expires
-within 5 minutes itself. Never move the account Claude Code is logged into on the Mac (`vibemon list`
-marks it with `*`): Claude Code refreshes that one itself.
+Claude login that is about to expire, so the copy you send is live. The server refuses an expired
+Claude login (it cannot tell whose it is without spending the grant), and it refreshes one that
+expires within 5 minutes itself. `vibemon usage` refreshes no ChatGPT login: codex does that itself.
+Its access token lasts about five days, and the server refuses an expired one ("identify the
+login"); one codex turn in the login's home refreshes it. API keys and setup-tokens have nothing to
+refresh. Never move the account Claude Code is logged into on the Mac (`vibemon list` marks it with
+`*`): Claude Code refreshes that one itself.
 
 ```sh
 launchctl bootout gui/$(id -u)/com.mxcd.vibemon
 vibemon usage
+CODEX_HOME=~/.vibemon/codex/<email> codex exec 'say ok'   # only for a ChatGPT login that expired
 ```
 
 **2. Read each credential and add it, without printing it.** vibemon's vault is a generic password
@@ -617,8 +624,9 @@ jq -Rs --arg email "$EMAIL" '{kind: "codex", method: "login", email: $email, cre
 ```
 
 **3. Check that the server polls it.** A new account shows up once the poll its addition starts has
-published, a second or two; until then its reserve and its shares answer 404. Go on when it has
-numbers and no error:
+published, a second or two; until then its reserve and its shares answer 404. A Claude or ChatGPT
+login is done when it has numbers (`fetchedAt`) and no error; an API key or an account with a
+setup-token only gets no usage from the poll and is done when it is listed without an error:
 
 ```sh
 curl -sS "$SERVER/api/v1/overview" -H "X-API-Key: $KEY" | jq --arg id "$ID" '.accounts[]
@@ -640,6 +648,14 @@ curl -sS --fail-with-body -X PUT "$SERVER/api/v1/order/claude" -H "X-API-Key: $K
 login also delete `~/.vibemon/codex/<email>/auth.json`, which `remove` keeps (a codex run in that
 home would refresh the login). Then start the app again
 (`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.mxcd.vibemon.plist`).
+
+**When a call fails, gets no answer, or you stop halfway.** Before you send an add again, look at
+step 3's overview: an account it lists is the server's from that moment, so go on with steps 4 and 5
+instead. Never post a ChatGPT login again once the server may have refreshed it; it refuses one older
+than what it holds. Stopping halfway, remove every account the overview lists on the Mac (step 5)
+before the menu bar app or `vibemon proxy` starts again; the ones it does not list stay the Mac's.
+The app must not start while an account the server took is still in the Mac's vault: that login
+would have two refreshers.
 
 **6. The history.** Each line of the Mac's `history.jsonl`
 (`~/Library/Application Support/vibemon/history.jsonl`, 14 days) is one row of the server's
