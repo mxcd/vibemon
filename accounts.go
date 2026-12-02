@@ -783,8 +783,11 @@ func forget(v Vault, uuid string) error {
 	return saveVault(v)
 }
 
-// usageFor fetches usage for one account, refreshing parked tokens as needed. The active account
-// is never refreshed here — Claude Code owns those tokens and rotation could log the user out.
+// usageFor fetches usage for one account, refreshing parked tokens as needed. The active account is
+// never refreshed here: Claude Code owns those tokens and rotation could log the user out (rule 3).
+// Claude Code refreshes its token only when it next sends a request, so the active account's token
+// may well have expired while it sat idle: then nothing is asked, and a 401 counts as a dead login
+// only for a token that is still the keychain's and has not expired (activeLoginDead).
 func usageFor(v Vault, a *Account, isActive bool) (Usage, error) {
 	if a.APIKey != "" {
 		return Usage{}, errAPIKey
@@ -798,6 +801,9 @@ func usageFor(v Vault, a *Account, isActive bool) (Usage, error) {
 	if isActive {
 		if o, err := ccOAuth(); err == nil {
 			a.OAuth = o
+			if o.ExpiresAt != 0 && o.expired() {
+				return Usage{}, errLoginTokenExpired
+			}
 		}
 	} else if err := refreshParked(v, a); err != nil {
 		return Usage{}, err
@@ -805,12 +811,27 @@ func usageFor(v Vault, a *Account, isActive bool) (Usage, error) {
 	u, err := fetchUsage(a.OAuth.AccessToken)
 	if err != nil {
 		if errors.Is(err, errNeedsReauth) {
+			if isActive && !activeLoginDead(a.OAuth.AccessToken) {
+				return Usage{}, errLoginTokenExpired
+			}
 			a.NeedsReauth = true
 		}
 		return Usage{}, err
 	}
 	a.NeedsReauth = false
 	return u, nil
+}
+
+// errLoginTokenExpired: the active account's token expired while Claude Code sat idle, or changed
+// under the poll. Ask later; it is no reason to think the login dead.
+var errLoginTokenExpired = errors.New("Claude Code's token has expired; it refreshes it with its next request")
+
+// activeLoginDead reports whether upstream rejecting token says the active account's login is dead:
+// only when token is still what the keychain holds and has not expired. One Claude Code refreshed
+// meanwhile, or one past its expiry, says nothing about the login.
+func activeLoginDead(token string) bool {
+	o, err := ccOAuth()
+	return err == nil && o.AccessToken == token && !(o.ExpiresAt != 0 && o.expired())
 }
 
 // refreshParked renews a parked account's token once it is about to expire and stores it in v. Never

@@ -31,7 +31,11 @@ one is still parked, under `vault.lock`, and never the one it leaves.
 `/api/oauth/usage` rate limits per account. A 429 means "ask later"; only 400/401/403 mean the grant
 is dead. Treating every 4xx as re-auth once told the user to log in again on a healthy account. Every
 failed fetch benches that account (`monitor.penalise`) instead of retrying on the next tick, and a
-transient error never clears an existing `NeedsReauth` flag.
+transient error never clears an existing `NeedsReauth` flag. For the active account a 401 means a
+dead login only while the token it went out with is still the keychain's and has not expired:
+Claude Code refreshes its token only with its next request, so after a night idle the keychain
+holds an expired one. That one is not polled at all, and the poll answers "ask later"
+(`usageFor`, `activeLoginDead`). Flagging it once moved every session off the login account.
 
 **5. A `claude setup-token` token is inference-only.**
 `/api/oauth/usage` and `/api/oauth/profile` answer 403 `oauth_scope_insufficient` for it, and

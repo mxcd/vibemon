@@ -158,6 +158,7 @@ func TestPollOnceFollowsServingAccounts(t *testing.T) {
 	if err := saveVault(v); err != nil {
 		t.Fatal(err)
 	}
+	setKeychainToken(t, "OLD-ACCESS") // the fixture's token expired by the calendar; this one has not
 	var mu sync.Mutex
 	var polled []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -200,5 +201,77 @@ func TestPollOnceFollowsServingAccounts(t *testing.T) {
 	other.proxyElsewhere.Store(true)
 	if got := tick(other); got != "B-ACCESS OLD-ACCESS" {
 		t.Errorf("a separate proxy's book on disk: polled %q", got)
+	}
+}
+
+// The login's token in the keychain expired while Claude Code sat idle (it refreshes it with its next
+// request). That is no dead login: nothing is asked with it, and no flag is raised; a session on the
+// login account stays there, and auto-switch does not leave the login. (Review of session-stays-put,
+// round 1, MAJOR.)
+func TestExpiredLoginTokenIsNoDeadLogin(t *testing.T) {
+	r := sessionProxy(t)
+	if err := savePrefs(prefs{Order: []string{"uuid-a", "uuid-b"}}); err != nil {
+		t.Fatal(err)
+	}
+	postSession(t, r.base, "s1") // on a, the login; the fixture's keychain token expired in July
+	var asked []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		asked = append(asked, strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer "))
+		if strings.HasSuffix(req.Header.Get("Authorization"), "OLD-ACCESS") {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		io.WriteString(w, `{"seven_day":{"utilization":10,"resets_at":"2099-01-01T00:00:00Z"}}`)
+	}))
+	t.Cleanup(srv.Close)
+	old := usageURL
+	usageURL = srv.URL
+	t.Cleanup(func() { usageURL = old })
+
+	m := &monitor{autoSwitch: true, sessions: r.book}
+	if m.pollOnce(false) || keychainToken(t) != "OLD-ACCESS" {
+		t.Errorf("auto-switch left the login over an expired token: keychain %s, notice %q", keychainToken(t), m.state.Notice)
+	}
+	if stored, _ := loadVault(); stored["uuid-a"].NeedsReauth {
+		t.Error("an expired keychain token raised the needs-login flag")
+	}
+	if slices.Contains(asked, "OLD-ACCESS") {
+		t.Error("the usage endpoint was asked with an expired token")
+	}
+	setKeychainToken(t, "A-REFRESHED") // Claude Code refreshes it with the session's next request
+	postSession(t, r.base, "s1")
+	postSession(t, r.base, "s1")
+	if got := strings.Join(r.seen(), " "); got != "OLD-ACCESS:s1 A-REFRESHED:s1 A-REFRESHED:s1" {
+		t.Errorf("the session left the login account: %s", got)
+	}
+}
+
+// A 401 on the active account's usage poll is a dead login only for a token that is still the
+// keychain's and has not expired; one Claude Code refreshed while the poll was out says nothing.
+func TestActiveUsage401FlagsOnlyAStillCurrentToken(t *testing.T) {
+	_, _, _, v := switchFixture(t)
+	for _, tc := range []struct {
+		name    string
+		refresh bool // Claude Code refreshes its token while the poll is out
+		dead    bool
+	}{{"the token is still current", false, true}, {"refreshed under the poll", true, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			setKeychainToken(t, "A-LIVE")
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if tc.refresh {
+					setKeychainToken(t, "A-NEWER")
+				}
+				w.WriteHeader(http.StatusUnauthorized)
+			}))
+			t.Cleanup(srv.Close)
+			old := usageURL
+			usageURL = srv.URL
+			t.Cleanup(func() { usageURL = old })
+			a := v["uuid-a"]
+			a.NeedsReauth = false
+			if _, err := usageFor(v, a, true); err == nil || a.NeedsReauth != tc.dead {
+				t.Errorf("NeedsReauth %v, want %v (err %v)", a.NeedsReauth, tc.dead, err)
+			}
+		})
 	}
 }
