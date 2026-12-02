@@ -17,9 +17,10 @@ build:
 test:
     go test ./...
 
-# gofmt lists the files it would change; any listed file fails the check.
+# gofmt lists the files it would change; a listed file or a parse error (a darwin-only file is not
+# compiled on Linux) fails the check. *.go: every Go file sits at the root, and . would walk dot dirs.
 check: test
-    gofmt -l . | (! grep .)
+    out=$(gofmt -l *.go) && [ -z "$out" ] || { printf '%s\n' "$out"; false; }
     go vet ./...
 
 run: build
