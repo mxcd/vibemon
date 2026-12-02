@@ -3,6 +3,10 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -253,8 +257,158 @@ func TestVaultRoundTripKeepsClaudeEntriesUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Contains(raw, []byte(`"kind"`)) {
-		t.Errorf("a Claude entry gained a kind field on disk: %s", raw)
+	for _, field := range []string{`"kind"`, `"apiKey"`, `"budgetUsd"`} {
+		if bytes.Contains(raw, []byte(field)) {
+			t.Errorf("a Claude entry gained a %s field on disk: %s", field, raw)
+		}
+	}
+}
+
+func TestAddKey(t *testing.T) {
+	sandbox(t)
+	v := Vault{}
+	for _, tc := range []struct{ kind, name, key, want string }{
+		{"", "Upper", "sk-ant-api03-x", "not a key name"},
+		{"", "-dash", "sk-ant-api03-x", "not a key name"},
+		{"", "auto", "sk-ant-api03-x", "not a key name"},
+		{"", "a@x.io", "sk-ant-api03-x", "not a key name"},
+		{"", strings.Repeat("a", 64), "sk-ant-api03-x", "not a key name"},
+		{"", "ok", "sk-ant-oat01-x", "that is a setup-token: vibemon add-token"},
+		{"", "ok", "sk-proj-x", "Anthropic API key"},
+		{kindCodex, "ok", "sk-ant-api03-x", "OpenAI API key"},
+		{kindCodex, "ok", "pk-x", "OpenAI API key"},
+		{"gemini", "ok", "sk-x", "unknown --kind"},
+	} {
+		if _, err := addKey(v, tc.kind, tc.name, tc.key, 0); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("addKey(%q, %q, %q): want %q, got %v", tc.kind, tc.name, tc.key, tc.want, err)
+		}
+	}
+	if len(v) != 0 {
+		t.Fatalf("a refused key must store nothing: %v", v)
+	}
+
+	a, err := addKey(v, kindClaude, "anthropic-1", " sk-ant-api03-one\n", 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.UUID != "key:anthropic-1" || a.Email != "anthropic-1" || a.kind() != kindClaude || a.Kind != "" ||
+		a.APIKey != "sk-ant-api03-one" || a.BudgetUSD != 200 || a.planLabel() != "API key" {
+		t.Errorf("anthropic key stored as %+v", a)
+	}
+	o, err := addKey(v, kindCodex, "openai.1", "sk-proj-one", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.UUID != "codex:key:openai.1" || o.kind() != kindCodex || keyKind(o.UUID) != kindCodex {
+		t.Errorf("openai key stored as %+v", o)
+	}
+
+	// The same name again replaces the key and lifts the bench the old key earned, nothing else.
+	updateFleet(func(st *fleetState) {
+		st.Bench["key:anthropic-1"] = benchEntry{Until: time.Now().Add(time.Hour), Reason: "key rejected: replace with vibemon add-key"}
+		st.Bench["codex:key:openai.1"] = benchEntry{Until: time.Now().Add(time.Hour), Reason: "usage limit"}
+	})
+	if _, err := addKey(v, "", "anthropic-1", "sk-ant-api03-two", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := addKey(v, kindCodex, "openai.1", "sk-proj-two", 0); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := loadVault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(saved) != 2 || saved["key:anthropic-1"].APIKey != "sk-ant-api03-two" || saved["key:anthropic-1"].BudgetUSD != 0 {
+		t.Errorf("replace: vault is %+v", saved)
+	}
+	st := readFleet()
+	if _, ok := st.benched("key:anthropic-1"); ok {
+		t.Error("a new key must lift its key rejected bench")
+	}
+	if _, ok := st.benched("codex:key:openai.1"); !ok {
+		t.Error("a usage-limit bench is not the key's fault and must stay")
+	}
+	// Nobody but serve sends with a key.
+	if _, err := usageFor(saved, saved["codex:key:openai.1"], false); !errors.Is(err, errAPIKey) || saved["codex:key:openai.1"].NeedsReauth {
+		t.Errorf("a key account has nothing to poll and is no dead login: %v", err)
+	}
+}
+
+// profileServer stands in for /api/oauth/profile: it names the owner of any token as the account.
+func profileServer(t *testing.T, uuid, email string) *[]string {
+	t.Helper()
+	var seen []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Header.Get("Authorization"))
+		fmt.Fprintf(w, `{"account":{"uuid":%q,"email":%q},"organization":{"organization_type":"claude_max","rate_limit_tier":"default_claude_max_20x"}}`, uuid, email)
+	}))
+	t.Cleanup(srv.Close)
+	old := profileURL
+	profileURL = srv.URL
+	t.Cleanup(func() { profileURL = old })
+	return &seen
+}
+
+func TestCaptureFromStdin(t *testing.T) {
+	sandbox(t)
+	seen := profileServer(t, "u-1", "srv@x.io")
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		fmt.Fprint(w, `{"access_token":"FRESH","refresh_token":"R2","expires_in":28800}`)
+	}))
+	defer srv.Close()
+	old := tokenURL
+	tokenURL = srv.URL
+	defer func() { tokenURL = old }()
+
+	if _, err := captureFrom([]byte(`not json`)); err == nil {
+		t.Error("garbage must be refused")
+	}
+	if _, err := captureFrom([]byte(`{"mcpOAuth":{}}`)); err == nil {
+		t.Error("a file without claudeAiOauth must be refused")
+	}
+
+	// A token-only stub of the same email exists, and the login was benched as rejected.
+	v := Vault{"srv@x.io": {UUID: "srv@x.io", Email: "srv@x.io", HeadlessToken: "sk-ant-oat01-t"}}
+	if err := saveVault(v); err != nil {
+		t.Fatal(err)
+	}
+	updateFleet(func(st *fleetState) {
+		st.Bench["u-1"] = benchEntry{Until: time.Now().Add(time.Hour), Reason: "login rejected: vibemon capture --stdin"}
+	})
+
+	far := time.Now().Add(6 * time.Hour).UnixMilli()
+	a, err := captureFrom([]byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"A1","refreshToken":"R1","expiresAt":%d}}`, far)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 || a.OAuth.AccessToken != "A1" || (*seen)[len(*seen)-1] != "Bearer A1" {
+		t.Errorf("a fresh login must be filed as it is: calls %d, %+v", calls, a.OAuth)
+	}
+	saved, _ := loadVault()
+	got := saved["u-1"]
+	if len(saved) != 1 || got == nil || got.Email != "srv@x.io" || got.HeadlessToken != "sk-ant-oat01-t" ||
+		got.UserID != "" || len(got.OAuthAccount) != 0 || got.planLabel() != "Ultra" {
+		t.Errorf("filed as %+v (vault %d entries)", got, len(saved))
+	}
+	st := readFleet()
+	if _, ok := st.benched("u-1"); ok {
+		t.Error("a new login must lift its login rejected bench")
+	}
+	if _, err := secrets.read(ccService); err == nil {
+		t.Error("capture --stdin must never write Claude Code's credentials")
+	}
+
+	// An expiring login is refreshed once before it is filed.
+	soon := time.Now().Add(time.Minute).UnixMilli()
+	a, err = captureFrom([]byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"A2","refreshToken":"R1","expiresAt":%d,"scopes":["user:inference"]}}`, soon)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || a.OAuth.AccessToken != "FRESH" || a.OAuth.RefreshToken != "R2" || len(a.OAuth.Scopes) != 1 ||
+		(*seen)[len(*seen)-1] != "Bearer FRESH" {
+		t.Errorf("an expiring login must be refreshed first: calls %d, %+v", calls, a.OAuth)
 	}
 }
 

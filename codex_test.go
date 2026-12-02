@@ -10,7 +10,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -447,5 +449,133 @@ func TestRefreshCodexAuthNeverTouchesTheOwnLogin(t *testing.T) {
 	}
 	if after, _ := os.ReadFile(path); string(after) != string(before) || *calls != 0 {
 		t.Error("~/.codex was touched")
+	}
+}
+
+// usageByToken stands in for wham/usage: it names the account of each access token.
+func usageByToken(t *testing.T, emails map[string]string) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		email, ok := emails[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")]
+		if !ok {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		fmt.Fprintf(w, `{"email":%q,"plan_type":"pro","rate_limit":{}}`, email)
+	}))
+	t.Cleanup(srv.Close)
+	old := codexUsageURL
+	codexUsageURL = srv.URL
+	t.Cleanup(func() { codexUsageURL = old })
+}
+
+func TestAdoptCodexAuth(t *testing.T) {
+	sandbox(t)
+	homes := codexHomes(t)
+	usageByToken(t, map[string]string{
+		"tok-new": "new@x.io", "tok-old2": "old@x.io", "tok-b": "b@x.io", "tok-evil": "../../.codex",
+	})
+	auth := func(access string) []byte {
+		return []byte(`{"auth_mode":"chatgpt","tokens":{"access_token":"` + access + `","refresh_token":"rt","account_id":"acct"}}`)
+	}
+	leftovers := func() {
+		t.Helper()
+		if m, _ := filepath.Glob(filepath.Join(homes, ".adopt-*")); len(m) != 0 {
+			t.Errorf("temporary homes left behind: %v", m)
+		}
+	}
+
+	// A new account: the temporary home becomes its home.
+	home, err := adoptCodexAuth(auth("tok-new"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(home, "auth.json")); home != filepath.Join(homes, "new@x.io") || string(got) != string(auth("tok-new")) {
+		t.Errorf("new home %s holds %s", home, got)
+	}
+	leftovers()
+
+	// An account with a home: its auth.json is replaced, the rest of the home stays, the bench goes.
+	old := filepath.Join(homes, "old@x.io")
+	writeCodexAuth(t, old, "tok-old")
+	os.WriteFile(filepath.Join(old, "history.jsonl"), []byte("kept"), 0o600)
+	updateFleet(func(st *fleetState) {
+		st.Bench["codex:old@x.io"] = benchEntry{Until: time.Now().Add(time.Hour), Reason: "login rejected: vibemon codex add --auth-stdin old@x.io"}
+	})
+	if home, err = adoptCodexAuth(auth("tok-old2"), "OLD@x.io"); err != nil || home != old {
+		t.Fatalf("existing home: %q %v", home, err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(old, "auth.json")); string(got) != string(auth("tok-old2")) {
+		t.Errorf("auth.json not replaced: %s", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(old, "history.jsonl")); string(got) != "kept" {
+		t.Error("the rest of the home must stay")
+	}
+	st := readFleet()
+	if _, ok := st.benched("codex:old@x.io"); ok {
+		t.Error("a new login must lift its login rejected bench")
+	}
+	v, _ := loadVault()
+	if v["codex:new@x.io"] == nil || v["codex:old@x.io"] == nil || len(v) != 2 {
+		t.Errorf("vault: %v", v)
+	}
+
+	// Refused, nothing filed or placed: another login than asked, a traversing name either way, garbage.
+	for _, tc := range []struct {
+		raw   []byte
+		asked string
+	}{
+		{auth("tok-b"), "a@x.io"},
+		{auth("tok-new"), "../../.codex"},
+		{auth("tok-evil"), ""},
+		{[]byte(`{"tokens":{}}`), ""},
+		{auth("tok-unknown"), ""},
+	} {
+		if _, err := adoptCodexAuth(tc.raw, tc.asked); err == nil {
+			t.Errorf("adopt %s as %q must be refused", tc.raw, tc.asked)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(homes, "b@x.io")); err == nil {
+		t.Error("a login that is not the one asked for must not get a home")
+	}
+	if v, _ := loadVault(); len(v) != 2 {
+		t.Errorf("a refused login was filed: %v", v)
+	}
+	leftovers()
+
+	// The home's lock is released before the vault's is taken: with vault.lock held elsewhere, the
+	// replace lands and the home's lock is free while the filing waits.
+	release, err := exclusiveLock(filepath.Join(stateDir(), "vault.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeCodexAuth(t, old, "tok-old") // so the replace is visible
+	done := make(chan error, 1)
+	go func() { _, err := adoptCodexAuth(auth("tok-old2"), ""); done <- err }()
+	lockPath := filepath.Join(old, codexRefreshLock)
+	free := false
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline) && !free; runtime.Gosched() {
+		got, _ := os.ReadFile(filepath.Join(old, "auth.json"))
+		if string(got) != string(auth("tok-old2")) {
+			continue
+		}
+		f, err := os.OpenFile(lockPath, os.O_RDWR, 0)
+		if err != nil {
+			continue
+		}
+		free = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil
+		f.Close()
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("adopt finished while vault.lock was held: %v", err)
+	default:
+	}
+	release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !free {
+		t.Error("the home's lock was still held while the filing waited for vault.lock")
 	}
 }

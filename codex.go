@@ -463,6 +463,78 @@ func registerCodex(v Vault, home string) (*Account, Usage, error) {
 	return a, r.normalize(time.Now()), nil
 }
 
+// adoptCodexAuth files the ChatGPT login of an auth.json read from stdin (vibemon codex add
+// --auth-stdin), made in a throwaway CODEX_HOME for a server. It is written into a temporary home and
+// the usage endpoint names it; asked, when given, must be that name. A new account's home is the
+// temporary one renamed into place. An account that has a home gets its auth.json replaced under
+// the home's lock, which is released before lockVault: the poll takes the two the other way round.
+// Filing lifts the "login rejected" bench the old login earned.
+func adoptCodexAuth(raw []byte, asked string) (home string, err error) {
+	if asked != "" {
+		if err := codexEmailOK(asked); err != nil {
+			return "", err
+		}
+	}
+	if _, err := parseCodexAuth(".", raw); err != nil {
+		return "", fmt.Errorf("stdin: %w", err)
+	}
+	if err := os.MkdirAll(codexHomesDir(), 0o700); err != nil {
+		return "", err
+	}
+	tmp, err := os.MkdirTemp(codexHomesDir(), ".adopt-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(tmp)
+	if err := os.WriteFile(filepath.Join(tmp, "auth.json"), raw, 0o600); err != nil {
+		return "", err
+	}
+	r, err := fetchCodexUsage(tmp)
+	if err != nil {
+		return "", fmt.Errorf("identify the login: %w", err)
+	}
+	if err := codexEmailOK(r.Email); err != nil {
+		return "", fmt.Errorf("the endpoint reported %w", err)
+	}
+	if asked != "" && !strings.EqualFold(asked, r.Email) {
+		return "", fmt.Errorf("that login is %s, not %s; nothing was filed", r.Email, asked)
+	}
+	home = codexHome(r.Email)
+	if _, err := os.Stat(home); err == nil {
+		release, err := lockFile(filepath.Join(home, codexRefreshLock))
+		if err != nil {
+			return "", err
+		}
+		err = writeFileAtomic(filepath.Join(home, "auth.json"), raw, 0o600)
+		release()
+		if err != nil {
+			return "", err
+		}
+	} else {
+		dest, err := placeCodexHome(tmp, true, r.Email, asked)
+		if err != nil {
+			return "", err
+		}
+		if err := os.Rename(tmp, dest); err != nil {
+			return "", err
+		}
+		linkConfig(dest)
+	}
+	unlock := lockVault()
+	defer unlock()
+	v, err := loadVault()
+	if err != nil {
+		return "", err
+	}
+	a, u, err := registerCodex(v, home)
+	if err != nil {
+		return "", err
+	}
+	liftBench(a.UUID, "login rejected")
+	cacheUsage(map[string]Usage{a.UUID: u})
+	return home, nil
+}
+
 // appendCodexOrder puts a newly registered account at the end of an explicit Codex priority list, so
 // the order accounts were added in is the order exec fills them up in. An empty list, or one with the
 // auto slot, holds the account already, balanced; an account already in the list keeps its place.

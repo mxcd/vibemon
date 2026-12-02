@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -72,6 +73,31 @@ type Account struct {
 	// Kind is empty on every entry stored before Codex support and reads as claude, so the vault
 	// on disk did not change.
 	Kind string `json:"kind,omitempty"`
+	// APIKey makes the entry an API-key account (vault key key:<name> or codex:key:<name>, Email the
+	// name): used by vibemon serve only, never by exec, the desktop proxies or auto-switch.
+	APIKey    string  `json:"apiKey,omitempty"`
+	BudgetUSD float64 `json:"budgetUsd,omitempty"` // a spend ceiling per UTC month, 0 for none
+}
+
+// unsendable says why vibemon serve cannot send with the account, "" when it can (a key always, a
+// setup-token always, a login while it needs no new one, a ChatGPT login while its home has one).
+func (a *Account) unsendable() string {
+	switch {
+	case a.APIKey != "":
+		return ""
+	case a.kind() == kindCodex:
+		if codexLoggedIn(codexHome(a.Email)) {
+			return ""
+		}
+		return "not logged in (vibemon codex add --auth-stdin " + a.Email + ")"
+	case a.HeadlessToken != "":
+		return ""
+	case a.OAuth.AccessToken == "":
+		return "no login and no token (vibemon capture --stdin, or vibemon add-token)"
+	case a.NeedsReauth:
+		return "needs a new login (vibemon capture --stdin)"
+	}
+	return ""
 }
 
 func (a *Account) kind() string {
@@ -85,6 +111,9 @@ func (a *Account) kind() string {
 // is one, otherwise the plan name the rate limit tier stands for. Since 10.2026 the plans are Free,
 // Pro, Max and Ultra; the API still reports the old tiers, max_5x for Max and max_20x for Ultra.
 func (a *Account) planLabel() string {
+	if a.APIKey != "" {
+		return "API key"
+	}
 	if a.kind() == kindCodex {
 		if a.Plan == "" {
 			return "ChatGPT"
@@ -322,6 +351,9 @@ func claudeSessionsRunning() int {
 // Capture a login for the same email and the numbers appear.
 var errHeadlessOnly = errors.New("headless token only, no usage: capture a login for this email")
 
+// errAPIKey: an API key has no windows to poll.
+var errAPIKey = errors.New("API key: no usage windows")
+
 // findByEmail resolves the user-facing identifier used by every command that takes one. kind ""
 // matches any kind but only when the email is unambiguous. The address is matched first and the
 // vault key only as a fallback: a token-only Claude account is keyed by its own email, and letting
@@ -365,11 +397,48 @@ func addHeadlessToken(v Vault, email, token string) (*Account, error) {
 	}
 	a.HeadlessToken = token
 	// A fresh token lifts any "token rejected" bench the old one earned.
-	_, _ = updateFleet(func(st *fleetState) {
-		if b, ok := st.Bench[a.UUID]; ok && strings.HasPrefix(b.Reason, "token rejected") {
-			delete(st.Bench, a.UUID)
+	liftBench(a.UUID, "token rejected")
+	return a, saveVault(v)
+}
+
+var keyNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
+
+// addKey stores an API key as an account of its own (V7): key:<name> for Anthropic, codex:key:<name>
+// for OpenAI. Run again with the same name it replaces the key and the budget, and lifts the "key
+// rejected" bench the old key earned.
+func addKey(v Vault, kind, name, key string, budget float64) (*Account, error) {
+	key = strings.TrimSpace(key)
+	if !keyNameRE.MatchString(name) || name == autoSlot {
+		return nil, fmt.Errorf("%q is not a key name: lower case letters, digits, '.', '_' and '-', at most 63, not %q", name, autoSlot)
+	}
+	if budget < 0 {
+		return nil, fmt.Errorf("a budget is a positive number of US dollars")
+	}
+	vaultKey := "key:" + name
+	switch kind {
+	case "", kindClaude:
+		if strings.HasPrefix(key, "sk-ant-oat") {
+			return nil, fmt.Errorf("that is a setup-token: vibemon add-token")
 		}
-	})
+		if !strings.HasPrefix(key, "sk-ant-api") {
+			return nil, fmt.Errorf("that does not look like an Anthropic API key (expected sk-ant-api…)")
+		}
+		kind = ""
+	case kindCodex:
+		if !strings.HasPrefix(key, "sk-") || strings.HasPrefix(key, "sk-ant-") {
+			return nil, fmt.Errorf("that does not look like an OpenAI API key (expected sk-…)")
+		}
+		vaultKey = codexKey(vaultKey)
+	default:
+		return nil, fmt.Errorf("unknown --kind %q: claude or codex", kind)
+	}
+	a, ok := v[vaultKey]
+	if !ok {
+		a = &Account{UUID: vaultKey, Email: name, Label: name, Kind: kind, CapturedAt: time.Now()}
+		v[vaultKey] = a
+	}
+	a.APIKey, a.BudgetUSD = key, budget
+	liftBench(vaultKey, "key rejected")
 	return a, saveVault(v)
 }
 
@@ -381,11 +450,57 @@ func capture() (*Account, error) {
 	if err != nil {
 		return nil, err
 	}
+	userID, oauthAccount := readClaudeJSONIdentity()
+	return fileLogin(o, userID, oauthAccount)
+}
+
+// captureFrom files the login of a .credentials.json read from stdin (vibemon capture --stdin): a
+// login made in a throwaway directory for a server. Nothing else holds this grant yet, so a token
+// about to expire is refreshed once before it is filed. userID and oauthAccount stay empty: a server
+// never switches Claude Code. A new login lifts the "login rejected" bench the old one earned.
+func captureFrom(raw []byte) (*Account, error) {
+	blob := map[string]json.RawMessage{}
+	if err := json.Unmarshal(raw, &blob); err != nil {
+		return nil, fmt.Errorf("not a .credentials.json: %w", err)
+	}
+	o, err := oauthFromBlob(blob)
+	if err != nil {
+		return nil, err
+	}
+	unlock := lockVault()
+	defer unlock()
+	if o.expiresSoon() {
+		refreshed, err := refreshToken(o.RefreshToken)
+		if err != nil {
+			return nil, fmt.Errorf("refresh the login: %w", err)
+		}
+		refreshed.Scopes, refreshed.SubscriptionType, refreshed.RateLimitTier = o.Scopes, o.SubscriptionType, o.RateLimitTier
+		o = refreshed
+	}
+	a, err := fileLogin(o, "", nil)
+	if err != nil {
+		return nil, err
+	}
+	liftBench(a.UUID, "login rejected")
+	return a, nil
+}
+
+// liftBench drops key's bench when its reason starts with prefix: a new credential ends the bench
+// its predecessor earned.
+func liftBench(key, prefix string) {
+	_, _ = updateFleet(func(st *fleetState) {
+		if b, ok := st.Bench[key]; ok && strings.HasPrefix(b.Reason, prefix) {
+			delete(st.Bench, key)
+		}
+	})
+}
+
+// fileLogin identifies a Claude login and stores it in the vault. The caller holds lockVault.
+func fileLogin(o OAuth, userID string, oauthAccount json.RawMessage) (*Account, error) {
 	p, err := fetchProfile(o.AccessToken)
 	if err != nil {
 		return nil, fmt.Errorf("identify current account: %w", err)
 	}
-	userID, oauthAccount := readClaudeJSONIdentity()
 	label := p.Account.DisplayName
 	if label == "" {
 		label = p.Account.Email
@@ -524,6 +639,9 @@ func forget(v Vault, uuid string) error {
 // usageFor fetches usage for one account, refreshing parked tokens as needed. The active account
 // is never refreshed here — Claude Code owns those tokens and rotation could log the user out.
 func usageFor(v Vault, a *Account, isActive bool) (Usage, error) {
+	if a.APIKey != "" {
+		return Usage{}, errAPIKey
+	}
 	if a.kind() == kindCodex {
 		return codexUsageFor(a)
 	}
@@ -555,6 +673,11 @@ func refreshParked(v Vault, a *Account) error {
 	if !a.OAuth.expiresSoon() {
 		return nil
 	}
+	return refreshLogin(v, a)
+}
+
+// refreshLogin renews a's login now and stores it in v; the caller holds lockVault.
+func refreshLogin(v Vault, a *Account) error {
 	refreshed, err := refreshToken(a.OAuth.RefreshToken)
 	if err != nil {
 		// Only a rejected grant flips this on, and it is stored at once, so a switch that passes

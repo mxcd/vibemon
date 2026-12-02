@@ -252,6 +252,10 @@ type pickOptions struct {
 	// active Claude login for auto-switch and the auth proxy, the Codex proxy's sticky account. exec
 	// and pick name none and take the highest pace.
 	Current string
+	// Server is vibemon serve's ranking: an account is usable when the server can send with it
+	// (unsendable), API-key accounts included, and key accounts the list does not name go last.
+	// Everything else ranks without it and never uses a key account.
+	Server bool
 }
 
 // switchPick is how the active Claude account is chosen, by the auth proxy on a limit and by
@@ -275,6 +279,21 @@ func rank(v Vault, p prefs, st *fleetState, o pickOptions) (runnable, skipped []
 	cands := judgeAll(v, p, st, o, time.Now())
 	listed, project := p.orderSource(v, o.Dir, o.Kind)
 	keys := rankAccounts(listed, keysOfKind(v, o.Kind), cands, o.Current)
+	if o.Server {
+		// The auto slot would place a key by its reset (it has none) and key, ahead of a token-only
+		// account that has no reset before its first answer either: a key the list does not name
+		// goes behind every other account instead, each group in its order.
+		loose := func(k string) bool { return v[k] != nil && v[k].APIKey != "" && !slices.Contains(listed, k) }
+		slices.SortStableFunc(keys, func(a, b string) int {
+			switch la, lb := loose(a), loose(b); {
+			case la == lb:
+				return 0
+			case la:
+				return 1
+			}
+			return -1
+		})
+	}
 	if slices.Contains(listed, autoSlot) {
 		for _, k := range keys {
 			if c := cands[k]; !slices.Contains(listed, k) {
@@ -312,18 +331,7 @@ func judgeAll(v Vault, p prefs, st *fleetState, o pickOptions, now time.Time) ma
 			c.Usage = &u
 		}
 		c.standing = standingOf(c.Usage, o.Model, budget(o.Ceiling, p.reserve(key)), now)
-		switch {
-		case containsFold(o.Exclude, a.Email):
-			c.Reason = "excluded"
-		case a.kind() == kindCodex && !codexLoggedIn(codexHome(a.Email)):
-			c.Reason = "not logged in (vibemon codex add " + a.Email + ")"
-		case a.kind() == kindClaude && o.Login && a.OAuth.AccessToken == "":
-			c.Reason = "no login captured (claude auth login, then vibemon capture)"
-		case a.kind() == kindClaude && o.Login && a.NeedsReauth:
-			c.Reason = "needs a new login (claude auth login, then vibemon capture)"
-		case a.kind() == kindClaude && !o.Login && a.HeadlessToken == "":
-			c.Reason = "no headless token (vibemon add-token)"
-		default:
+		judged := func() {
 			if b, ok := st.benched(key); ok {
 				c.Reason, c.Until = b.Reason, b.Until
 			} else if c.Usage != nil {
@@ -337,6 +345,26 @@ func judgeAll(v Vault, p prefs, st *fleetState, o pickOptions, now time.Time) ma
 					}
 				}
 			}
+		}
+		switch {
+		case containsFold(o.Exclude, a.Email):
+			c.Reason = "excluded"
+		case a.APIKey != "" && !o.Server:
+			c.Reason = "API key: used by vibemon serve only"
+		case o.Server:
+			if c.Reason = a.unsendable(); c.Reason == "" {
+				judged()
+			}
+		case a.kind() == kindCodex && !codexLoggedIn(codexHome(a.Email)):
+			c.Reason = "not logged in (vibemon codex add " + a.Email + ")"
+		case a.kind() == kindClaude && o.Login && a.OAuth.AccessToken == "":
+			c.Reason = "no login captured (claude auth login, then vibemon capture)"
+		case a.kind() == kindClaude && o.Login && a.NeedsReauth:
+			c.Reason = "needs a new login (claude auth login, then vibemon capture)"
+		case a.kind() == kindClaude && !o.Login && a.HeadlessToken == "":
+			c.Reason = "no headless token (vibemon add-token)"
+		default:
+			judged()
 		}
 		cands[key] = c
 	}

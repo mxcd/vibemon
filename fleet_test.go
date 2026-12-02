@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -447,4 +448,117 @@ func TestLockSerialisesAndReleases(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(stateDir(), "locks", "session-1")); err != nil {
 		t.Error("lock file should persist between holders")
 	}
+}
+
+// Keys are serve's alone; with Server every account it can send with is usable, and a key the order
+// does not name goes behind every subscription account.
+func TestRankServerOption(t *testing.T) {
+	codexHomes(t, "max@x.io")
+	v := Vault{
+		"zed@x.io":           {UUID: "zed@x.io", Email: "zed@x.io", HeadlessToken: "sk-ant-oat01-z"},
+		"d":                  {UUID: "d", Email: "d@x.io", OAuth: OAuth{AccessToken: "ld"}},
+		"r":                  {UUID: "r", Email: "r@x.io", OAuth: OAuth{AccessToken: "lr"}, NeedsReauth: true},
+		"key:anthropic-1":    {UUID: "key:anthropic-1", Email: "anthropic-1", APIKey: "sk-ant-api03-k"},
+		"codex:max@x.io":     {UUID: "codex:max@x.io", Email: "max@x.io", Kind: kindCodex},
+		"codex:key:alpha":    {UUID: "codex:key:alpha", Email: "alpha", Kind: kindCodex, APIKey: "sk-proj-k"},
+		"codex:gone@x.io":    {UUID: "codex:gone@x.io", Email: "gone@x.io", Kind: kindCodex},
+		"codex:key:benched.": {UUID: "codex:key:benched.", Email: "benched.", Kind: kindCodex, APIKey: "sk-proj-b"},
+	}
+	st := &fleetState{Usage: map[string]Usage{}, Bench: map[string]benchEntry{
+		"codex:key:benched.": {Until: time.Now().Add(time.Hour), Reason: "key rejected: replace with vibemon add-key"},
+	}}
+	reasons := func(skip []candidate) map[string]string {
+		out := map[string]string{}
+		for _, c := range skip {
+			out[c.Account.UUID] = c.Reason
+		}
+		return out
+	}
+
+	// Without Server: today's ranking, keys skipped with their own reason.
+	run, skip, _ := rank(v, prefs{}, st, pickOptions{Dir: "/", Kind: kindClaude, Ceiling: 100})
+	if r := reasons(skip)["key:anthropic-1"]; r != "API key: used by vibemon serve only" {
+		t.Errorf("claude key without Server: %q", r)
+	}
+	for _, c := range run {
+		if c.Account.APIKey != "" {
+			t.Errorf("a key ran without Server: %s", c.Account.Email)
+		}
+	}
+	_, skip, _ = rank(v, prefs{}, st, codexPick)
+	if r := reasons(skip)["codex:key:alpha"]; r != "API key: used by vibemon serve only" {
+		t.Errorf("codex key without Server: %q", r)
+	}
+
+	// With Server: a token alone and a login alone both send; the key goes last though its vault key
+	// sorts first; a login that needs a new one and has no token does not.
+	server := pickOptions{Dir: "/", Kind: kindClaude, Ceiling: 100, Server: true}
+	run, skip, _ = rank(v, prefs{}, st, server)
+	if got := emails(run); len(got) != 3 || got[2] != "anthropic-1" {
+		t.Errorf("server, claude auto: want the key last of three, got %v", got)
+	}
+	if r := reasons(skip)["r"]; !strings.Contains(r, "needs a new login") {
+		t.Errorf("a dead login without a token: %q", r)
+	}
+	// A key the order names keeps its place.
+	run, _, _ = rank(v, prefs{Order: []string{"key:anthropic-1", autoSlot}}, st, server)
+	if got := emails(run); len(got) != 3 || got[0] != "anthropic-1" {
+		t.Errorf("a named key keeps its place, got %v", got)
+	}
+
+	// Codex, empty order: the login before the key, a home without a login and a benched key skipped.
+	server.Kind = kindCodex
+	run, skip, _ = rank(v, prefs{}, st, server)
+	if got := emails(run); len(got) != 2 || got[0] != "max@x.io" || got[1] != "alpha" {
+		t.Errorf("server, codex: want [max@x.io alpha], got %v", got)
+	}
+	r := reasons(skip)
+	if !strings.Contains(r["codex:gone@x.io"], "--auth-stdin") || !strings.HasPrefix(r["codex:key:benched."], "key rejected") {
+		t.Errorf("server, codex skips: %v", r)
+	}
+}
+
+func TestOrderVerb(t *testing.T) {
+	sandbox(t)
+	codexHomes(t, "max@x.io")
+	v := Vault{
+		"u-1":             {UUID: "u-1", Email: "a@x.io", OAuth: OAuth{AccessToken: "la"}},
+		"key:anthropic-1": {UUID: "key:anthropic-1", Email: "anthropic-1", APIKey: "sk-ant-api03-k"},
+		"codex:max@x.io":  {UUID: "codex:max@x.io", Email: "max@x.io", Kind: kindCodex},
+		"codex:key:alpha": {UUID: "codex:key:alpha", Email: "alpha", Kind: kindCodex, APIKey: "sk-proj-k"},
+	}
+	if err := saveVault(v); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdOrder(nil); err != nil {
+		t.Fatalf("printing the order: %v", err)
+	}
+	if err := cmdOrder([]string{"auto", "anthropic-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdOrder([]string{"--kind", "codex", "alpha", "MAX@x.io"}); err != nil {
+		t.Fatal(err)
+	}
+	want := func(order, codexOrder []string) {
+		t.Helper()
+		p := loadPrefs()
+		if !slices.Equal(p.Order, order) || !slices.Equal(p.CodexOrder, codexOrder) {
+			t.Errorf("prefs: order %v codexOrder %v, want %v %v", p.Order, p.CodexOrder, order, codexOrder)
+		}
+	}
+	want([]string{autoSlot, "key:anthropic-1"}, []string{"codex:key:alpha", "codex:max@x.io"})
+
+	// Refused, and nothing written: an unknown entry, an account of the other kind, auto for codex.
+	for _, args := range [][]string{
+		{"a@x.io", "nobody@x.io"},
+		{"max@x.io"},
+		{"--kind", "codex", "auto"},
+		{"--kind", "gemini"},
+		{"--force"},
+	} {
+		if err := cmdOrder(args); err == nil {
+			t.Errorf("order %v must be refused", args)
+		}
+	}
+	want([]string{autoSlot, "key:anthropic-1"}, []string{"codex:key:alpha", "codex:max@x.io"})
 }
