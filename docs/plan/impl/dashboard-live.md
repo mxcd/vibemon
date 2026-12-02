@@ -250,6 +250,27 @@ both kinds and 22 sessions on one account):
 - The rundown is grouped by kind under the table's headings, "Claude" and "Codex · ChatGPT", so an
   address that has both kinds reads as two accounts.
 
+A stable table (MaPa, 02.12.2026: "the table is jumping around based on '1 working' being
+displayed or not"). The count beside the mascots was the widest thing in an account column sized by
+its content, so "3 sessions" turning "3 sessions, 1 working" re-flowed the whole table several times
+a second under traffic. Now a push moves nothing as long as the accounts and the number of mascot
+rows stay:
+
+- The accounts table has `table-layout: fixed` with a width per column (`<colgroup>`, 310 px for
+  the account, 230 on a phone); static text wraps inside its column.
+- The count sits on a line of its own under the mascots, one line high, tabular numbers.
+- A session keeps its place in its crew and in the detail when it starts or ends a request: which
+  sessions are shown goes by what they do, where they are shown by their id.
+- A percent keeps the width of "100%" in the bars and on the chart cards; on a phone the connection
+  state and the detail's count each get a line of their own.
+- A fragment is patched into the page in place (`morph`): a node that did not change stays, so a
+  working mascot keeps its hop's phase, and focus and an open disclosure stay without bookkeeping.
+
+The browser test records the boxes of every header cell, row and cell, the header's parts, the
+detail's line and the chart titles at 1440 and 390 px, pushes a session to work and back, a count
+from 9 to 10 and a percent from 9 % to 10 %, and requires every box unchanged and an untouched
+working mascot's animation to be the same one.
+
 Dates and times go through one helper each side: `localTime` with the German layouts in `web.go`,
 `fmtTime` in the page (`HH:mm` today, `dd.MM.yyyy HH:mm` otherwise).
 

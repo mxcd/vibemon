@@ -118,6 +118,13 @@
   .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow); overflow: hidden; }
   .scroll { overflow-x: auto; }
   table { border-collapse: collapse; width: 100%; }
+  /* The accounts table's columns are sized by the layout, never by what a push puts in them. */
+  table.accounts { table-layout: fixed; }
+  table.accounts td { overflow: hidden; }
+  table.accounts td.dim { white-space: normal; overflow-wrap: anywhere; }
+  col.col-email { width: 310px; } col.col-plan { width: 150px; } col.col-org { width: 160px; } col.col-status { width: 140px; }
+  col.col-session, col.col-weekly, col.col-model { width: 190px; } col.col-turns, col.col-sessions { width: 100px; }
+  col.col-creds { width: 140px; } col.col-fetched { width: 110px; } col.col-error { width: 240px; }
   th, td { text-align: left; padding: 12px 16px; border-bottom: 1px solid var(--border); vertical-align: middle; white-space: nowrap; }
   tr:last-child td { border-bottom: 0; }
   th { font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); background: var(--bg); }
@@ -134,7 +141,10 @@
   td.email .tag { display: inline-block; margin-left: 8px; font-size: 12px; line-height: 1.4; font-weight: 600; color: var(--ok-text); border: 1px solid currentColor; border-radius: 999px; padding: 1px 8px; vertical-align: 1px; }
 
   /* the crew: one mascot per session on the account */
-  .crew { display: flex; align-items: center; gap: 8px; margin-top: 6px; min-height: 24px; font-size: 12px; font-weight: 500; color: var(--muted); text-decoration: none; }
+  /* The count has a line of its own under the mascots, one line high whatever it says, so "1
+     working" coming and going moves nothing. */
+  .crew { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; margin-top: 6px; font-size: 12px; font-weight: 500; color: var(--muted); text-decoration: none; }
+  .crew .count { display: block; height: 18px; line-height: 18px; white-space: nowrap; font-variant-numeric: tabular-nums; }
   a.crew:hover .count { color: var(--text); }
   .crew .count b { color: var(--text); font-weight: 650; }
   /* 3 px per sprite pixel (10 by 11), in a tile of the same size for every state, so a state change
@@ -152,8 +162,9 @@
   /* "vacant", not "empty": .empty is the padded empty state of a whole card. */
   .crew .slot { width: 36px; height: 39px; border: 1px dashed var(--border); border-radius: 8px; }
   td.dim, .dim { color: var(--muted); }
-  td.gauge { min-width: 190px; }
-  .gauge .pct { font-size: 20px; font-weight: 650; line-height: 1.1; }
+  /* A percent keeps the width of "100%", so 9 % turning 10 % does not push its reset time. */
+  .gauge .pct { display: inline-block; min-width: 4.4ch; font-size: 20px; font-weight: 650; line-height: 1.1; }
+  .model .pct { display: inline-block; min-width: 4.4ch; }
   .gauge .reset { font-size: 12px; color: var(--muted); margin-left: 6px; }
   time[data-until] { display: inline-block; min-width: 5.5ch; }
   .bar { display: block; position: relative; height: 6px; margin-top: 6px; background: var(--track); border-radius: 3px; overflow: hidden; }
@@ -200,7 +211,7 @@
   .chart .top { display: flex; align-items: baseline; gap: 8px; margin-bottom: 6px; }
   .chart .top b { font-weight: 600; }
   .chart .top .pace { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .chart .pct { font-size: 20px; font-weight: 650; margin-left: auto; }
+  .chart .pct { font-size: 20px; font-weight: 650; margin-left: auto; min-width: 4.4ch; text-align: right; flex: none; }
   .warning .top .pct { color: var(--warning-text); }
   .critical .top .pct { color: var(--critical-text); }
   .chart svg { width: 100%; height: auto; display: block; overflow: visible; touch-action: pan-y; }
@@ -229,23 +240,24 @@
   @media (max-width: 700px) {
     body { padding: 14px; }
     th, td { padding: 10px 12px; }
-    td.gauge { min-width: 150px; }
     .sessions th:nth-child(1), .sessions th:nth-child(2) { width: auto; }
     .mascots { grid-template-columns: repeat(var(--cols-narrow, 1), 36px); }
     /* A menu opens under the header from its left edge, inside the screen, whichever button opened it. */
     header { position: relative; }
     header details { position: static; }
     details .menu { left: 0; right: auto; max-width: 100%; }
-    /* The count always under the crew, so every one-row crew makes a row of one height. */
-    .crew { flex-direction: column; align-items: flex-start; row-gap: 4px; }
     .row { grid-template-columns: 1fr; gap: 6px; }
     .row .who { padding-top: 0; }
     /* Wide enough for a 20-character local part on one line, so an address breaks before its "@"
        rather than inside a part; narrow enough to leave the row's numbers a place to scroll. */
-    td.email { min-width: 214px; max-width: 240px; }
+    col.col-email { width: 230px; }
     td.email .acct { white-space: normal; overflow-wrap: anywhere; }
     .row .charts { grid-template-columns: 1fr; }
     header .tools { margin-left: 0; }
+    /* The connection state and the detail's count each get a line of their own on a phone, so their
+       text changing never wraps what stands beside them. */
+    .conn-line { flex: 0 0 100%; }
+    .disclosure > summary .note { flex: 0 0 100%; }
   }
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation: none !important; transition: none !important; }
@@ -316,9 +328,10 @@
     }
     setInterval(tick, 1000);
 
-    // A swap event is a list of elements already on the page, each parsed alone and replaced by id.
-    // Focus inside a replaced element moves to its namesake, an open disclosure stays open, and a
-    // chart under the pointer shows its value again.
+    // A swap event is a list of elements already on the page, each parsed alone and patched into
+    // its namesake in place (morph): a node that did not change stays as it is, so a hopping mascot
+    // keeps its phase, focus and an open disclosure stay put, and nothing is laid out anew. A chart
+    // under the pointer shows its value again.
     function apply(fragments) {
       for (const html of fragments) {
         const tpl = document.createElement('template');
@@ -327,14 +340,31 @@
         const old = el && el.id && document.getElementById(el.id);
         if (!old) continue;
         const focused = old.contains(document.activeElement) ? document.activeElement.id : '';
-        const open = Array.from(old.querySelectorAll('details[open][id]'), d => d.id);
-        old.replaceWith(el);
-        htmx.process(el);
-        for (const id of open) { const d = document.getElementById(id); if (d) d.open = true; }
-        if (focused) document.getElementById(focused)?.focus({ preventScroll: true });
+        morph(old, el);
+        htmx.process(old);
+        if (focused && document.activeElement?.id !== focused) document.getElementById(focused)?.focus({ preventScroll: true });
       }
       tick();
       if (hover) show(hover.id, hover.x);
+    }
+    function morph(from, to) {
+      if (from.nodeType !== to.nodeType || from.nodeName !== to.nodeName) { from.replaceWith(to); return; }
+      if (from.nodeType !== Node.ELEMENT_NODE) {
+        if (from.nodeValue !== to.nodeValue) from.nodeValue = to.nodeValue;
+        return;
+      }
+      if (from.isEqualNode(to)) return;
+      for (const { name } of Array.from(from.attributes)) {
+        // An open disclosure is the reader's choice, not the server's.
+        if (!to.hasAttribute(name) && !(name === 'open' && from.tagName === 'DETAILS')) from.removeAttribute(name);
+      }
+      for (const { name, value } of Array.from(to.attributes)) {
+        if (from.getAttribute(name) !== value) from.setAttribute(name, value);
+      }
+      if (from.tagName === 'INPUT') from.checked = to.checked;
+      const was = Array.from(from.childNodes), now = Array.from(to.childNodes);
+      now.forEach((node, i) => (i < was.length ? morph(was[i], node) : from.appendChild(node)));
+      was.slice(now.length).forEach((node) => node.remove());
     }
 
     function connect() {
@@ -504,7 +534,8 @@
 <h2 id="accounts-title">Accounts</h2>
 {{if not .State.Accounts}}<div class="card"><div class="empty">{{if .State.UpdatedAt.IsZero}}Waiting for the first poll.{{else}}No accounts stored yet. Log in with Claude Code, then Capture from the menu bar.{{end}}</div></div>{{else}}
 <div class="card scroll">
-<table>
+<table class="accounts">
+  <colgroup>{{range .Columns}}{{if index $.Shown .ID}}<col class="col-{{.ID}}">{{end}}{{end}}</colgroup>
   <thead><tr>{{range .Columns}}{{if index $.Shown .ID}}<th{{if eq .ID "email"}} class="sticky"{{end}}>{{if eq .ID "model"}}{{$.ModelName}}{{else}}{{.Name}}{{end}}</th>{{end}}{{end}}</tr></thead>
   <tbody>
   {{$kind := ""}}

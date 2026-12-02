@@ -56,7 +56,7 @@ try {
   // counted, and a text alternative that says all of it.
   const crewA = "#accounts tr:has(td.email:has-text('a@x.io')) a.crew";
   const states = await page.$$eval(`${crewA} .mascot`, (ms: Element[]) => ms.map((m) => m.className.replace("mascot ", "")).join(" "));
-  check(states === "working awake idle", `a's crew draws working, awake, idle (${states})`);
+  check(states.split(" ").sort().join(" ") === "awake idle working", `a's crew draws one working, one awake, one idle (${states})`);
   const label = await page.getAttribute(crewA, "aria-label");
   check(label === "3 sessions, 1 working, 1 awake, 1 idle, 2 resting, still pinned here", `a's crew says what it shows (${label})`);
   check(/^\d\d:\d\d$/.test((await page.getAttribute(`${crewA} .mascot.idle`, "title"))!.split("last seen ")[1]), "a mascot's title has the last seen time as HH:mm");
@@ -275,7 +275,8 @@ try {
     const top = (sel: string) => Math.round(document.querySelector(sel)!.getBoundingClientRect().top);
     return { conn: top("#conn"), refresh: top("header .tools button") };
   });
-  check(Math.abs(rows.refresh - rows.conn) < 20, `the header keeps the buttons beside the connection state (${rows.conn}, ${rows.refresh})`);
+  const tops = await phone.$$eval("header .tools button, header summary", (bs: Element[]) => bs.map((b) => Math.round(b.getBoundingClientRect().top)));
+  check(rows.refresh > rows.conn && new Set(tops).size === 1, `on a phone the connection state has its line and the buttons one row under it (${rows.conn}, ${tops})`);
   for (const menu of ["columns", "charts"]) {
     await phone.click(`#menu-${menu}-summary`);
     const box = await phone.$eval(`#menu-${menu} .menu`, (m: Element) => m.getBoundingClientRect().toJSON());
@@ -343,6 +344,105 @@ try {
     console.log(`screenshots in ${shots}`);
   }
   await crowdPhone.close();
+
+  // 8. A push moves nothing: with the same accounts and the same number of mascot rows, a session
+  // going to work and back, a count crossing a digit (9 to 10 sessions), a percent crossing one (9 %
+  // to 10 %) and the live count changing leave every header, row and cell, the header's parts, the
+  // session detail's line and the chart titles exactly where they were, at 1440 and at 390 px. A
+  // working mascot that the push did not change keeps hopping in its phase.
+  // The detail is closed: an open one lists a session added below as a line of its own, rightly.
+  await page.evaluate(() => {
+    window.scrollTo(0, 0);
+    (document.getElementById("sessions-detail") as HTMLDetailsElement).open = false;
+  });
+  const narrow = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  await narrow.goto(base);
+  await narrow.waitForSelector("#conn[data-state=live]", { timeout: 5000 });
+  const both = [page, narrow];
+  const textOf = (p: any, sel: string): Promise<string> => p.$eval(sel, (e: Element) => e.textContent?.trim() ?? "").catch(() => "");
+  // settle waits until every selector reads as wanted on both pages: the push has landed.
+  const settle = async (want: [string, (t: string) => boolean][]) => {
+    for (const p of both) {
+      for (const [sel, ok] of want) {
+        const until = Date.now() + 5000;
+        for (let t = await textOf(p, sel); !ok(t); t = await textOf(p, sel)) {
+          if (Date.now() > until) throw new Error(`${sel} never read as wanted (last: ${t})`);
+          await p.waitForTimeout(50);
+        }
+      }
+    }
+  };
+  // The ids of the rows the pushes touch: c@x.io's Claude row, the Codex row, a's row.
+  const ids = await page.evaluate(() => {
+    const rows = Array.from(document.querySelectorAll("#accounts tbody tr[id]"));
+    const byText = (s: string) => rows.filter((r) => r.querySelector(".acct")?.textContent?.replace(/^\d+/, "").replace("active", "").trim() === s).map((r) => r.id);
+    return { a: byText("a@x.io")[0], c: byText("c@x.io")[0], codex: byText("c@x.io")[1] };
+  });
+  const count = (row: string) => `#${row} .crew .count`;
+  const weekly = (row: string) => `#${row} td:nth-child(5) .pct`;
+  await post("/e2e/add?account=c&n=9&from=0");
+  await post("/e2e/percent?account=codex:c@x.io&weekly=9");
+  await settle([[count(ids.c), (t) => t.startsWith("9 sessions")], [weekly(ids.codex), (t) => t === "9%"]]);
+  const boxes = (p: any) =>
+    p.evaluate(() => {
+      const out: Record<string, string> = {};
+      const sels = ["#accounts th", "#accounts tbody tr", "#accounts td", "#stamp", "#conn", "header .tools button", "#sessions-summary", "#sessions-summary .note", "#charts .chart", "#charts .chart .top > *"];
+      for (const sel of sels) {
+        document.querySelectorAll(sel).forEach((el, i) => {
+          const r = el.getBoundingClientRect();
+          out[`${sel} #${i}`] = [r.left, r.top, r.width, r.height].map((v) => v.toFixed(1)).join(",");
+        });
+      }
+      return out;
+    });
+  const tiles = (p: any) =>
+    p.evaluate(() => Array.from(document.querySelectorAll("#accounts .mascot"), (m) => {
+      const r = m.getBoundingClientRect();
+      return `${m.closest("tr")!.id}/${Array.from(m.parentElement!.children).indexOf(m)}:${r.width.toFixed(1)}x${r.height.toFixed(1)}`;
+    }));
+  const same = (a: Record<string, string>, b: Record<string, string>) => {
+    const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+    return [...keys].filter((k) => a[k] !== b[k]).slice(0, 4).map((k) => `${k}: ${a[k]} -> ${b[k]}`);
+  };
+  const keepHop = () =>
+    page.evaluate(() => {
+      const m = document.querySelector("#accounts .mascot.working[title^='5d1e8a3b']") as any;
+      (window as any).__hop = { el: m, start: m?.querySelector("svg")?.getAnimations()[0]?.startTime };
+    });
+  const hopKept = () =>
+    page.evaluate(() => {
+      const was = (window as any).__hop;
+      const m = document.querySelector("#accounts .mascot.working[title^='5d1e8a3b']");
+      return m === was.el && m?.querySelector("svg")?.getAnimations()[0]?.startTime === was.start;
+    });
+  const boxesBefore = await Promise.all(both.map(boxes));
+  const tilesBefore = await Promise.all(both.map(tiles));
+  await keepHop();
+  // To work, across a digit and a percent: one of c's sessions and one of a's start a request.
+  await post("/e2e/begin?s=c-0000-added");
+  await post("/e2e/begin");
+  await post("/e2e/add?account=c&n=1&from=9");
+  await post("/e2e/percent?account=codex:c@x.io&weekly=10");
+  await settle([
+    [count(ids.c), (t) => t.startsWith("10 sessions") && t.includes("1 working")],
+    [count(ids.a), (t) => t.includes("2 working")],
+    [weekly(ids.codex), (t) => t === "10%"],
+  ]);
+  const during = await Promise.all(both.map(boxes));
+  check(same(boxesBefore[0], during[0]).length === 0, `a push moves nothing at 1440 px${same(boxesBefore[0], during[0]).map((d) => "; " + d).join("")}`);
+  check(same(boxesBefore[1], during[1]).length === 0, `a push moves nothing at 390 px${same(boxesBefore[1], during[1]).map((d) => "; " + d).join("")}`);
+  check(await hopKept(), "a working mascot the push did not change keeps its element and its hop");
+  const tilesDuring = await Promise.all(both.map(tiles));
+  const tileSize = (ts: string[]) => new Set(ts.map((t) => t.split(":")[1])).size === 1;
+  check(tileSize([...tilesBefore[0], ...tilesDuring[0]]) && tileSize([...tilesBefore[1], ...tilesDuring[1]]), "every mascot's tile is one size, working, awake or idle");
+  // And back: both requests end.
+  await post("/e2e/end?s=c-0000-added");
+  await post("/e2e/end");
+  await settle([[count(ids.c), (t) => t === "10 sessions"], [count(ids.a), (t) => t.includes("1 working")]]);
+  const after = await Promise.all(both.map(boxes));
+  check(same(during[0], after[0]).length === 0 && same(during[1], after[1]).length === 0,
+    `the requests ending move nothing either${[...same(during[0], after[0]), ...same(during[1], after[1])].map((d) => "; " + d).join("")}`);
+  await narrow.close();
 } finally {
   await browser.close();
   await post("/e2e/stop").catch(() => {});

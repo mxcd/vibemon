@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -40,13 +41,50 @@ func TestWebE2EServer(t *testing.T) {
 		m.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 	})
+	// begin and end start and end a request of session s (a full id), 3f2a9c1d's without one.
+	which := func(r *http.Request) string {
+		if s := r.URL.Query().Get("s"); s != "" {
+			return s
+		}
+		return session
+	}
 	mux.HandleFunc("POST /e2e/begin", func(w http.ResponseWriter, r *http.Request) {
-		m.watch.begin(session)
+		m.watch.begin(which(r))
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /e2e/end", func(w http.ResponseWriter, r *http.Request) {
-		m.watch.answered(session, http.StatusOK)
-		m.watch.end(session)
+		m.watch.answered(which(r), http.StatusOK)
+		m.watch.end(which(r))
+		w.WriteHeader(http.StatusNoContent)
+	})
+	// add puts n idle sessions on account, named <account>-<k>-added from k = from on.
+	mux.HandleFunc("POST /e2e/add", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		n, _ := strconv.Atoi(q.Get("n"))
+		from, _ := strconv.Atoi(q.Get("from"))
+		m.sessions.mu.Lock()
+		for k := from; k < from+n; k++ {
+			m.sessions.entries[fmt.Sprintf("%s-%04d-added", q.Get("account"), k)] = sessionEntry{Account: q.Get("account"), Seen: time.Now().Add(-20 * time.Minute)}
+		}
+		m.sessions.mu.Unlock()
+		webWake()
+		w.WriteHeader(http.StatusNoContent)
+	})
+	// percent sets an account's weekly percent, as a poll would.
+	mux.HandleFunc("POST /e2e/percent", func(w http.ResponseWriter, r *http.Request) {
+		pct, _ := strconv.ParseFloat(r.URL.Query().Get("weekly"), 64)
+		m.mu.Lock()
+		accounts := append([]panelAccount(nil), m.state.Accounts...)
+		for i := range accounts {
+			if accounts[i].UUID == r.URL.Query().Get("account") && accounts[i].Usage != nil {
+				u := *accounts[i].Usage
+				u.Weekly.Percent = pct
+				accounts[i].Usage = &u
+			}
+		}
+		m.state.Accounts = accounts
+		m.publish()
+		m.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 	})
 	// crowd puts 21 more sessions on b, 22 in all: a crew past the cap.
