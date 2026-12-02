@@ -19,6 +19,7 @@ type fakePool struct {
 	accounts   []model.PoolAccount
 	runs       []model.PoolRun
 	order      map[string][]string
+	logins     []string // the credential of every login filed, as the Pool received it
 	refreshes  int
 	onChange   func()
 	chartsAsOf time.Time
@@ -126,7 +127,20 @@ func (p *fakePool) AddClaudeLogin(raw []byte, admit service.Admit) (string, erro
 		return "", model.Invalid("the login was refused: log in again")
 	}
 	key := fmt.Sprintf("22222222-2222-4222-8222-%012d", len(raw))
+	p.noteLogin(raw)
 	return p.add(model.PoolAccount{Key: key, Kind: model.KindClaude, Email: "login@example.com", HasLogin: true}, admit)
+}
+
+func (p *fakePool) noteLogin(raw []byte) {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	p.logins = append(p.logins, string(raw))
+}
+
+func (p *fakePool) filedLogins() []string {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	return slices.Clone(p.logins)
 }
 
 func (p *fakePool) AddClaudeToken(email, token string, admit service.Admit) (string, error) {
@@ -149,6 +163,7 @@ func (p *fakePool) AddCodexLogin(raw []byte, email string, admit service.Admit) 
 	if email == "" {
 		email = "codex@example.com"
 	}
+	p.noteLogin(raw)
 	return p.add(model.PoolAccount{Key: "codex:" + email, Kind: model.KindCodex, Email: email, HasLogin: true}, admit)
 }
 

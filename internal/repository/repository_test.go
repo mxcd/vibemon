@@ -298,3 +298,75 @@ func TestRecordLoginLeavesTheRole(t *testing.T) {
 		}
 	})
 }
+
+// A Mac's history.jsonl loaded by SQL (README, "Moving accounts to a server"): the lines go into a
+// staging table as they are (account, at as written, gauges as JSON), and one INSERT per dialect
+// files them. On SQLite at is text compared as text, so it must be UTC in the driver's layout; the
+// three fraction digits strftime gives compare correctly against the bounds the reads bind. A
+// second load adds nothing.
+func TestUsageSamplesLoadedBySQL(t *testing.T) {
+	load := map[database.Dialect]string{
+		database.SQLite: `INSERT INTO usage_samples (account_key, at, gauges)
+SELECT account_key, strftime('%Y-%m-%d %H:%M:%f', at) || '+00:00', gauges FROM mac_history WHERE true
+ON CONFLICT (account_key, at) DO NOTHING`,
+		database.Postgres: `INSERT INTO usage_samples (account_key, at, gauges)
+SELECT account_key, at::timestamptz, gauges FROM mac_history
+ON CONFLICT (account_key, at) DO NOTHING`,
+	}
+	testdatabase.ForEachDialect(t, func(t *testing.T, db *database.Database) {
+		ctx := context.Background()
+		history, err := NewHistoryRepository(&Options{Database: db})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// at as history.jsonl writes it: RFC 3339 with the Mac's offset and up to nine fraction digits
+		lines := [][3]string{
+			{"u-moved", "2026-12-02T13:30:15.123456789+01:00", `{"Session":42,"Weekly":61.5}`},
+			{"codex:moved@example.com", "2026-12-02T12:30:15Z", `{"Weekly":3}`},
+		}
+		err = db.WithConnection(ctx, func(ctx context.Context) error {
+			executor := db.Executor(ctx)
+			if _, err := executor.ExecContext(ctx, `CREATE TEMP TABLE mac_history (account_key text, at text, gauges text)`); err != nil {
+				return err
+			}
+			for _, line := range lines {
+				if _, err := executor.ExecContext(ctx, `INSERT INTO mac_history VALUES (?, ?, ?)`, line[0], line[1], line[2]); err != nil {
+					return err
+				}
+			}
+			for range 2 {
+				if _, err := executor.ExecContext(ctx, load[db.Dialect()]); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		moved := time.Date(2026, 12, 2, 12, 30, 15, 123000000, time.UTC) // SQLite keeps milliseconds
+		if db.Dialect() == database.Postgres {
+			moved = time.Date(2026, 12, 2, 12, 30, 15, 123457000, time.UTC) // PostgreSQL rounds to microseconds
+		}
+		samples, err := history.Since(ctx, time.Date(2026, 12, 2, 12, 30, 15, 0, time.UTC))
+		if err != nil || len(samples) != 2 {
+			t.Fatalf("Since = %+v, %v", samples, err)
+		}
+		byKey := map[string]model.UsageSample{}
+		for _, sample := range samples {
+			byKey[sample.Account] = sample
+		}
+		if got := byKey["u-moved"]; !got.At.Equal(moved) || got.Gauges["Weekly"] != 61.5 {
+			t.Fatalf("the moved login's sample: %+v", got)
+		}
+		if got := byKey["codex:moved@example.com"]; !got.At.Equal(time.Date(2026, 12, 2, 12, 30, 15, 0, time.UTC)) || got.Gauges["Weekly"] != 3 {
+			t.Fatalf("the moved ChatGPT login's sample: %+v", got)
+		}
+		if from, err := history.Since(ctx, moved); err != nil || len(from) != 1 || from[0].Account != "u-moved" {
+			t.Fatalf("Since the last sample's instant = %+v, %v", from, err)
+		}
+		if later, err := history.Since(ctx, moved.Add(time.Microsecond)); err != nil || len(later) != 0 {
+			t.Fatalf("Since a microsecond after the last sample = %+v, %v", later, err)
+		}
+	})
+}
