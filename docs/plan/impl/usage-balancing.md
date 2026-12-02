@@ -268,6 +268,13 @@ between commits 6 and 7:
 13. `feat(settings)`: a reserve is off until ticked, then 25
 14. `docs`: session affinity, its credential rules
 
+Review round 1 (REJECT, 4 MAJOR, 11 MINOR) was fixed in its own commits after these: the spread
+among the slot's accounts only, the hard reserve on the Claude proxy, the refresh backoff, the guard
+tests with one keychain read and torn reads read again, the persisted last-seen time, the session id
+check, the login re-checked on a limit, the Codex idle decision taken at the pick, one locked prefs
+writer, the ceiling range, and the separate proxy's book read by the monitor. The balance switches of
+the login stay as built (Riker's decision).
+
 As built, the settings page's Codex `AUTO` row and the slot's hint texts landed with commit 4 (the
 page would otherwise have listed Codex accounts under the Claude slot in between), and two small
 commits follow the docs: `pick` prints the pace on skipped rows too, and a shadowed variable in the
