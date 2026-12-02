@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -28,7 +29,7 @@ func main() {
 	var err error
 	switch os.Args[1] {
 	case "capture":
-		err = cmdCapture()
+		err = cmdCapture(os.Args[2:])
 	case "list":
 		err = cmdList()
 	case "switch":
@@ -59,10 +60,14 @@ func main() {
 		err = cmdToken(os.Args[2])
 	case "codex":
 		if len(os.Args) < 3 || os.Args[2] != "add" {
-			err = fmt.Errorf("usage: vibemon codex add [<email>]")
+			err = errors.New(codexAddUsage)
 			break
 		}
 		err = cmdCodexAdd(os.Args[3:])
+	case "add-key":
+		err = cmdAddKey(os.Args[2:])
+	case "order":
+		err = cmdOrder(os.Args[2:])
 	case "reserve":
 		err = cmdReserve(os.Args[2:])
 	case "pick":
@@ -89,7 +94,8 @@ func usageText() {
 
   vibemon                  run the menu bar app; on Linux, its background work in the foreground:
                            both auth proxies, the usage monitor and the dashboard (127.0.0.1:6660)
-  vibemon capture         store the account Claude Code is currently logged into
+  vibemon capture          store the account Claude Code is currently logged into
+  vibemon capture --stdin  store the login of a .credentials.json read from stdin (for a server)
   vibemon list             list stored accounts (* marks the active one)
   vibemon switch <email>   make an account Claude Code's login: sessions off the auth proxy use it
                            from their next start, sessions on it keep their own accounts
@@ -101,6 +107,13 @@ func usageText() {
   vibemon token <email>               print an account's headless token (for scripts)
   vibemon codex add [<email>]         track a ChatGPT account: adopts an existing
                                       ~/.vibemon/codex/<email>, else runs 'codex login' there
+  vibemon codex add --auth-stdin [<email>]
+                                      track the ChatGPT login of an auth.json read from stdin
+  vibemon add-key [--kind claude|codex] [--budget <usd per month>] <name>
+                                      store an API key (read from stdin) as an account of its own;
+                                      only vibemon serve sends with it
+  vibemon order [--kind claude|codex] [<email|name|auto>...]
+                                      print the account order, or set it
   vibemon reserve [<email> <percent> [--kind claude|codex]]
                            list the reserves, or keep a percent of every window of an account
                            for others (the phone, coworkers); exec, the proxies and auto-switch
@@ -135,8 +148,20 @@ func serveProxies() error {
 	return <-errs
 }
 
-func cmdCapture() error {
-	a, err := capture()
+func cmdCapture(args []string) error {
+	var a *Account
+	var err error
+	switch {
+	case len(args) == 0:
+		a, err = capture()
+	case len(args) == 1 && args[0] == "--stdin":
+		var raw []byte
+		if raw, err = readStdin(1 << 20); err == nil {
+			a, err = captureFrom(raw)
+		}
+	default:
+		return errors.New("usage: vibemon capture [--stdin]")
+	}
 	if err != nil {
 		return err
 	}
@@ -164,7 +189,12 @@ func cmdList() error {
 		if a.NeedsReauth {
 			flag = "  [needs re-auth]"
 		}
-		if a.kind() == kindCodex {
+		if a.APIKey != "" {
+			flag += "  [key]"
+			if a.BudgetUSD > 0 {
+				flag += fmt.Sprintf("  [budget $%.2f/month]", a.BudgetUSD)
+			}
+		} else if a.kind() == kindCodex {
 			if !codexLoggedIn(codexHome(a.Email)) {
 				flag += "  [not logged in]"
 			}
@@ -204,7 +234,7 @@ func cmdRemove(args []string) error {
 		return err
 	}
 	wasActive := target.kind() == kindClaude && target.UUID == activeUUID(v)
-	isCodex, home := target.kind() == kindCodex, codexHome(target.Email)
+	isCodex, home := target.kind() == kindCodex && target.APIKey == "", codexHome(target.Email)
 	if err := forget(v, target.UUID); err != nil {
 		return err
 	}
@@ -222,16 +252,34 @@ func cmdRemove(args []string) error {
 // already logged in (both of MaPa's were set up by hand), and only falls back to a browser login
 // when there is none. Bare, it logs a new account in and names the home after the email the usage
 // endpoint reports, because typing the email is how the wrong one gets registered.
+const codexAddUsage = "usage: vibemon codex add [--auth-stdin] [<email>]"
+
 func cmdCodexAdd(args []string) error {
-	email := ""
+	email, fromStdin := "", false
 	for _, a := range args {
+		if a == "--auth-stdin" {
+			fromStdin = true
+			continue
+		}
 		if strings.HasPrefix(a, "-") {
-			return fmt.Errorf("usage: vibemon codex add [<email>]")
+			return errors.New(codexAddUsage)
 		}
 		if email != "" {
 			return fmt.Errorf("one email at a time")
 		}
 		email = a
+	}
+	if fromStdin {
+		raw, err := readStdin(1 << 20)
+		if err != nil {
+			return err
+		}
+		home, err := adoptCodexAuth(raw, email)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("added the login of %s; its home is %s\n", filepath.Base(home), home)
+		return nil
 	}
 	if email != "" {
 		if err := codexEmailOK(email); err != nil {
@@ -599,4 +647,136 @@ func usageNote(u *Usage) string {
 		s += fmt.Sprintf("  %s %3.0f%%", g.Label, g.Percent)
 	}
 	return s + "  as of " + u.FetchedAt.Local().Format("15:04")
+}
+
+// readStdin reads at most limit bytes of stdin; more is an error rather than a cut credential.
+func readStdin(limit int64) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(os.Stdin, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > limit {
+		return nil, fmt.Errorf("stdin holds more than %d bytes", limit)
+	}
+	return raw, nil
+}
+
+const addKeyUsage = "usage: vibemon add-key [--kind claude|codex] [--budget <usd per month>] <name>   (key on stdin)"
+
+// cmdAddKey stores an API key as an account. The key comes from stdin only, never an argument, so it
+// stays out of the shell history and the process list.
+func cmdAddKey(args []string) error {
+	kind, name, budget := kindClaude, "", -1.0 // -1: keep the stored budget
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == "--kind" && i+1 < len(args):
+			kind = args[i+1]
+			i++
+		case args[i] == "--budget" && i+1 < len(args):
+			b, err := strconv.ParseFloat(args[i+1], 64)
+			if err != nil || b < 0 || math.IsNaN(b) || math.IsInf(b, 0) {
+				return fmt.Errorf("%q is not an amount of US dollars", args[i+1])
+			}
+			budget = b
+			i++
+		case strings.HasPrefix(args[i], "-") || name != "":
+			return errors.New(addKeyUsage)
+		default:
+			name = args[i]
+		}
+	}
+	if name == "" {
+		return errors.New(addKeyUsage)
+	}
+	raw, err := readStdin(4096)
+	if err != nil {
+		return err
+	}
+	unlock := lockVault()
+	defer unlock()
+	v, err := loadVault()
+	if err != nil {
+		return err
+	}
+	a, err := addKey(v, kind, name, string(raw), budget)
+	if err != nil {
+		return err
+	}
+	note := "no budget"
+	if a.BudgetUSD > 0 {
+		note = fmt.Sprintf("budget $%.2f per month", a.BudgetUSD)
+	}
+	fmt.Printf("stored API key %s (%s, %s): used by vibemon serve only\n", a.Email, a.kind(), note)
+	return nil
+}
+
+const orderUsage = "usage: vibemon order [--kind claude|codex] [<email|name|auto>...]"
+
+// cmdOrder prints the order vibemon serve ranks a kind's accounts in, with what rank says about each,
+// or sets it in prefs.json. An entry that matches no account of the kind is an error and nothing is
+// written.
+func cmdOrder(args []string) error {
+	kind := kindClaude
+	var entries []string
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == "--kind" && i+1 < len(args):
+			kind = args[i+1]
+			i++
+		case strings.HasPrefix(args[i], "-"):
+			return errors.New(orderUsage)
+		default:
+			entries = append(entries, args[i])
+		}
+	}
+	if kind != kindClaude && kind != kindCodex {
+		return fmt.Errorf("unknown --kind %q: claude or codex", kind)
+	}
+	if len(entries) > 0 {
+		v, err := loadVault()
+		if err != nil {
+			return err
+		}
+		var keys []string
+		for _, e := range entries {
+			key := autoSlot
+			if e == autoSlot && kind == kindCodex {
+				return fmt.Errorf("auto is for Claude accounts: name every ChatGPT account and key")
+			}
+			if e != autoSlot {
+				a, err := findByEmail(v, kind, e)
+				if err != nil {
+					return err
+				}
+				key = a.UUID
+			}
+			if slices.Contains(keys, key) {
+				return fmt.Errorf("%q is named twice", e)
+			}
+			keys = append(keys, key)
+		}
+		if err := updatePrefs(func(p *prefs) error {
+			if kind == kindCodex {
+				p.CodexOrder = keys
+			} else {
+				p.Order = keys
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	v, err := loadVault()
+	if err != nil {
+		return err
+	}
+	st := readFleet()
+	runnable, skipped, _ := rank(v, loadPrefs(), &st, pickOptions{Dir: "/", Kind: kind, Ceiling: 100, Server: true})
+	for _, c := range runnable {
+		fmt.Printf("  %-34s %s\n", c.Account.Email, c.Account.planLabel())
+	}
+	for _, c := range skipped {
+		fmt.Printf("  %-34s %s  skipped: %s%s\n", c.Account.Email, c.Account.planLabel(), c.Reason, untilNote(c.Until))
+	}
+	return nil
 }

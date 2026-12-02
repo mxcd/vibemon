@@ -34,6 +34,7 @@ func TestMain(m *testing.M) {
 	// tokenURL or usageURL at a server of its own.
 	tokenURL = "http://127.0.0.1:0/no-token-endpoint-in-tests"
 	usageURL = "http://127.0.0.1:0/no-usage-endpoint-in-tests"
+	profileURL = "http://127.0.0.1:0/no-profile-endpoint-in-tests"
 	code := m.Run()
 	os.RemoveAll(root)
 	os.Exit(code)

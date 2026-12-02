@@ -82,6 +82,18 @@ func keyKind(key string) string {
 	return kindClaude
 }
 
+// isOwnCodexHome reports whether home is the user's interactive ~/.codex, by name or behind a
+// symlink. vibemon never writes there.
+func isOwnCodexHome(home string) bool {
+	own := filepath.Join(os.Getenv("HOME"), ".codex")
+	if cleanPath(home) == cleanPath(own) {
+		return true
+	}
+	resolved, err := filepath.EvalSymlinks(home)
+	ownResolved, ownErr := filepath.EvalSymlinks(own)
+	return err == nil && ownErr == nil && resolved == ownResolved
+}
+
 // codexLoggedIn reports whether a home has a login at all. Whether that login still works is a
 // question only the usage endpoint answers.
 func codexLoggedIn(home string) bool {
@@ -171,7 +183,7 @@ func codexTokenStale(token string, now time.Time) bool {
 // same home can still race this refresh; the re-read only narrows the window. Upgrade path: none
 // short of codex honouring a lock, which is why the proxy refreshes only near expiry or on a 401.
 func refreshCodexAuth(home, stale string, now time.Time) (codexAuth, error) {
-	if cleanPath(home) == cleanPath(filepath.Join(os.Getenv("HOME"), ".codex")) {
+	if isOwnCodexHome(home) {
 		return codexAuth{}, fmt.Errorf("%s is the interactive login and is never refreshed by vibemon", home)
 	}
 	release, err := lockFile(filepath.Join(home, codexRefreshLock))
@@ -461,6 +473,81 @@ func registerCodex(v Vault, home string) (*Account, Usage, error) {
 		appendCodexOrder(key)
 	}
 	return a, r.normalize(time.Now()), nil
+}
+
+// adoptCodexAuth files the ChatGPT login of an auth.json read from stdin (vibemon codex add
+// --auth-stdin), made in a throwaway CODEX_HOME for a server. It is written into a temporary home and
+// the usage endpoint names it; asked, when given, must be that name. A new account's home is the
+// temporary one renamed into place. An account that has a home gets its auth.json replaced under
+// the home's lock, which is released before lockVault: the poll takes the two the other way round.
+// Filing lifts the "login rejected" bench the old login earned.
+func adoptCodexAuth(raw []byte, asked string) (home string, err error) {
+	if asked != "" {
+		if err := codexEmailOK(asked); err != nil {
+			return "", err
+		}
+	}
+	if _, err := parseCodexAuth(".", raw); err != nil {
+		return "", fmt.Errorf("stdin: %w", err)
+	}
+	if err := os.MkdirAll(codexHomesDir(), 0o700); err != nil {
+		return "", err
+	}
+	tmp, err := os.MkdirTemp(codexHomesDir(), ".adopt-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(tmp)
+	if err := os.WriteFile(filepath.Join(tmp, "auth.json"), raw, 0o600); err != nil {
+		return "", err
+	}
+	r, err := fetchCodexUsage(tmp)
+	if err != nil {
+		return "", fmt.Errorf("identify the login: %w", err)
+	}
+	if err := codexEmailOK(r.Email); err != nil {
+		return "", fmt.Errorf("the endpoint reported %w", err)
+	}
+	if asked != "" && !strings.EqualFold(asked, r.Email) {
+		return "", fmt.Errorf("that login is %s, not %s; nothing was filed", r.Email, asked)
+	}
+	home = codexHome(r.Email)
+	if _, err := os.Stat(home); err == nil {
+		if isOwnCodexHome(home) {
+			return "", fmt.Errorf("%s is the interactive login (~/.codex) and is never written by vibemon", home)
+		}
+		release, err := lockFile(filepath.Join(home, codexRefreshLock))
+		if err != nil {
+			return "", err
+		}
+		err = writeFileAtomic(filepath.Join(home, "auth.json"), raw, 0o600)
+		release()
+		if err != nil {
+			return "", err
+		}
+	} else {
+		dest, err := placeCodexHome(tmp, true, r.Email, asked)
+		if err != nil {
+			return "", err
+		}
+		if err := os.Rename(tmp, dest); err != nil {
+			return "", err
+		}
+		linkConfig(dest)
+	}
+	unlock := lockVault()
+	defer unlock()
+	v, err := loadVault()
+	if err != nil {
+		return "", err
+	}
+	a, u, err := registerCodex(v, home)
+	if err != nil {
+		return "", err
+	}
+	liftBench(a.UUID, "login rejected")
+	cacheUsage(map[string]Usage{a.UUID: u})
+	return home, nil
 }
 
 // appendCodexOrder puts a newly registered account at the end of an explicit Codex priority list, so

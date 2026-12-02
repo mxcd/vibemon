@@ -14,8 +14,10 @@ import (
 const (
 	oauthClientID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 	oauthBeta     = "oauth-2025-04-20"
-	profileURL    = "https://api.anthropic.com/api/oauth/profile"
 )
+
+// A var so tests can point the profile lookup at a local server.
+var profileURL = "https://api.anthropic.com/api/oauth/profile"
 
 // A var so tests can point the usage poll at a local server.
 var usageURL = "https://api.anthropic.com/api/oauth/usage"
