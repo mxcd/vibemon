@@ -556,6 +556,16 @@ func serveLock() (release func(), err error) {
 	return func() { f.Close() }, nil
 }
 
+// loadState reads the state serve starts from. A vault that does not read refuses the start: it holds
+// every login, and setting it aside would lose them (its message names the way out). A torn runs.json
+// is set aside instead (resetRuns).
+func (s *server) loadState() error {
+	if _, err := loadVault(); err != nil {
+		return err
+	}
+	return s.loadRuns()
+}
+
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	config := fs.String("config", "", "server configuration (default: VIBEMON_CONFIG, else $VIBEMON_STATE/server.json)")
@@ -584,7 +594,7 @@ func cmdServe(args []string) error {
 		return err
 	}
 	s := newServer(cfg)
-	if err := s.loadRuns(); err != nil {
+	if err := s.loadState(); err != nil {
 		return err
 	}
 	s.mon = newServerMonitor()
@@ -602,6 +612,7 @@ func cmdServe(args []string) error {
 	cut, cutNow := context.WithCancel(context.Background())
 	defer stop()
 	defer cutNow()
+	s.firstGrants(10 * time.Second) // the public listener queues connections meanwhile, admitting none
 	go s.holoLoops(ctx)
 	go func() {
 		<-sigs

@@ -1,0 +1,21 @@
+{
+  "listen": ":6661",
+  "ops": ":6663",
+  "runsPerAccount": 3,
+  "runInflight": 16,
+  "maxInflight": 64,
+  "drainSeconds": 100,
+  "usageKeepDays": 30,
+  "endpoints": [
+    {"keyId": "<the claude endpoint's token key id>", "harness": "claude",
+     "secretFile": "/secrets/claude-token-secret",
+     "holo": {"url": "https://holo.example.org",
+              "endpointId": "<the claude endpoint's id as holo answered it>",
+              "keyFile": "/secrets/claude-holo-key"}},
+    {"keyId": "<the codex endpoint's token key id>", "harness": "codex",
+     "secretFile": "/secrets/codex-token-secret",
+     "holo": {"url": "https://holo.example.org",
+              "endpointId": "<the codex endpoint's id as holo answered it>",
+              "keyFile": "/secrets/codex-holo-key"}}
+  ]
+}

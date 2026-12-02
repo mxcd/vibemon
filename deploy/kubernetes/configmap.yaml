@@ -1,0 +1,24 @@
+# server.json holds no secret, only the paths to them (plan 7.1). The entry per endpoint is what
+# holo's "Add endpoint" banner prints; holo.url is holo's base URL without a path.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vibemon-config
+data:
+  server.json: |
+    {
+      "listen": ":6661",
+      "ops": ":6663",
+      "endpoints": [
+        {"keyId": "<the claude endpoint's token key id>", "harness": "claude",
+         "secretFile": "/secrets/claude-token-secret",
+         "holo": {"url": "https://holo.example.org",
+                  "endpointId": "<the claude endpoint's id>",
+                  "keyFile": "/secrets/claude-holo-key"}},
+        {"keyId": "<the codex endpoint's token key id>", "harness": "codex",
+         "secretFile": "/secrets/codex-token-secret",
+         "holo": {"url": "https://holo.example.org",
+                  "endpointId": "<the codex endpoint's id>",
+                  "keyFile": "/secrets/codex-holo-key"}}
+      ]
+    }

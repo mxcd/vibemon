@@ -1,0 +1,22 @@
+# One host, path / to the proxy port only; ops (health, metrics) is never routed.
+# For ingress-nginx instead: proxy-buffering "off", proxy-read-timeout and proxy-send-timeout
+# "3600", proxy-body-size "32m" (answers stream for minutes, request bodies reach 32 MiB).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: vibemon
+  annotations:
+    traefik.ingress.kubernetes.io/router.tls: "true"
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: vibemon.example.org
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: vibemon
+                port:
+                  name: proxy

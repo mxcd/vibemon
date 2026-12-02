@@ -1,0 +1,22 @@
+# An ArgoCD Application on deploy/kubernetes at a tag. An upgrade is a new tag here and in the
+# Deployment's image; ArgoCD stops the pod and starts the next (Recreate).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: vibemon
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/mxcd/vibemon
+    targetRevision: v0.5.0
+    path: deploy/kubernetes
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: vibemon
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
