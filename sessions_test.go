@@ -987,3 +987,28 @@ func TestSessionLimitEndingAtAReservedLogin(t *testing.T) {
 		t.Errorf("b, refused upstream, must be benched, and nothing else: %v", st.Bench)
 	}
 }
+
+// A login the vault does not hold (keychain token and ~/.claude.json name no stored account) cannot
+// be told from a parked account: nothing is refreshed, and the parked token, not yet expired, goes
+// out as it is. (Review round 2: removing this refusal left the suite green.)
+func TestSessionRefreshesNothingForALoginTheVaultDoesNotHold(t *testing.T) {
+	r := sessionProxy(t)
+	hits := tokenEndpoint(t, http.StatusOK, "")
+	r.v["uuid-b"].OAuth.ExpiresAt = time.Now().Add(4 * time.Minute).UnixMilli()
+	if err := saveVault(r.v); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(claudeJSONPath(), []byte(`{"oauthAccount":{"accountUuid":"uuid-z","emailAddress":"z@x.io"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := savePrefs(prefs{Order: []string{"uuid-b"}}); err != nil {
+		t.Fatal(err)
+	}
+	postSession(t, r.base, "s1")
+	if n := hits.Load(); n != 0 {
+		t.Errorf("%d refreshes with a login the vault does not hold", n)
+	}
+	if got := strings.Join(r.seen(), " "); got != "B-ACCESS:s1" {
+		t.Errorf("upstream saw %s", got)
+	}
+}

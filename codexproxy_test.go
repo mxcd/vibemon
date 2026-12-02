@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -617,6 +618,58 @@ func TestCodexProxyRepickIsOneStep(t *testing.T) {
 	write.Close()
 	<-slow
 
+	mu.Lock()
+	defer mu.Unlock()
+	if want := "a@x.io,b@x.io,b@x.io"; strings.Join(seen, ",") != want {
+		t.Errorf("accounts upstream = %v, want %s", seen, want)
+	}
+}
+
+// The idle decision is taken holding p.mu, in one step with the pick: while a first request after a
+// gap is deciding, a second one cannot decide too. Its clock is held still at the first read of the
+// first request; the second must wait for it. (Review round 2: deciding before taking p.mu left the
+// suite green.)
+func TestCodexProxyDecidesIdleUnderTheLock(t *testing.T) {
+	accounts := pooled(t, "a@x.io", "b@x.io")
+	var mu sync.Mutex
+	pool := accounts
+	var seen []string
+	clk := &clock{t: time.Now()}
+	var armed atomic.Bool
+	blocked, release := make(chan struct{}), make(chan struct{})
+	now := func() time.Time {
+		if armed.CompareAndSwap(true, false) {
+			close(blocked)
+			<-release
+		}
+		return clk.now()
+	}
+	base, settle := codexProxySettling(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, tagOf(r))
+		mu.Unlock()
+	}, func(string) ([]codexAccount, error) { mu.Lock(); defer mu.Unlock(); return pool, nil }, now)
+
+	postCodex(t, base+"/backend-api/codex/responses", "{}") // a
+	settle()
+	mu.Lock()
+	pool = []codexAccount{accounts[1], accounts[0]}
+	mu.Unlock()
+	clk.add(codexIdleRepick + time.Minute)
+
+	armed.Store(true)
+	first, second := make(chan struct{}), make(chan struct{})
+	go func() { defer close(first); postCodex(t, base+"/backend-api/codex/responses", "{}") }()
+	<-blocked
+	go func() { defer close(second); postCodex(t, base+"/backend-api/codex/responses", "{}") }()
+	select {
+	case <-second:
+		t.Error("a second request decided and went out while the first was still deciding")
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(release)
+	<-first
+	<-second
 	mu.Lock()
 	defer mu.Unlock()
 	if want := "a@x.io,b@x.io,b@x.io"; strings.Join(seen, ",") != want {
