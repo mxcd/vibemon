@@ -189,6 +189,7 @@
         {{- if $u.Extra}}<div class="model num">{{range $u.Extra}}<span class="{{.Class}}"><span class="dim">{{.Label}}</span> <b class="pct" style="font-size:14px">{{pct .Percent}}</b>{{with .ResetsAt}}<span class="reset">{{until .}}</span>{{end}}</span>{{end}}</div>{{end}}
         {{- if and (not $u.Scoped) (not $u.Extra)}}<span class="dim">-</span>{{end}}{{else}}<span class="dim">-</span>{{end}}</td>
       {{else if eq .ID "turns"}}<td class="dim num">{{if $a.Turns}}{{$a.Turns}}{{else}}-{{end}}</td>
+      {{else if eq .ID "sessions"}}<td class="dim num" title="sessions on the auth proxy in the last hour">{{if $a.Sessions}}{{$a.Sessions}}{{else}}-{{end}}</td>
       {{else if eq .ID "creds"}}<td class="dim">
         {{- if eq $a.Kind "codex"}}{{if $a.HasLogin}}logged in{{else}}not logged in{{end}}
         {{- else}}{{if $a.HasLogin}}login{{end}}{{if and $a.HasLogin $a.HasToken}} + {{end}}{{if $a.HasToken}}token{{end}}{{if not (or $a.HasLogin $a.HasToken)}}-{{end}}{{end}}</td>

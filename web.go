@@ -41,10 +41,10 @@ type column struct{ ID, Name string }
 var columns = []column{
 	{"email", "Account"}, {"plan", "Plan"}, {"org", "Org"}, {"status", "Status"},
 	{"session", "5h window"}, {"weekly", "Weekly"}, {"model", "Per-model"},
-	{"turns", "Turns / 1h"}, {"creds", "Credentials"}, {"fetched", "Fetched"}, {"error", "Error"},
+	{"turns", "Turns / 1h"}, {"sessions", "Sessions"}, {"creds", "Credentials"}, {"fetched", "Fetched"}, {"error", "Error"},
 }
 
-var defaultColumns = []string{"email", "plan", "status", "session", "weekly", "model", "turns"}
+var defaultColumns = []string{"email", "plan", "status", "session", "weekly", "model", "turns", "sessions"}
 
 var chartGauges = []column{{"session", "5h window"}, {"weekly", "Weekly"}, {"model", "Per-model"}}
 

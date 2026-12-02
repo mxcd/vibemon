@@ -16,7 +16,7 @@ func webFixture(t *testing.T) *monitor {
 	now := time.Now()
 	in5h, in3d := now.Add(5*time.Hour), now.Add(3*24*time.Hour)
 	return &monitor{state: panelState{UpdatedAt: now, Accounts: []panelAccount{
-		{UUID: "a", Kind: kindClaude, Email: "a@x.io", Plan: "Ultra", Active: true, HasLogin: true, HasToken: true, Turns: 3,
+		{UUID: "a", Kind: kindClaude, Email: "a@x.io", Plan: "Ultra", Active: true, HasLogin: true, HasToken: true, Turns: 3, Sessions: 2,
 			Usage: &Usage{Session: Gauge{Label: "Session", Percent: 46, Severity: "normal", ResetsAt: &in5h},
 				Weekly: Gauge{Label: "Weekly", Percent: 63, Severity: "normal", ResetsAt: &in3d},
 				Scoped: &Gauge{Label: "Fable", Percent: 97, Severity: "critical", ResetsAt: &in3d}, FetchedAt: now}},
@@ -67,7 +67,7 @@ func TestWebColumnsPersist(t *testing.T) {
 	h := m.webHandler()
 
 	got := headers(get(t, h, "/"))
-	if strings.Join(got, ",") != "Account,Plan,Status,5h window,Weekly,Fable,Turns / 1h" {
+	if strings.Join(got, ",") != "Account,Plan,Status,5h window,Weekly,Fable,Turns / 1h,Sessions" {
 		t.Fatalf("default columns: %v", got)
 	}
 
@@ -97,7 +97,8 @@ func TestWebColumnsPersist(t *testing.T) {
 func TestWebRendersState(t *testing.T) {
 	m := webFixture(t)
 	body := get(t, m.webHandler(), "/")
-	for _, want := range []string{`class="email">a@x.io`, `<span class="rank" title="place in the order auto-switch and the auth proxy move in">2</span>b@x.io`, "<th>Fable</th>", `<span class="pct">97%</span>`, `class="gauge warning"`, "Codex · ChatGPT", "polled "} {
+	for _, want := range []string{`class="email">a@x.io`, `<span class="rank" title="place in the order auto-switch and the auth proxy move in">2</span>b@x.io`, "<th>Fable</th>", `<span class="pct">97%</span>`, `class="gauge warning"`, "Codex · ChatGPT", "polled ",
+		`title="sessions on the auth proxy in the last hour">2</td>`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("page lacks %q", want)
 		}

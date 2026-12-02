@@ -57,6 +57,8 @@ type panelAccount struct {
 	BenchReason  string     `json:"benchReason,omitempty"`
 	// Reserve is the percent kept back from the pool, marked on the bars.
 	Reserve float64 `json:"reserve,omitempty"`
+	// Sessions is how many sessions on the auth proxy the account served in the last hour.
+	Sessions int `json:"sessions,omitempty"`
 }
 
 type panelState struct {
@@ -276,6 +278,8 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 	}
 	fleet := readFleet()
 	polled := map[string]Usage{}
+	serving := m.sessions.counts(time.Now().Add(-activePollInterval))
+	sessions := m.sessions.counts(time.Now().Add(-sessionIdleRepick))
 
 	accounts := make([]panelAccount, 0, len(v))
 	for _, a := range v.sorted() {
@@ -284,7 +288,7 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 			UUID: a.UUID, Kind: a.kind(), Email: a.Email, Label: a.Label, OrgName: a.OrgName,
 			Plan: a.planLabel(), Active: isActive, NeedsReauth: a.NeedsReauth,
 			HasToken: a.HeadlessToken != "", HasLogin: a.OAuth.AccessToken != "",
-			Turns: fleet.turnsLastHour(a.UUID), Reserve: saved.reserve(a.UUID),
+			Turns: fleet.turnsLastHour(a.UUID), Reserve: saved.reserve(a.UUID), Sessions: sessions[a.UUID],
 		}
 		if a.kind() == kindCodex {
 			// A Codex account has one thing instead of a login and a token: its home.
@@ -307,7 +311,9 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 				time.Until(state.until).Round(time.Second))
 		// A Codex poll is a plain GET that refreshes nothing, and these numbers drive the rotation
 		// of every headless review, so they are refreshed on every tick rather than the parked one.
-		case isActive || includeParked || a.kind() == kindCodex:
+		// So are an account's that served a session on the auth proxy since the last tick: its
+		// numbers move, and they decide where the next session goes and when a running one leaves.
+		case isActive || includeParked || a.kind() == kindCodex || serving[a.UUID] > 0:
 			u, err := usageFor(v, a, isActive)
 			if err != nil {
 				wait := m.penalise(a.UUID, err)
