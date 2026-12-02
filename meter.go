@@ -17,13 +17,17 @@ import (
 // and its model and token counts are recorded once, when the body ends or is closed. Nothing of a
 // request or an answer is kept beyond the counts and the model name.
 
+// usage is one answer's counts. Input is ordinary input only: neither the cache reads nor the cache
+// writes, which each have a price of their own. Anthropic writes for 5 minutes or 1 hour, OpenAI for
+// 30 minutes or 12 hours.
 type usage struct {
 	Model                                                string
 	Input, Output, CacheRead, CacheWrite5m, CacheWrite1h int64
+	CacheWrite30m, CacheWrite12h                         int64
 }
 
 const (
-	meterLineMax = 1 << 20  // an SSE line above it is skipped
+	meterLineMax = 1 << 20  // an SSE line of Anthropic's above it is skipped; OpenAI's: meterJSONMax
 	meterJSONMax = 16 << 20 // a JSON answer above it is not read
 	modelNameMax = 200      // holo's VibemonUsageEntry.model: required, max=200
 )
@@ -44,6 +48,16 @@ type meter struct {
 	model        string
 	// OpenAI's stream: the last event that carries response.usage.
 	openai *openaiAnswer
+}
+
+// lineMax: OpenAI's one usage-bearing event, response.completed, carries the whole response with its
+// encrypted reasoning, so a long codex answer has a line far above 1 MiB; it is read up to the JSON
+// bound rather than skipped (which would record nothing).
+func (m *meter) lineMax() int {
+	if m.kind == kindCodex {
+		return meterJSONMax
+	}
+	return meterLineMax
 }
 
 func newMeter(kind, contentType string, body io.ReadCloser, done func(usage, bool)) io.ReadCloser {
@@ -83,7 +97,7 @@ func (m *meter) feed(b []byte) {
 			chunk = b[:i]
 		}
 		if !m.skip {
-			if m.buf.Len()+len(chunk) > meterLineMax {
+			if m.buf.Len()+len(chunk) > m.lineMax() {
 				m.skip = true
 				m.buf.Reset()
 			} else {
@@ -119,7 +133,12 @@ type openaiAnswer struct {
 		InputTokens        int64 `json:"input_tokens"`
 		OutputTokens       int64 `json:"output_tokens"`
 		InputTokensDetails struct {
-			CachedTokens int64 `json:"cached_tokens"`
+			CachedTokens            int64 `json:"cached_tokens"`
+			CacheWriteTokens        int64 `json:"cache_write_tokens"`
+			CacheWriteTokensDetails struct {
+				TTL30m int64 `json:"ttl_30m_tokens"`
+				TTL12h int64 `json:"ttl_12h_tokens"`
+			} `json:"cache_write_tokens_details"`
 		} `json:"input_tokens_details"`
 	} `json:"usage"`
 }
@@ -220,9 +239,18 @@ func (m *meter) result() (usage, bool) {
 	return u, true
 }
 
+// openaiUsage: input_tokens holds the cache reads and writes too (OpenAI's prompt-caching guide:
+// ordinary input is input_tokens - cached_tokens - cache_write_tokens). A write the TTL split does not
+// account for is priced as a 12 hour one, the dearer: an upper bound.
 func openaiUsage(a *openaiAnswer) usage {
-	cached := a.Usage.InputTokensDetails.CachedTokens
-	return usage{Model: a.Model, Input: a.Usage.InputTokens - cached, Output: a.Usage.OutputTokens, CacheRead: cached}
+	d := a.Usage.InputTokensDetails
+	u := usage{Model: a.Model, Output: a.Usage.OutputTokens, CacheRead: d.CachedTokens,
+		CacheWrite30m: d.CacheWriteTokensDetails.TTL30m, CacheWrite12h: d.CacheWriteTokensDetails.TTL12h}
+	if rest := d.CacheWriteTokens - u.CacheWrite30m - u.CacheWrite12h; rest > 0 {
+		u.CacheWrite12h += rest
+	}
+	u.Input = max(0, a.Usage.InputTokens-d.CachedTokens-u.CacheWrite30m-u.CacheWrite12h)
+	return u
 }
 
 func parseUsageJSON(kind string, body []byte) (usage, bool) {
@@ -263,7 +291,11 @@ type price struct {
 	CacheRead    *float64 `json:"cacheRead"` // absent: a model without cached input, priced as input
 	CacheWrite5m float64  `json:"cacheWrite5m"`
 	CacheWrite1h float64  `json:"cacheWrite1h"`
-	Above        *struct {
+	// OpenAI's writes; absent on a row the page lists none for: 1.25 and 2.5 times input, the
+	// multipliers of its prompt-caching guide.
+	CacheWrite30m *float64 `json:"cacheWrite30m"`
+	CacheWrite12h *float64 `json:"cacheWrite12h"`
+	Above         *struct {
 		Tokens int64 `json:"tokens"`
 		price
 	} `json:"above"`
@@ -306,16 +338,30 @@ func loadPriceFile(path string) (*priceTable, error) {
 
 func highestOf(rows map[string]price) price {
 	var h price
-	cr := 0.0
+	cr, w30, w12 := 0.0, 0.0, 0.0
 	for _, r := range rows {
 		for _, p := range []price{r, above(r)} {
 			h.Input, h.Output = math.Max(h.Input, p.Input), math.Max(h.Output, p.Output)
 			h.CacheWrite5m, h.CacheWrite1h = math.Max(h.CacheWrite5m, p.CacheWrite5m), math.Max(h.CacheWrite1h, p.CacheWrite1h)
-			cr = math.Max(cr, p.cacheRead())
+			cr, w30, w12 = math.Max(cr, p.cacheRead()), math.Max(w30, p.write30m()), math.Max(w12, p.write12h())
 		}
 	}
-	h.CacheRead = &cr
+	h.CacheRead, h.CacheWrite30m, h.CacheWrite12h = &cr, &w30, &w12
 	return h
+}
+
+func (p price) write30m() float64 {
+	if p.CacheWrite30m == nil {
+		return 1.25 * p.Input
+	}
+	return *p.CacheWrite30m
+}
+
+func (p price) write12h() float64 {
+	if p.CacheWrite12h == nil {
+		return 2.5 * p.Input
+	}
+	return *p.CacheWrite12h
 }
 
 func above(r price) price {
@@ -359,18 +405,23 @@ func (t *priceTable) priceOf(vendor, model string) (p price, row string, unprice
 // costMicroUSD is the cost of u per kind of plan 6.3, at p, in whole micro-dollars. The prompt is
 // everything read: over p.Above.Tokens the row's higher prices apply to the whole request.
 func costMicroUSD(p price, u usage) map[string]int64 {
-	if p.Above != nil && u.Input+u.CacheRead+u.CacheWrite5m+u.CacheWrite1h > p.Above.Tokens {
+	if p.Above != nil && u.Input+u.CacheRead+u.cacheWrite() > p.Above.Tokens {
 		p = p.Above.price
 	}
 	round := func(f float64) int64 { return int64(math.Round(f)) }
 	return map[string]int64{
-		"input":       round(float64(u.Input) * p.Input),
-		"output":      round(float64(u.Output) * p.Output),
-		"cache-read":  round(float64(u.CacheRead) * p.cacheRead()),
-		"cache-write": round(float64(u.CacheWrite5m)*p.CacheWrite5m + float64(u.CacheWrite1h)*p.CacheWrite1h),
+		"input":      round(float64(u.Input) * p.Input),
+		"output":     round(float64(u.Output) * p.Output),
+		"cache-read": round(float64(u.CacheRead) * p.cacheRead()),
+		"cache-write": round(float64(u.CacheWrite5m)*p.CacheWrite5m + float64(u.CacheWrite1h)*p.CacheWrite1h +
+			float64(u.CacheWrite30m)*p.write30m() + float64(u.CacheWrite12h)*p.write12h()),
 	}
 }
 
+func (u usage) cacheWrite() int64 {
+	return u.CacheWrite5m + u.CacheWrite1h + u.CacheWrite30m + u.CacheWrite12h
+}
+
 func (u usage) tokens() map[string]int64 {
-	return map[string]int64{"input": u.Input, "output": u.Output, "cache-read": u.CacheRead, "cache-write": u.CacheWrite5m + u.CacheWrite1h}
+	return map[string]int64{"input": u.Input, "output": u.Output, "cache-read": u.CacheRead, "cache-write": u.cacheWrite()}
 }

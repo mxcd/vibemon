@@ -92,20 +92,32 @@ event: response.output_text.delta
 data: {"type":"response.output_text.delta","delta":"hi"}
 
 event: response.completed
-data: {"type":"response.completed","response":{"model":"gpt-5.5-2026-11-01","usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":600},"output_tokens":50}}}
+data: {"type":"response.completed","response":{"model":"gpt-5.5-2026-11-01","usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":600,"cache_write_tokens":300,"cache_write_tokens_details":{"ttl_30m_tokens":100,"ttl_12h_tokens":200}},"output_tokens":50}}}
 
 `
 
 func TestMeterOpenAIStream(t *testing.T) {
 	out, u, ok, _ := meterRead(t, kindCodex, "text/event-stream", openaiStream)
-	if want := (usage{Model: "gpt-5.5-2026-11-01", Input: 400, Output: 50, CacheRead: 600}); out != openaiStream || !ok || u != want {
+	// Ordinary input is input_tokens less the reads and the writes (OpenAI's prompt-caching guide).
+	if want := (usage{Model: "gpt-5.5-2026-11-01", Input: 100, Output: 50, CacheRead: 600, CacheWrite30m: 100, CacheWrite12h: 200}); out != openaiStream || !ok || u != want {
 		t.Fatalf("got %+v %v", u, ok)
+	}
+	// response.completed carries the whole response: one far above 1 MiB is still read.
+	big := "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-sol\",\"output\":[{\"encrypted_content\":\"" +
+		strings.Repeat("e", 3<<20) + "\"}],\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n"
+	if _, u, ok, _ := meterRead(t, kindCodex, "text/event-stream", big); !ok || u.Output != 5 {
+		t.Fatalf("a 3 MiB response.completed: %+v %v", u, ok)
 	}
 }
 
 func TestMeterOpenAIJSON(t *testing.T) {
 	body := `{"id":"resp_1","model":"gpt-4.1-2025-04-14","usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40},"output_tokens":7}}`
 	if _, u, ok, _ := meterRead(t, kindCodex, "application/json", body); !ok || u != (usage{Model: "gpt-4.1-2025-04-14", Input: 60, Output: 7, CacheRead: 40}) {
+		t.Fatalf("got %+v %v", u, ok)
+	}
+	// The guide's own example; a write the TTL split leaves out counts as a 12 hour one.
+	body = `{"model":"gpt-6.2-sol","usage":{"input_tokens":12000,"input_tokens_details":{"cached_tokens":4000,"cache_write_tokens":7500,"cache_write_tokens_details":{"ttl_30m_tokens":3000,"ttl_12h_tokens":4000}},"output_tokens":9}}`
+	if _, u, ok, _ := meterRead(t, kindCodex, "application/json", body); !ok || u != (usage{Model: "gpt-6.2-sol", Input: 500, Output: 9, CacheRead: 4000, CacheWrite30m: 3000, CacheWrite12h: 4500}) {
 		t.Fatalf("got %+v %v", u, ok)
 	}
 }
@@ -162,7 +174,9 @@ const fixturePrices = `{"asOf":"test","anthropic":{
   "claude-opus-4":{"input":15,"output":75,"cacheRead":1.5,"cacheWrite5m":18.75,"cacheWrite1h":30},
   "claude-haiku-5-5":{"input":0.1,"output":0.5,"cacheRead":0.01,"cacheWrite5m":0.125,"cacheWrite1h":0.2,
     "above":{"tokens":100000,"input":0.5,"output":2.5,"cacheRead":0.05,"cacheWrite5m":0.625,"cacheWrite1h":1}}},
- "openai":{"gpt-5":{"input":1.25,"output":10,"cacheRead":0.125},"gpt-4.1":{"input":2,"output":8,"cacheRead":0.5},
+ "openai":{"gpt-6.2-sol":{"input":2,"output":10,"cacheRead":0.1,"cacheWrite30m":2.5,"cacheWrite12h":5,
+    "above":{"tokens":272000,"input":4,"output":15,"cacheRead":0.2,"cacheWrite30m":5,"cacheWrite12h":10}},
+  "gpt-5":{"input":1.25,"output":10,"cacheRead":0.125},"gpt-4.1":{"input":2,"output":8,"cacheRead":0.5},
   "gpt-5-pro":{"input":15,"output":120}}}`
 
 func TestCost(t *testing.T) {
@@ -183,6 +197,23 @@ func TestCost(t *testing.T) {
 	}
 	if c := costMicroUSD(p, usage{Input: 1000, CacheRead: 99001}); c["input"] != 500 || c["cache-read"] != 4950 {
 		t.Errorf("over 100k: %v", c)
+	}
+	// OpenAI's writes per TTL: 100k 12 hour writes on gpt-6.2-sol bill $0.50, not $0.20 as input.
+	p, _, _ = table.priceOf(kindCodex, "gpt-6.2-sol")
+	if c := costMicroUSD(p, usage{CacheWrite12h: 100000}); c["cache-write"] != 500000 || c["input"] != 0 {
+		t.Errorf("12h writes: %v", c)
+	}
+	if c := costMicroUSD(p, usage{CacheWrite30m: 1000}); c["cache-write"] != 2500 {
+		t.Errorf("30m writes: %v", c)
+	}
+	// Writes count toward the long-context threshold, and are priced at its tier then.
+	if c := costMicroUSD(p, usage{Input: 1000, CacheWrite30m: 271001}); c["input"] != 4000 || c["cache-write"] != 1355005 {
+		t.Errorf("long context: %v", c)
+	}
+	// A row the page lists no write price for: 1.25 and 2.5 times input.
+	p, _, _ = table.priceOf(kindCodex, "gpt-5")
+	if c := costMicroUSD(p, usage{CacheWrite30m: 100, CacheWrite12h: 100}); c["cache-write"] != 469 {
+		t.Errorf("fallback writes: %v", c)
 	}
 	// A model without cached input prices a cached token as input.
 	p, _, _ = table.priceOf(kindCodex, "gpt-5-pro")
