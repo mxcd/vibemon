@@ -1192,6 +1192,47 @@ func TestSessionOnTheLoginStaysThere(t *testing.T) {
 	}
 }
 
+// An API key in the vault is vibemon serve's alone: a session on the proxy is never placed on it,
+// even with the key named first in the order, and when every login is benched the last resort is
+// Claude Code's login, not the key. The key is neither refreshed, benched nor flagged on the way.
+func TestSessionNeverRunsOnAnAPIKey(t *testing.T) {
+	r := sessionProxy(t)
+	refreshes := tokenEndpoint(t, http.StatusBadRequest, "")
+	const key = "key:anthropic-1"
+	r.v[key] = &Account{UUID: key, Email: "anthropic-1", Label: "anthropic-1", APIKey: "sk-ant-api03-k"}
+	if err := saveVault(r.v); err != nil {
+		t.Fatal(err)
+	}
+	if err := savePrefs(prefs{Order: []string{key, "uuid-b", autoSlot}}); err != nil {
+		t.Fatal(err)
+	}
+	postSession(t, r.base, "s1")
+	for _, k := range []string{"uuid-a", "uuid-b", "uuid-c"} {
+		benchAccount(k, time.Now().Add(time.Hour), "5h limit")
+	}
+	postSession(t, r.base, "s1")
+	postSession(t, r.base, "s2")
+	if got := strings.Join(r.seen(), " "); got != "B-ACCESS:s1 OLD-ACCESS:s1 OLD-ACCESS:s2" {
+		t.Errorf("upstream saw %s, want b, then the login for both", got)
+	}
+	if n := r.book.counts(time.Now().Add(-time.Minute)); n[key] != 0 || n["uuid-a"] != 2 {
+		t.Errorf("sessions by account: %v, want both on the login", n)
+	}
+	if n := refreshes.Load(); n != 0 {
+		t.Errorf("the token endpoint was asked %d times", n)
+	}
+	if b, benched := readFleet().Bench[key]; benched {
+		t.Errorf("the key was benched: %+v", b)
+	}
+	v, err := loadVault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := v[key]; a == nil || a.NeedsReauth || a.APIKey != "sk-ant-api03-k" {
+		t.Errorf("the key's entry changed: %+v", a)
+	}
+}
+
 func TestModelFamily(t *testing.T) {
 	for id, want := range map[string]string{
 		"claude-fable-5-2": "fable", "claude-sonnet-5-5": "sonnet", "claude-opus-5-5[1m]": "opus",
