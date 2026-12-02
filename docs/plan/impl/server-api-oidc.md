@@ -1,0 +1,96 @@
+# Plan: vibemon serve as a multi-user server (OIDC, API keys, database, Vue dashboard)
+
+Card `aso/vibemon/server-api-oidc`, branch `feat/server-api-oidc` off main 66061db, written
+02.12.2026 by the implementer (no planner phase, MaPa's order). The phases below are the order of
+work; each ends green (`just check`) and in its own commit. A deviation found while building is
+edited into this file in the commit that makes it.
+
+## Goal
+
+`vibemon serve` (today: run tokens from holo, accounts per run, its own refresh, usage per run, a
+loopback htmx dashboard) becomes a server several people use remotely:
+
+1. Users are a first-class entity; they sign in to a web dashboard with OIDC.
+2. Each user issues API keys bound to the user, with scopes `read`, `write` and `inference`.
+3. With an `inference` key a client (Claude Code, codex) sends its requests through serve's proxy,
+   on the accounts its user may use, with serve's ranking and rotation.
+4. Owners share accounts with other users; admins configure the pool (order, reserves).
+5. Persistence is pluggable: SQLite by default, PostgreSQL through `DATABASE_URL`.
+6. The dashboard is a Vue 3 + TypeScript app after govengers/ui, built with bun and embedded.
+
+The macOS menu bar app, its plain-HTML panel and settings window, a bare `vibemon` on Linux,
+`vibemon proxy`, `exec` and every CLI verb keep their behaviour. The credential rules of
+`CLAUDE.md` are not touched: the new code calls the functions the CLI calls.
+
+## What exists, and one wrong premise
+
+- The order said "SQLite stays the default (current local history)". There is no SQLite in
+  vibemon: the history is `history.jsonl`, the rest JSON files and the keychain or vault file.
+  SQLite is new here; the desktop app keeps its files, and serve's history stays
+  `history.jsonl` for now (single instance, see D7).
+- The server-mode plan (`plan/server-mode` branch, section 2) ruled out an HTTP admin API, a
+  dashboard login and a database. This plan reverses those three by MaPa's order of 02.12.2026.
+
+## Decisions
+
+| # | Decision | Why |
+|---|----------|-----|
+| D1 | Layout: `cmd/vibemon` (entry, explicit bootstrap of serve), `internal/core` (the existing flat package moved as it is: vault, keychain, accounts, usage API, codex, monitor, prefs, fleet, exec, the desktop proxies, serve's run proxy, holo, meter, the htmx dashboard, the Wails menu bar), and new packages after govengers/standards for everything new: `model`, `database`, `repository`, `service`, `controller`, `authentication`, `authorization`, `actor`, `server`, `web`. | The credential rules hold across `core`'s files; splitting it would rewrite them, which the order forbids. The new layers follow ARC-001: services declare narrow interfaces that `core` adapters implement, `main` wires them (ARC-002, ARC-006). ponytail: `core` stays one package of ~23k lines; upgrade path: peel off `pace`, `limits`, `meter`, `runtoken` (pure functions, no credential path) into own packages once something else needs them. |
+| D2 | SQLite (modernc.org/sqlite, pure Go: Linux builds stay `CGO_ENABLED=0`) at `$VIBEMON_STATE/vibemon.db` by default; PostgreSQL when `DATABASE_URL` is set. Both through `database/sql` (pgx's stdlib for PostgreSQL). | MaPa's order. Deviates from DAT-015 (PostgreSQL only) and from pgx-native sqlc; `database/sql` gives both dialects one generated method set. |
+| D3 | One sqlc package generated with the `sqlite` engine from portable SQL; on PostgreSQL a `database.DBTX` wrapper rebinds `?` and `?NNN` to `$n`. Goose migrations per dialect (`internal/database/migrations/{sqlite,postgres}`), embedded, forward only. Repository tests run on both: SQLite in a temp file, PostgreSQL through govengers/postgrestest. | Two generated packages cannot share one interface (their row and parameter types are package-local), so per-dialect generation would double every repository. The portable subset is the tax (no `ILIKE`, no casts, no `now()`: times come from Go). IDs are generated in Go (UUIDv7 or random), not by the database (deviates from DAT-007's id default; SQLite has no uuid function). |
+| D4 | livewire on `database/sql`: `internal/database` implements `livewire.Transactor` (one `database/sql` transaction per unit of work, handle in the context) and `livewire.ChangeFeed` in process: repositories mark the tables a write touched on the transaction, commit publishes them; the monitor publishes the virtual table `pool` after every state change. `AuditStore` on the audit repository. No filter, presence or idempotency store, no `Resource` declarations (their `ListPage` is PostgreSQL only): objects, lists and mutations only. | livewire's core is driver-agnostic (D3 there), its postgresadapter is pgx and PostgreSQL only. serve is one process per state directory (`serve.lock`), so an in-process feed sees every write; a second replica is out of scope as before. |
+| D5 | Auth through govengers/auth: `oidc` provider + `session.Store` + `session.Guard`; session backend `session/postgresbackend` on PostgreSQL, `session.MemoryBackend` on SQLite (a restart asks for a new login). Users are provisioned in `OnLogin` by (issuer, subject); `VIBEMON_ADMIN_EMAILS` names the admins (verified email only); everyone else who passes the IdP is a user with no accounts. | The library is the standard. No first-user-is-admin: on a public URL the first stranger would win it. |
+| D6 | API keys: `vmk_<32 hex id>.<43 char secret>`, own table on both dialects, argon2id (govengers/auth `password.Hash`) with the verification cache of the DeepThought note `api-key-cache-remember-the-verification-not-the-key-row`: sha256(presented key) to key id for 1 minute, the key row read on every request (revocation, expiry, scope changes and a deactivated user act at once), one dummy verify on an unknown id, at most 2 verifies at a time. `apikey.Authenticator` with a `Resolver` in front of the Guard. | MaPa asked for argon2id. A 256-bit random secret needs no slow hash (govengers/auth's own `apikey/postgresstore` uses SHA-256 for that reason, and per-request argon2id OOM-killed FSUS prod); the cache keeps inference traffic, many requests per session, from paying 64 MiB each. Recommendation in the report: switch to SHA-256 like the library. |
+| D7 | Scopes map to permissions: `read` = `vibemon:read`, `write` = `vibemon:write`, `inference` = `inference:write`. A browser session holds all three. Checks are `authorization.Check` compositions (`All`, `Any`, `Not`) in `internal/authorization`; key management is `Not(isAPIKey)`; admin settings are `All(isAdmin, canWrite)`. | One vocabulary for REST, the socket and the proxy. Keys cannot manage keys (and so cannot mint wider ones). |
+| D8 | Ownership and sharing: an account added through the dashboard is owned by its user; an account in the vault without an owner row (added through the CLI) belongs to the admins. A user may use (and see) owned accounts, accounts shared with them, and, as an admin, every account. Only the owner (or an admin) shares or removes an account. Pool settings (order, reserves) are admin only: they rank everybody's runs. | The vault stays the one store of credentials (rule 1 to 6 untouched); the database holds who may use which vault key. |
+| D9 | Inference: serve's public listener admits `vmk_` keys with `inference` scope next to run tokens. A key's run is `key:<key id>:<session>` (Claude Code's `x-claude-code-session-id`, else `default`), so each session keeps its account like a holo run; `pick` only offers the key user's accounts. Usage is metered per run as for holo runs and never reported to holo. | Reuses the admission, ranking, rotation and refresh of `serveproxy.go` unchanged. |
+| D10 | One public listener: `/v1/`, `/backend-api/`, `/api/hello` go to the existing admission; `/api/v1`, `/auth`, `/assets` and the app go to the new router (gin). The loopback htmx dashboard (`VIBEMON_WEB`) stays as it is in serve and on the desktop. | V2 of the server-mode plan (one host, one port) holds; the desktop dashboard is not touched. |
+| D11 | The dashboard: Vue 3 + TS + vue-router + vue-i18n + date-fns (govengers/ui D3), pieces copied from govengers/ui @ 9fe8ba1, quick mode, preset `neutral`, livewire's generated TypeScript client (`cmd/generate`). Built by `just web-build` with bun into `internal/web/dist`, embedded. The "no npm, no frontend build step" rule of `CLAUDE.md` now covers the Wails panel only. | The order. Charts reuse `webchart.go`'s server-side SVG (an object read answers them), so the rundown is not drawn twice. |
+| D12 | New server config through govengers/config v2 (env, validated at start), wide events through govengers/wide-event-logger, metrics through client_golang on the ops listener next to serve's hand-written ones (both rendered on `/metrics`). `server.json` stays for the run-token endpoints. | The standards for new code; converting the existing metrics and `server.json` is outside this order. |
+
+## Configuration (new, all optional unless OIDC is wanted)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DATABASE_URL` | empty: SQLite at `$VIBEMON_STATE/vibemon.db` | PostgreSQL connection URL |
+| `VIBEMON_PUBLIC_URL` | `http://127.0.0.1:6661` | the dashboard's origin (OIDC redirect, cookies, allowed origin) |
+| `VIBEMON_OIDC_ISSUER`, `VIBEMON_OIDC_CLIENT_ID`, `VIBEMON_OIDC_CLIENT_SECRET` | empty: no dashboard login, API keys cannot be issued | the IdP |
+| `VIBEMON_SESSION_KEY` | required with OIDC | 32 bytes base64 (`openssl rand -base64 32`) |
+| `VIBEMON_ADMIN_EMAILS` | empty | admins by verified email |
+| `VIBEMON_INSECURE_COOKIE` | false | plain http off loopback, development only |
+
+## Phases
+
+1. **Plan** (this file).
+2. **Layout**: the root package moves to `internal/core` (package `core`), `cmd/vibemon/main.go`
+   is the entry; justfile, CI, `CLAUDE.md` layout table follow. No behaviour change; every test
+   green.
+3. **Persistence**: `internal/database` (open, dialects, migrations, rebinding, transactor, change
+   feed), `internal/repository` (users, API keys, account owners and shares, audit) with sqlc,
+   `internal/model`. Tests on SQLite and embedded PostgreSQL.
+4. **Users, keys, authorization**: services for users, keys (argon2id, cache), sharing;
+   `internal/authorization` checks; `internal/authentication` (OIDC, sessions, keys,
+   IdentitySource). Tests with an in-test OIDC issuer.
+5. **API**: the livewire registry (`internal/controller`), the router (`internal/server`), the
+   core adapters (pool state, charts, runs, account add and remove, order, reserves), the serve
+   bootstrap in `cmd/vibemon` (config, wide events, metrics, database, services, engine, router).
+   An authorization test per route.
+6. **Inference with keys**: admission of `vmk_` keys in serve, runs per key and session, `pick`
+   limited to the user's accounts. Tests against the stand-in upstream of `serveproxy_test.go`.
+7. **Dashboard**: govengers/ui start-project in `web/`, pages Overview, Accounts, Sharing, API
+   keys, Users, Audit; the generated client; embedded build; Playwright e2e against a test server
+   with the in-test OIDC issuer.
+8. **Docs**: README, CLAUDE.md, this plan's status.
+
+## Out of scope (named so nobody assumes them)
+
+- A Claude or ChatGPT login flow inside vibemon: accounts come in as a pasted
+  `.credentials.json`, `claude setup-token` token, API key or codex `auth.json` (as
+  `capture --stdin`, `add-token`, `add-key`, `codex add --auth-stdin` do on the CLI).
+- A second serve replica, a shared session store across replicas on SQLite.
+- Moving `history.jsonl`, `runs.json`, `fleet.json` or `prefs.json` into the database.
+- The desktop dashboard's move to the Vue app.
+
+## Status
+
+Updated as phases land; the final state is in the last section of this file.
