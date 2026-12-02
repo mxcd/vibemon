@@ -165,6 +165,53 @@ func acquireLock(name string) (release func(), err error) {
 	return lockFile(filepath.Join(dir, name))
 }
 
+// turnLockPath is the file a running exec turn holds shared for its account: a handover takes it
+// exclusive and without waiting, so it never moves a login a child process holds in memory (review
+// round 1, finding 9). flock, so a crashed turn's mark goes with it.
+func turnLockPath(key string) string {
+	sum := sha1.Sum([]byte(key))
+	return filepath.Join(stateDir(), "locks", "turn-"+hex.EncodeToString(sum[:8]))
+}
+
+// markTurn holds the account's turn lock shared while a child runs on it; a failure to take it
+// marks nothing and runs the turn anyway, as before the mark existed.
+func markTurn(key string) (release func()) {
+	if err := os.MkdirAll(filepath.Join(stateDir(), "locks"), 0o700); err != nil {
+		return func() {}
+	}
+	f, err := os.OpenFile(turnLockPath(key), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return func() {}
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
+		f.Close()
+		return func() {}
+	}
+	return func() { f.Close() }
+}
+
+// noTurnRuns takes the account's turn lock exclusive without waiting: an error names the turn that
+// runs; release ends the hold, so no turn starts on the account meanwhile.
+func noTurnRuns(key string) (release func(), err error) {
+	if err := os.MkdirAll(filepath.Join(stateDir(), "locks"), 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(turnLockPath(key), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, errTurnRuns
+		}
+		return nil, err
+	}
+	return func() { f.Close() }, nil
+}
+
+var errTurnRuns = errors.New("a vibemon exec turn runs on it")
+
 // lockFile takes an exclusive flock on path, waiting for the holder, and records our pid in it.
 func lockFile(path string) (release func(), err error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)

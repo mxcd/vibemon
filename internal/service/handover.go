@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 
 	"github.com/google/uuid"
 
@@ -21,8 +20,8 @@ type HandoverServiceOptions struct {
 	Clock             Clock
 }
 
-// HandoverService takes accounts a Mac hands over (plan, scope 3): into the vault through core, owned
-// by the user who sent them, with their history in the database.
+// HandoverService takes accounts a Mac hands over (plan D14, review round 1): into the vault through
+// core, only accounts the user may write, the new ones owned by the user, with their history.
 type HandoverService struct {
 	pool     Pool
 	accounts *repository.AccountRepository
@@ -40,46 +39,114 @@ func NewHandoverService(options *HandoverServiceOptions) (*HandoverService, erro
 		audit: options.AuditRepository, now: clockOr(options.Clock)}, nil
 }
 
-// HandoverResult is what a handover filed.
-type HandoverResult struct {
-	Accounts []string
-	Samples  int
+// HandoverReceipt is what the server tells the Mac once its vault holds the accounts. The steps after
+// the vault (ownership, history, audit) never undo it; their failures are reported, not answered as
+// an error, since the Mac must forget the accounts the vault holds either way.
+type HandoverReceipt struct {
+	Transfer       string
+	Accounts       []model.HandoverFiled
+	Samples        int
+	OwnershipError string
+	HistoryError   string
+	AuditError     string
 }
 
-// Import files the bundle. The accounts go into the vault first: once that answered, the Mac may
-// forget them, so the ownership, the history and the audit entry that follow fail loudly but never
-// undo the accounts.
-func (s *HandoverService) Import(ctx context.Context, raw []byte) (*HandoverResult, error) {
+// Import files the bundle: every key the vault holds already must be the acting user's (or the
+// user an admin; an account without an owner is the admins'), else the whole bundle is refused and
+// nothing is written. The new keys are claimed for the user, and only the bundle's own accounts get
+// its history.
+func (s *HandoverService) Import(ctx context.Context, raw []byte) (*HandoverReceipt, error) {
 	who, err := acting(ctx)
 	if err != nil {
 		return nil, err
 	}
 	handover, err := s.pool.ParseHandover(raw)
 	if err != nil {
-		return nil, errors.Join(model.ErrInvalid, err)
+		return nil, model.Invalid(err.Error())
 	}
-	keys, err := s.pool.ImportHandover(handover)
+	filing, err := s.pool.ImportHandover(handover, s.mayReplace(ctx, who.UserID, who.Admin))
 	if err != nil {
-		return nil, errors.Join(model.ErrInvalid, err)
+		return nil, err
 	}
+	// The vault holds the accounts: from here on nothing is undone and the client's cancellation no
+	// longer stops anything.
+	ctx = context.WithoutCancel(ctx)
+	receipt := &HandoverReceipt{Transfer: filing.Transfer, Accounts: filing.Accounts}
 	now := s.now()
-	for _, key := range keys {
+	for _, key := range filing.New {
 		if _, err := s.accounts.Claim(ctx, key, who.UserID, now); err != nil {
-			return nil, err
+			receipt.OwnershipError = "the accounts are held, owning them failed: an admin owns them now"
 		}
 	}
-	added, err := s.history.Append(ctx, handover.History)
-	if err != nil {
-		return nil, fmt.Errorf("the accounts are filed, their history is not: %w", err)
+	inBundle := map[string]bool{}
+	for _, filed := range filing.Accounts {
+		inBundle[filed.Key] = true
 	}
-	parameters, _ := json.Marshal(map[string]any{"accounts": keys, "samples": added})
+	var samples []model.UsageSample
+	for _, sample := range handover.History {
+		if inBundle[sample.Account] {
+			samples = append(samples, sample)
+		}
+	}
+	if receipt.Samples, err = s.history.Append(ctx, samples); err != nil {
+		receipt.HistoryError = "the accounts are held, their history is not"
+	}
+	keys := make([]string, 0, len(filing.Accounts))
+	for _, filed := range filing.Accounts {
+		keys = append(keys, filed.Key)
+	}
+	parameters, _ := json.Marshal(map[string]any{"accounts": keys, "samples": receipt.Samples})
 	actor := "apikey:" + who.KeyID
 	if who.KeyID == "" {
 		actor = "user:" + who.UserID
 	}
 	if err := s.audit.Write(ctx, &model.AuditEntry{ID: uuid.Must(uuid.NewV7()).String(), At: now, UserID: who.UserID, Actor: actor,
 		RealActor: actor, Action: "handover", Parameters: string(parameters), Status: 200}); err != nil {
+		receipt.AuditError = "the accounts are held, the audit entry is missing"
+	}
+	return receipt, nil
+}
+
+// Holds answers which of the keys the vault holds, of those the acting user may write: what a Mac
+// asks after a handover whose answer it never got.
+func (s *HandoverService) Holds(ctx context.Context, keys []string) ([]string, error) {
+	who, err := acting(ctx)
+	if err != nil {
 		return nil, err
 	}
-	return &HandoverResult{Accounts: keys, Samples: added}, nil
+	if len(keys) > 1000 {
+		return nil, model.Invalid("at most 1000 keys at once")
+	}
+	held, err := s.pool.Holds(keys)
+	if err != nil {
+		return nil, err
+	}
+	mayWrite := s.mayReplace(ctx, who.UserID, who.Admin)
+	var answer []string
+	for _, key := range keys {
+		if held[key] && mayWrite(key, true) == nil {
+			answer = append(answer, key)
+		}
+	}
+	return answer, nil
+}
+
+// mayReplace is the admission of a handover: a key the vault holds must be the user's, or the user
+// an admin; an account without an owner row is the admins'.
+func (s *HandoverService) mayReplace(ctx context.Context, userID string, admin bool) Admit {
+	return func(key string, exists bool) error {
+		if !exists || admin {
+			return nil
+		}
+		owner, err := s.accounts.Owner(ctx, key)
+		switch {
+		case errors.Is(err, model.ErrNotFound):
+			return model.ErrForbidden
+		case err != nil:
+			return err
+		case owner.UserID != userID:
+			return model.ErrForbidden
+		}
+		return nil
+	}
 }

@@ -21,9 +21,13 @@ const remoteUsage = `usage: vibemon remote status | env
   VIBEMON_SERVER_KEY  an API key of yours: scope read for status, inference for what env prints`
 
 func cmdRemote(args []string) error {
-	server, key := strings.TrimSuffix(os.Getenv("VIBEMON_SERVER"), "/"), os.Getenv("VIBEMON_SERVER_KEY")
-	if len(args) != 1 || server == "" || key == "" {
+	key := os.Getenv("VIBEMON_SERVER_KEY")
+	if len(args) != 1 || os.Getenv("VIBEMON_SERVER") == "" || key == "" {
 		return errors.New(remoteUsage)
+	}
+	server, err := serverURL(os.Getenv("VIBEMON_SERVER"))
+	if err != nil {
+		return err
 	}
 	switch args[0] {
 	case "env":
@@ -67,7 +71,7 @@ func remoteStatus(out io.Writer, server, key string) error {
 		return err
 	}
 	request.Header.Set("Authorization", "Bearer "+key)
-	response, err := http.DefaultClient.Do(request)
+	response, err := serverClient.Do(request)
 	if err != nil {
 		return err
 	}

@@ -4,13 +4,16 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -20,23 +23,27 @@ import (
 	"github.com/mxcd/vibemon/internal/model"
 )
 
-// The handover of accounts from a Mac to a server (plan, scope 3). A refresh token may have one
-// refresher only, since Claude and ChatGPT rotate it on every refresh; so the Mac sends its accounts
-// with their credentials, their usage history and their reserves to the server in one request, and
-// forgets them once the server answered that it stored them. The whole of it runs under vault.lock
-// and, for each pooled ChatGPT login, under its home's refresh lock: nothing on the Mac refreshes a
-// handed-over login between the read and the forget. Claude Code's own login (the active account)
-// and ~/.codex are never handed over (CLAUDE.md, rules 1 to 3 and the Codex rules).
+// The handover of accounts from a Mac to a server (plan D14, review round 1). A refresh token may
+// have one refresher only, since Claude and ChatGPT rotate it on every refresh; so the Mac sends its
+// accounts with their credentials, their usage history and their reserves to the server, and forgets
+// exactly the accounts the server's receipt names as held. The Mac side runs under vault.lock (taken
+// failing closed), each pooled ChatGPT login's refresh lock and each account's turn lock: nothing on
+// the Mac refreshes or runs a handed-over login between the read and the forget. Claude Code's own
+// login and ~/.codex are never handed over, and an unreadable keychain stops the handover.
 
-// handoverVersion is the bundle's format.
-const handoverVersion = 1
+// handoverVersion is the bundle's format: 2 carries a transfer id the receipt names.
+const handoverVersion = 2
 
-// HandoverPath is the server's route a handover is sent to.
-const HandoverPath = "/api/v1/handover"
+// The server's routes a handover uses.
+const (
+	HandoverPath       = "/api/v1/handover"
+	HandoverStatusPath = "/api/v1/handover/status"
+)
 
 // handoverBundle is the wire form of a handover.
 type handoverBundle struct {
 	Version   int                `json:"version"`
+	Transfer  string             `json:"transfer"`
 	CreatedAt time.Time          `json:"createdAt"`
 	Accounts  []handoverAccount  `json:"accounts"`
 	History   []sample           `json:"history"`
@@ -46,6 +53,31 @@ type handoverBundle struct {
 type handoverAccount struct {
 	Entry     *Account        `json:"entry"`
 	CodexAuth json.RawMessage `json:"codexAuth,omitempty"`
+}
+
+// HandoverReceipt is what the server answers once its vault holds the accounts; the Mac forgets only
+// what it names as held.
+type HandoverReceipt struct {
+	Transfer string                `json:"transfer"`
+	Accounts []HandoverReceiptItem `json:"accounts"`
+	Samples  int                   `json:"samples"`
+	// The steps after the vault: they never undo it, and the Mac forgets the accounts either way.
+	OwnershipError string `json:"ownershipError,omitempty"`
+	HistoryError   string `json:"historyError,omitempty"`
+	AuditError     string `json:"auditError,omitempty"`
+}
+
+// HandoverReceiptItem is one account the server's vault holds now; Kept when it held a newer login
+// of it already and kept that one.
+type HandoverReceiptItem struct {
+	Key  string `json:"key"`
+	Held bool   `json:"held"`
+	Kept bool   `json:"kept,omitempty"`
+}
+
+// HandoverStatus answers which of the keys a caller asks about the server's vault holds.
+type HandoverStatus struct {
+	Held []string `json:"held"`
 }
 
 // ParseHandover reads a bundle as a server receives it.
@@ -59,12 +91,20 @@ func ParseHandover(raw []byte) (*model.Handover, error) {
 	if bundle.Version != handoverVersion {
 		return nil, fmt.Errorf("handover: version %d, this server reads %d", bundle.Version, handoverVersion)
 	}
-	handover := &model.Handover{Version: bundle.Version, CreatedAt: bundle.CreatedAt, History: modelSamples(bundle.History),
-		Reserves: bundle.Reserves}
+	if len(bundle.Transfer) < 16 || len(bundle.Transfer) > 64 {
+		return nil, errors.New("handover: no transfer id")
+	}
+	handover := &model.Handover{Version: bundle.Version, Transfer: bundle.Transfer, CreatedAt: bundle.CreatedAt,
+		History: modelSamples(bundle.History), Reserves: bundle.Reserves}
+	seen := map[string]bool{}
 	for _, account := range bundle.Accounts {
 		if account.Entry == nil || account.Entry.UUID == "" {
 			return nil, errors.New("handover: an account without its vault key")
 		}
+		if seen[account.Entry.UUID] {
+			return nil, fmt.Errorf("handover: %s is in the bundle twice", account.Entry.UUID)
+		}
+		seen[account.Entry.UUID] = true
 		entry, err := json.Marshal(account.Entry)
 		if err != nil {
 			return nil, err
@@ -74,50 +114,84 @@ func ParseHandover(raw []byte) (*model.Handover, error) {
 	return handover, nil
 }
 
+// ParseHandover reads a bundle as a server receives it (the package's ParseHandover, for the app's
+// Pool).
+func (s *Serve) ParseHandover(raw []byte) (*model.Handover, error) { return ParseHandover(raw) }
+
 // ImportHandover files a handover's accounts into the server's vault as they came (no refresh, no
-// call upstream), writes each ChatGPT login into its Codex home, and sets their reserves. An account
-// the vault holds already is replaced: the Mac's tokens are the live ones. It answers the keys it
-// filed; the history goes to the app's database.
-func (s *Serve) ImportHandover(handover *model.Handover) ([]string, error) {
+// call upstream) and writes each ChatGPT login into its Codex home. Under vault.lock, before anything
+// is written, authorize sees every key and whether the vault holds it; one refusal refuses the whole
+// bundle. A held login that is newer than the bundle's (a later expiry for Claude, a later
+// last_refresh for ChatGPT) is kept: a retried handover never puts back a token the server has
+// rotated since. The reserves of the bundle's accounts come along; nothing else is touched.
+func (s *Serve) ImportHandover(handover *model.Handover, authorize Admit) (*model.HandoverFiling, error) {
 	accounts := make([]*Account, 0, len(handover.Accounts))
 	for _, imported := range handover.Accounts {
 		var a Account
 		if err := json.Unmarshal(imported.Entry, &a); err != nil {
-			return nil, fmt.Errorf("handover: %w", err)
+			return nil, model.Invalid("handover: an account entry is not readable")
 		}
 		if err := checkHandedOver(&a, imported.CodexAuth); err != nil {
-			return nil, err
+			return nil, model.Invalid(err.Error())
 		}
 		accounts = append(accounts, &a)
 	}
-	for i, a := range accounts {
-		if a.kind() == kindCodex && a.APIKey == "" {
-			if err := writeCodexLogin(a.Email, handover.Accounts[i].CodexAuth); err != nil {
-				return nil, err
-			}
-		}
+	unlock, err := vaultLock(true)
+	if err != nil {
+		return nil, err
 	}
-	unlock := lockVault()
 	defer unlock()
 	v, err := loadVault()
 	if err != nil {
 		return nil, err
 	}
-	keys := make([]string, 0, len(accounts))
 	for _, a := range accounts {
-		v[a.UUID] = a
-		keys = append(keys, a.UUID)
+		if err := authorize(a.UUID, v[a.UUID] != nil); err != nil {
+			return nil, err
+		}
+	}
+	filing := &model.HandoverFiling{Transfer: handover.Transfer}
+	var codexOrder []string
+	for i, a := range accounts {
+		held := v[a.UUID]
+		kept := false
+		switch {
+		case a.kind() == kindCodex && a.APIKey == "":
+			kept = newerCodexLogin(a.Email, handover.Accounts[i].CodexAuth)
+			if !kept {
+				if err := writeCodexLogin(a.Email, handover.Accounts[i].CodexAuth); err != nil {
+					return nil, err
+				}
+			}
+			codexOrder = append(codexOrder, a.UUID)
+		case held != nil && held.OAuth.RefreshToken != "" && !held.NeedsReauth && held.OAuth.ExpiresAt > a.OAuth.ExpiresAt:
+			kept = true
+		}
+		if !kept || held == nil {
+			if held != nil && a.HeadlessToken == "" {
+				a.HeadlessToken = held.HeadlessToken // a setup-token the server had stays with the account
+			}
+			v[a.UUID] = a
+		}
+		if held == nil {
+			filing.New = append(filing.New, a.UUID)
+		}
+		filing.Accounts = append(filing.Accounts, model.HandoverFiled{Key: a.UUID, Kept: kept})
 	}
 	if err := saveVault(v); err != nil {
 		return nil, err
 	}
-	if len(handover.Reserves) > 0 {
+	reserves := map[string]float64{}
+	for _, a := range accounts {
+		if r, ok := handover.Reserves[a.UUID]; ok {
+			reserves[a.UUID] = r
+		}
+	}
+	if len(reserves) > 0 {
 		if err := updatePrefs(func(p *prefs) error {
-			for key, percent := range handover.Reserves {
-				if v[key] != nil {
-					if err := p.setReserve(v, key, percent); err != nil {
-						return err
-					}
+			for key, percent := range reserves {
+				if err := p.setReserve(v, key, percent); err != nil {
+					return err
 				}
 			}
 			return nil
@@ -125,34 +199,76 @@ func (s *Serve) ImportHandover(handover *model.Handover) ([]string, error) {
 			return nil, err
 		}
 	}
-	for _, a := range accounts {
-		if a.kind() == kindCodex {
-			appendCodexOrder(a.UUID)
-		}
+	for _, key := range codexOrder {
+		appendCodexOrder(key)
 	}
 	s.changedVault()
-	return keys, nil
+	return filing, nil
 }
 
-// checkHandedOver refuses an entry a server must not file: one without a key or kind that matches
-// it, and a ChatGPT login without its auth.json.
+// Holds answers which of the keys the server's vault holds, read from the vault itself.
+func (s *Serve) Holds(keys []string) (map[string]bool, error) {
+	v, err := loadVault()
+	if err != nil {
+		return nil, err
+	}
+	held := map[string]bool{}
+	for _, key := range keys {
+		if v[key] != nil {
+			held[key] = true
+		}
+	}
+	return held, nil
+}
+
+// checkHandedOver refuses an entry a server must not file: a key that is no account's key (the auto
+// slot), a key of another kind than its entry (an API key's prefix without a key, a Claude entry
+// under a codex: key), and a ChatGPT login without its auth.json.
 func checkHandedOver(a *Account, codexAuth []byte) error {
+	key := a.UUID
+	keyKind := strings.HasPrefix(key, "key:") || strings.HasPrefix(key, "codex:key:")
 	switch {
-	case a.kind() == kindCodex && a.APIKey == "":
-		if a.UUID != codexKey(a.Email) || codexEmailOK(a.Email) != nil {
-			return fmt.Errorf("handover: %q is no ChatGPT login's key", a.UUID)
+	case key == autoSlot || strings.ContainsAny(key, "/\\\x00") || strings.TrimSpace(key) != key:
+		return fmt.Errorf("handover: %q is no account's key", key)
+	case a.APIKey != "":
+		want := "key:" + a.Email
+		if a.kind() == kindCodex {
+			want = codexKey(want)
+		}
+		if key != want || !keyNameRE.MatchString(a.Email) {
+			return fmt.Errorf("handover: %q is no API key's vault key", key)
+		}
+	case keyKind:
+		return fmt.Errorf("handover: %q names an API key and carries none", key)
+	case a.kind() == kindCodex:
+		if key != codexKey(a.Email) || codexEmailOK(a.Email) != nil {
+			return fmt.Errorf("handover: %q is no ChatGPT login's key", key)
 		}
 		if _, err := parseCodexAuth(".", codexAuth); err != nil {
-			return fmt.Errorf("handover: the login of %s: %w", a.Email, err)
+			return fmt.Errorf("handover: the login of %s is not readable", a.Email)
 		}
-	case a.APIKey != "":
-		if !strings.HasPrefix(a.UUID, "key:") && !strings.HasPrefix(a.UUID, "codex:key:") {
-			return fmt.Errorf("handover: %q is no API key's vault key", a.UUID)
-		}
+	case strings.HasPrefix(key, "codex:"):
+		return fmt.Errorf("handover: %q is a ChatGPT key for a Claude account", key)
 	case a.OAuth.AccessToken == "" && a.HeadlessToken == "":
 		return fmt.Errorf("handover: %s carries no credential", a.Email)
 	}
 	return nil
+}
+
+// newerCodexLogin reports whether the home of email holds a login refreshed later than the bundle's:
+// then the bundle's is spent and the home's is kept.
+func newerCodexLogin(email string, incoming []byte) bool {
+	held, err := os.ReadFile(filepath.Join(codexHome(email), "auth.json"))
+	if err != nil {
+		return false
+	}
+	var heldAuth, incomingAuth struct {
+		LastRefresh time.Time `json:"last_refresh"`
+	}
+	if json.Unmarshal(held, &heldAuth) != nil || json.Unmarshal(incoming, &incomingAuth) != nil {
+		return false
+	}
+	return heldAuth.LastRefresh.After(incomingAuth.LastRefresh)
 }
 
 // writeCodexLogin puts a ChatGPT login into its home on the server, under the home's refresh lock,
@@ -177,13 +293,13 @@ func writeCodexLogin(email string, raw []byte) error {
 	return nil
 }
 
-const handoverUsage = "usage: vibemon handover --server <url> [--yes] [<email>...]   (the API key in VIBEMON_SERVER_KEY, scope write)"
+const handoverUsage = "usage: vibemon handover --server <url> [--yes] [<email>...]   (VIBEMON_SERVER_KEY: an API key, scope write)"
 
 // cmdHandover hands this Mac's accounts to a server: every account but Claude Code's login, or the
 // ones named.
 func cmdHandover(args []string) error {
 	flags := flag.NewFlagSet("handover", flag.ContinueOnError)
-	server := flags.String("server", "", "the server's URL, https://vibemon.example.com")
+	server := flags.String("server", os.Getenv("VIBEMON_SERVER"), "the server's URL, https://vibemon.example.com")
 	yes := flags.Bool("yes", false, "hand over without asking")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -192,6 +308,10 @@ func cmdHandover(args []string) error {
 	if *server == "" || key == "" {
 		return errors.New(handoverUsage)
 	}
+	base, err := serverURL(*server)
+	if err != nil {
+		return err
+	}
 	// A running menu bar app or vibemon proxy holds the auth proxy's port and its own copy of the
 	// vault, which a poll could save back over the forget.
 	if listener, err := net.Listen("tcp", proxyAddr()); err != nil {
@@ -199,7 +319,10 @@ func cmdHandover(args []string) error {
 	} else {
 		listener.Close()
 	}
-	unlock := lockVault()
+	unlock, err := vaultLock(true)
+	if err != nil {
+		return fmt.Errorf("vault.lock: %w", err)
+	}
 	defer unlock()
 	v, err := loadVault()
 	if err != nil {
@@ -214,40 +337,63 @@ func cmdHandover(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("hand over to %s, which becomes their only refresher:\n", *server)
+	fmt.Printf("hand over to %s, which becomes their only refresher:\n", base)
 	for _, account := range bundle.Accounts {
 		fmt.Printf("  %-6s %s\n", account.Entry.kind(), account.Entry.Email)
 	}
 	fmt.Printf("  and %d usage samples of them\n", len(bundle.History))
-	if !*yes && !confirmed("this Mac forgets them once the server stored them; go on? [y/N] ") {
+	if !*yes && !confirmed("this Mac forgets them once the server confirmed it holds them; go on? [y/N] ") {
 		return errors.New("nothing handed over")
 	}
-	if err := sendHandover(*server, key, bundle); err != nil {
-		return fmt.Errorf("the server did not take them, nothing was forgotten here: %w", err)
+	held, sendErr := sendHandover(base, key, bundle)
+	forgotten, forgetErr := forgetHandedOver(v, bundle, held)
+	switch {
+	case forgetErr != nil:
+		return forgetErr
+	case sendErr != nil && forgotten == 0:
+		return fmt.Errorf("the server holds none of them, nothing was forgotten here: %w", sendErr)
+	case sendErr != nil:
+		return fmt.Errorf("the server holds %d of %d accounts, which this Mac forgot; the others stay here: %w", forgotten, len(bundle.Accounts), sendErr)
 	}
-	for _, account := range bundle.Accounts {
-		a := account.Entry
-		if err := forget(v, a.UUID); err != nil {
-			return fmt.Errorf("the server stored them, but forgetting %s here failed, remove it with `vibemon remove %s`: %w", a.Email, a.Email, err)
-		}
-		if a.kind() == kindCodex && a.APIKey == "" {
-			// The home stays (deleting it is a logout), but its login can no longer be refreshed here.
-			home := codexHome(a.Email)
-			if err := os.Rename(filepath.Join(home, "auth.json"), filepath.Join(home, "auth.json.handed-over")); err != nil {
-				return fmt.Errorf("the server stored them, but %s still holds the login, delete it: %w", home, err)
-			}
-		}
-	}
-	fmt.Printf("handed over %d accounts; this Mac no longer uses or refreshes them\n", len(bundle.Accounts))
+	fmt.Printf("handed over %d accounts; this Mac no longer holds, uses or refreshes them\n", forgotten)
 	return nil
 }
 
-// handoverOf gathers the accounts (all but Claude Code's login, or the emails named), the pooled
-// ChatGPT logins' auth.json under each home's refresh lock (released by the caller), the accounts'
-// usage history and reserves.
+// forgetHandedOver forgets the accounts the server holds: the vault entry and, for a pooled ChatGPT
+// login, the home's auth.json, so no refresh token stays on the Mac (the home stays).
+func forgetHandedOver(v Vault, bundle *handoverBundle, held map[string]bool) (int, error) {
+	forgotten := 0
+	for _, account := range bundle.Accounts {
+		a := account.Entry
+		if !held[a.UUID] {
+			continue
+		}
+		if err := forget(v, a.UUID); err != nil {
+			return forgotten, fmt.Errorf("the server holds %s, but forgetting it here failed, remove it with `vibemon remove %s`: %w", a.Email, a.Email, err)
+		}
+		if a.kind() == kindCodex && a.APIKey == "" {
+			home := codexHome(a.Email)
+			if err := os.Remove(filepath.Join(home, "auth.json")); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return forgotten, fmt.Errorf("the server holds %s, but %s still holds its login, delete it: %w", a.Email, home, err)
+			}
+		}
+		forgotten++
+	}
+	return forgotten, nil
+}
+
+// handoverOf gathers the accounts (all but Claude Code's login, or the emails named) with their
+// locks (released by the caller): each account's turn lock, so no exec turn holds its login, and for
+// a pooled ChatGPT login the home's refresh lock and its auth.json; the accounts' usage history and
+// reserves. It stops when Claude Code's login cannot be read: then which account is its own is not
+// known.
 func handoverOf(v Vault, emails []string) (*handoverBundle, []func(), error) {
-	active := activeUUID(v)
-	bundle := &handoverBundle{Version: handoverVersion, CreatedAt: time.Now().UTC(), Reserves: map[string]float64{}}
+	own, err := claudeCodesOwn(v)
+	if err != nil {
+		return nil, nil, err
+	}
+	transfer := rand.Text()
+	bundle := &handoverBundle{Version: handoverVersion, Transfer: transfer, CreatedAt: time.Now().UTC(), Reserves: map[string]float64{}}
 	var releases []func()
 	p := loadPrefs()
 	keys := map[string]bool{}
@@ -255,10 +401,15 @@ func handoverOf(v Vault, emails []string) (*handoverBundle, []func(), error) {
 		if len(emails) > 0 && !slices.ContainsFunc(emails, func(e string) bool { return strings.EqualFold(e, a.Email) }) {
 			continue
 		}
-		if a.kind() == kindClaude && a.UUID == active {
+		if own[a.UUID] {
 			fmt.Printf("  kept: %s is Claude Code's own login on this Mac\n", a.Email)
 			continue
 		}
+		release, err := noTurnRuns(a.UUID)
+		if err != nil {
+			return nil, releases, fmt.Errorf("%s: %w; hand over once it ended", a.Email, err)
+		}
+		releases = append(releases, release)
 		account := handoverAccount{Entry: a}
 		if a.kind() == kindCodex && a.APIKey == "" {
 			home := codexHome(a.Email)
@@ -293,30 +444,164 @@ func handoverOf(v Vault, emails []string) (*handoverBundle, []func(), error) {
 	return bundle, releases, nil
 }
 
-// sendHandover posts the bundle and wants a 2xx: only then are the accounts the server's.
-func sendHandover(server, key string, bundle *handoverBundle) error {
+// claudeCodesOwn is the vault keys of Claude Code's login on this Mac: the account whose token the
+// keychain holds and the one ~/.claude.json names. No login at all is no error; a keychain that
+// cannot be read is one (review round 1, finding 5).
+func claudeCodesOwn(v Vault) (map[string]bool, error) {
+	own := map[string]bool{}
+	blob, err := readCCBlob()
+	switch {
+	case err != nil && (errors.Is(err, fs.ErrNotExist) || strings.Contains(err.Error(), "could not be found")):
+	case err != nil:
+		return nil, fmt.Errorf("Claude Code's login cannot be read, so which account is its own is not known; unlock the keychain and try again: %w", err)
+	default:
+		if raw, ok := blob[oauthKey]; ok {
+			var o OAuth
+			if json.Unmarshal(raw, &o) != nil {
+				return nil, errors.New("Claude Code's login is not readable JSON; nothing handed over")
+			}
+			for key, a := range v {
+				if (o.AccessToken != "" && a.OAuth.AccessToken == o.AccessToken) || (o.RefreshToken != "" && a.OAuth.RefreshToken == o.RefreshToken) {
+					own[key] = true
+				}
+			}
+		}
+	}
+	_, raw := readClaudeJSONIdentity()
+	var id struct {
+		AccountUUID string `json:"accountUuid"`
+	}
+	if json.Unmarshal(raw, &id) == nil && id.AccountUUID != "" && v[id.AccountUUID] != nil {
+		own[id.AccountUUID] = true
+	}
+	return own, nil
+}
+
+// serverURL is the server's base URL: https, or http on a loopback host only, since the bundle
+// carries every refresh token and the key every right (review round 1, finding 8).
+func serverURL(raw string) (string, error) {
+	u, err := url.Parse(strings.TrimSuffix(raw, "/"))
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return "", fmt.Errorf("%q is no server URL: https://vibemon.example.com", raw)
+	}
+	switch u.Scheme {
+	case "https":
+	case "http":
+		host := u.Hostname()
+		if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+			return "", fmt.Errorf("%s: plain http only to a loopback address; the credentials would travel in clear text", raw)
+		}
+	default:
+		return "", fmt.Errorf("%q is no server URL: https://vibemon.example.com", raw)
+	}
+	return u.Scheme + "://" + u.Host, nil
+}
+
+// serverClient follows no redirect: a 3xx is an answer, never a second place the request goes.
+var serverClient = &http.Client{
+	Timeout:       2 * time.Minute,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+// sendHandover posts the bundle and answers which keys the server holds: those its receipt names, a
+// receipt that names the transfer and every key sent. Without a receipt (a transport failure, a 5xx)
+// it asks the server which of the keys it holds; a refusal (4xx) or an answer that is no receipt
+// holds nothing.
+func sendHandover(base, key string, bundle *handoverBundle) (map[string]bool, error) {
 	raw, err := json.Marshal(bundle)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	status, answer, err := postToServer(base+HandoverPath, key, raw)
+	if err == nil && status == http.StatusOK {
+		held, receiptErr := heldBy(answer, bundle)
+		if receiptErr != nil {
+			return nil, receiptErr
+		}
+		return held, nil
+	}
+	if err == nil && status/100 != 5 {
+		return nil, fmt.Errorf("the server refused the handover: %d %s", status, strings.TrimSpace(string(answer)))
+	}
+	cause := err
+	if cause == nil {
+		cause = fmt.Errorf("%d %s", status, strings.TrimSpace(string(answer)))
+	}
+	held, statusErr := askHeld(base, key, bundle)
+	if statusErr != nil {
+		return nil, fmt.Errorf("%w, and asking what it holds failed too, keep this Mac off the network until `vibemon handover` runs again: %v", cause, statusErr)
+	}
+	return held, cause
+}
+
+// heldBy reads a receipt: the transfer must be the bundle's and every key sent must be named.
+func heldBy(answer []byte, bundle *handoverBundle) (map[string]bool, error) {
+	var receipt HandoverReceipt
+	if err := json.Unmarshal(answer, &receipt); err != nil || receipt.Transfer != bundle.Transfer {
+		return nil, errors.New("the answer is no receipt of this handover; nothing was forgotten here")
+	}
+	held := map[string]bool{}
+	for _, item := range receipt.Accounts {
+		if item.Held {
+			held[item.Key] = true
+		}
+	}
+	for _, account := range bundle.Accounts {
+		if !held[account.Entry.UUID] {
+			return nil, fmt.Errorf("the receipt does not name %s as held; nothing was forgotten here", account.Entry.Email)
+		}
+	}
+	for _, warning := range []string{receipt.OwnershipError, receipt.HistoryError, receipt.AuditError} {
+		if warning != "" {
+			fmt.Fprintln(os.Stderr, "vibemon: the server holds the accounts, but:", warning)
+		}
+	}
+	return held, nil
+}
+
+// askHeld asks the server which of the bundle's keys its vault holds.
+func askHeld(base, key string, bundle *handoverBundle) (map[string]bool, error) {
+	var keys []string
+	for _, account := range bundle.Accounts {
+		keys = append(keys, account.Entry.UUID)
+	}
+	raw, _ := json.Marshal(map[string][]string{"keys": keys})
+	status, answer, err := postToServer(base+HandoverStatusPath, key, raw)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("%d %s", status, strings.TrimSpace(string(answer)))
+	}
+	var holding HandoverStatus
+	if err := json.Unmarshal(answer, &holding); err != nil {
+		return nil, err
+	}
+	held := map[string]bool{}
+	for _, k := range holding.Held {
+		if slices.Contains(keys, k) {
+			held[k] = true
+		}
+	}
+	return held, nil
+}
+
+func postToServer(target, key string, body []byte) (int, []byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(server, "/")+HandoverPath, bytes.NewReader(raw))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return 0, nil, err
 	}
 	request.Header.Set("Authorization", "Bearer "+key)
 	request.Header.Set("Content-Type", "application/json")
-	response, err := http.DefaultClient.Do(request)
+	response, err := serverClient.Do(request)
 	if err != nil {
-		return err
+		return 0, nil, err
 	}
 	defer response.Body.Close()
-	answer, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
-	if response.StatusCode/100 != 2 {
-		return fmt.Errorf("%s: %s", response.Status, strings.TrimSpace(string(answer)))
-	}
-	return nil
+	answer, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	return response.StatusCode, answer, err
 }
 
 func confirmed(prompt string) bool {
@@ -324,7 +609,3 @@ func confirmed(prompt string) bool {
 	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
 	return strings.EqualFold(strings.TrimSpace(line), "y") || strings.EqualFold(strings.TrimSpace(line), "yes")
 }
-
-// ParseHandover reads a bundle as a server receives it (the package's ParseHandover, for the app's
-// Pool).
-func (s *Serve) ParseHandover(raw []byte) (*model.Handover, error) { return ParseHandover(raw) }

@@ -28,7 +28,8 @@ type Pool interface {
 	SetOrder(kind string, keys []string) error
 	SetReserve(key string, percent float64) error
 	ParseHandover(raw []byte) (*model.Handover, error)
-	ImportHandover(handover *model.Handover) ([]string, error)
+	ImportHandover(handover *model.Handover, authorize Admit) (*model.HandoverFiling, error)
+	Holds(keys []string) (map[string]bool, error)
 }
 
 // Admit is what the Pool asks, under vault.lock and before it writes a vault key, whether the write

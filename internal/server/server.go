@@ -59,6 +59,7 @@ func NewRouter(options *Options) (*gin.Engine, error) {
 	// Who the session is, as govengers/auth answers it: the dashboard's session module reads it.
 	router.GET("/auth/me", authenticated, gin.WrapH(auth.IdentityHandler()))
 	router.POST(controller.HandoverPath, authenticated, options.Handover.Handle)
+	router.POST(controller.HandoverStatusPath, authenticated, options.Handover.Status)
 	apiGroup := router.Group("", authenticated)
 	if err := livewireginadapter.RegisterRoutes(apiGroup, &livewireginadapter.Options{Engine: options.Engine}); err != nil {
 		return nil, err

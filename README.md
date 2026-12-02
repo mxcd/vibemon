@@ -549,10 +549,14 @@ takes the provider line `vibemon remote env` prints. The menu bar panel does not
 VIBEMON_SERVER_KEY=vmk_... vibemon handover --server https://vibemon.example.com   # a key with write
 ```
 
-Quit the menu bar app first. It sends every account but Claude Code's own login (and never
-`~/.codex`), the pooled ChatGPT logins, their usage history of the last 14 days and their reserves;
-once the server answered that it stored them, the Mac forgets them and renames each pooled home's
-`auth.json`, so nothing here refreshes them again. They belong to the key's user on the server.
+Quit the menu bar app first, and let running `vibemon exec` turns end. It sends every account but
+Claude Code's own login (and never `~/.codex`; an unreadable keychain stops it), the pooled ChatGPT
+logins, their usage history of the last 14 days and their reserves, over https only (plain http to a
+loopback address excepted) and without following a redirect. The server takes only accounts that are
+new to it or already yours (an admin may replace any), keeps a login it has refreshed since, and
+answers with a receipt; the Mac forgets exactly the accounts the receipt names and deletes each pooled
+home's `auth.json`, so no refresh token of them stays here. When the answer is lost, it asks the
+server which of them it holds. They belong to the key's user on the server.
 
 ## How it works
 

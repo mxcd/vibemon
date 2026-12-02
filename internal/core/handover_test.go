@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -39,65 +40,120 @@ func handoverVault(t *testing.T) (Vault, string) {
 	return v, home
 }
 
+func bundleKeys(bundle *handoverBundle) []string {
+	var keys []string
+	for _, account := range bundle.Accounts {
+		keys = append(keys, account.Entry.UUID)
+	}
+	return keys
+}
+
+func gather(t *testing.T, v Vault, emails []string) *handoverBundle {
+	t.Helper()
+	bundle, releases, err := handoverOf(v, emails)
+	for _, release := range releases {
+		release()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return bundle
+}
+
 // The bundle holds every account but Claude Code's own login, the pooled login's auth.json, the
 // history of the handed-over accounts and their reserves.
 func TestHandoverBundleLeavesTheLoginOut(t *testing.T) {
 	v, _ := handoverVault(t)
-	bundle, releases, err := handoverOf(v, nil)
-	for _, release := range releases {
-		release()
+	bundle := gather(t, v, nil)
+	keys := bundleKeys(bundle)
+	if len(keys) != 4 || strings.Contains(strings.Join(keys, " "), "u-a@x.io") {
+		t.Fatalf("handed over %v", keys)
 	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	var keys []string
 	for _, account := range bundle.Accounts {
-		keys = append(keys, account.Entry.UUID)
 		if account.Entry.UUID == "codex:d@x.io" && !strings.Contains(string(account.CodexAuth), `"refresh_token": "rt-1"`) {
 			t.Errorf("the pooled login's auth.json: %s", account.CodexAuth)
 		}
 	}
-	if strings.Join(keys, " ") != "u-b@x.io u-c@x.io codex:d@x.io key:k1" && len(keys) != 4 {
-		t.Fatalf("handed over %v", keys)
-	}
-	for _, key := range keys {
-		if key == "u-a@x.io" {
-			t.Fatal("Claude Code's own login is in the bundle")
-		}
-	}
-	if len(bundle.History) != 1 || bundle.History[0].Account != "u-b@x.io" {
-		t.Fatalf("history: %+v", bundle.History)
-	}
-	if bundle.Reserves["u-b@x.io"] != 30 {
-		t.Fatalf("reserves: %v", bundle.Reserves)
+	if len(bundle.History) != 1 || bundle.History[0].Account != "u-b@x.io" || bundle.Reserves["u-b@x.io"] != 30 || len(bundle.Transfer) < 16 {
+		t.Fatalf("bundle: %+v", bundle)
 	}
 }
 
-// A server files the bundle as it came: the vault entries with their tokens, the ChatGPT login in its
-// home, the reserves; a bundle of another version or with an unknown field is refused.
-func TestImportHandoverFilesTheAccounts(t *testing.T) {
-	v, _ := handoverVault(t)
-	bundle, releases, err := handoverOf(v, []string{"b@x.io", "d@x.io"})
-	for _, release := range releases {
-		release()
+type unreadableCC struct{ secretStore }
+
+func (u unreadableCC) read(service string) (string, error) {
+	if service == ccService {
+		return "", errors.New("security: SecKeychainSearchCopyNext: User interaction is not allowed.")
 	}
-	if err != nil {
+	return u.secretStore.read(service)
+}
+
+// Review round 1, finding 5, proof P7: a keychain that cannot be read stops the handover, and the
+// account ~/.claude.json names is kept even when its token is not the keychain's.
+func TestHandoverStopsWhenTheLoginCannotBeRead(t *testing.T) {
+	v, _ := handoverVault(t)
+	old := secrets
+	secrets = unreadableCC{old}
+	if _, _, err := handoverOf(v, nil); err == nil || !strings.Contains(err.Error(), "cannot be read") {
+		secrets = old
+		t.Fatalf("an unreadable keychain: %v", err)
+	}
+	secrets = old
+	if err := secrets.remove(ccService); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(claudeJSONPath(), []byte(`{"oauthAccount":{"accountUuid":"u-b@x.io"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keys := bundleKeys(gather(t, v, nil))
+	if strings.Contains(strings.Join(keys, " "), "u-b@x.io") || !strings.Contains(strings.Join(keys, " "), "u-a@x.io") {
+		t.Fatalf("with no keychain login, ~/.claude.json's account must stay: %v", keys)
+	}
+}
+
+// Finding 9: a running exec turn on an account of the bundle stops the handover.
+func TestHandoverWaitsForRunningTurns(t *testing.T) {
+	v, _ := handoverVault(t)
+	release := markTurn("codex:d@x.io")
+	_, releases, err := handoverOf(v, nil)
+	for _, r := range releases {
+		r()
+	}
+	release()
+	if !errors.Is(err, errTurnRuns) {
+		t.Fatalf("a turn in flight: %v", err)
+	}
+}
+
+func importer(t *testing.T) *Serve {
+	t.Helper()
+	sandbox(t)
+	s := &Serve{server: newServer(&serverConfig{})}
+	s.server.mon = newServerMonitor()
+	s.server.mon.stop() // the poll an import asks for would save its own copy of the vault back
+	return s
+}
+
+func admitAll(string, bool) error { return nil }
+
+// A server files the bundle as it came: the vault entries with their tokens, the ChatGPT login in its
+// home, the reserves; a bundle of another version, without a transfer or with an unknown field is
+// refused; keys that are no account's are refused.
+func TestImportHandoverFilesTheAccounts(t *testing.T) {
+	v, _ := handoverVault(t)
+	bundle := gather(t, v, []string{"b@x.io", "d@x.io"})
 	raw, _ := json.Marshal(bundle)
-	sandbox(t) // the server: another state directory, an empty vault
+	s := importer(t)
 	handover, err := ParseHandover(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Serve{server: newServer(&serverConfig{})}
-	s.server.mon = newServerMonitor()
-	keys, err := s.ImportHandover(handover)
+	filing, err := s.ImportHandover(handover, admitAll)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(keys, " ") != "u-b@x.io codex:d@x.io" {
-		t.Fatalf("filed %v", keys)
+	if len(filing.Accounts) != 2 || len(filing.New) != 2 || filing.Transfer != bundle.Transfer {
+		t.Fatalf("filing %+v", filing)
 	}
 	filed, _ := loadVault()
 	if filed["u-b@x.io"].OAuth.RefreshToken != "rt-b@x.io" || filed["codex:d@x.io"] == nil {
@@ -110,54 +166,202 @@ func TestImportHandoverFilesTheAccounts(t *testing.T) {
 		t.Fatal("the reserve did not come along")
 	}
 	for name, edit := range map[string]string{
-		"another version":  strings.Replace(string(raw), `"version":1`, `"version":2`, 1),
-		"an unknown field": strings.Replace(string(raw), `"version":1`, `"version":1,"extra":true`, 1),
+		"another version":  strings.Replace(string(raw), `"version":2`, `"version":1`, 1),
+		"an unknown field": strings.Replace(string(raw), `"version":2`, `"version":2,"extra":true`, 1),
+		"no transfer":      strings.Replace(string(raw), bundle.Transfer, "", 1),
 	} {
 		if _, err := ParseHandover([]byte(edit)); err == nil {
 			t.Errorf("%s was read", name)
 		}
 	}
+	for _, bad := range []*Account{
+		{UUID: "auto", Email: "x@x.io", OAuth: OAuth{AccessToken: "a"}},
+		{UUID: "key:k9", Email: "k9", OAuth: OAuth{AccessToken: "a"}},
+		{UUID: "codex:e@x.io", Email: "e@x.io", OAuth: OAuth{AccessToken: "a"}},
+	} {
+		entry, _ := json.Marshal(bad)
+		one, _ := json.Marshal(map[string]any{"version": 2, "transfer": "transfer-0123456789abcdef", "accounts": []map[string]any{{"entry": json.RawMessage(entry)}}})
+		handover, err := ParseHandover(one)
+		if err == nil {
+			_, err = s.ImportHandover(handover, admitAll)
+		}
+		if err == nil {
+			t.Errorf("%s was filed", bad.UUID)
+		}
+	}
 }
 
-// The Mac forgets the accounts only after the server answered 2xx, and leaves the pooled login's
-// home without a login it could refresh; a refusal forgets nothing.
-func TestHandoverForgetsOnlyAfterTheServerStoredThem(t *testing.T) {
-	for _, status := range []int{http.StatusInternalServerError, http.StatusOK} {
-		_, home := handoverVault(t)
-		free, _ := net.Listen("tcp", "127.0.0.1:0")
-		t.Setenv("VIBEMON_PROXY_ADDR", free.Addr().String())
-		free.Close()
-		var received handoverBundle
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			raw, _ := io.ReadAll(r.Body)
-			json.Unmarshal(raw, &received)
-			if r.URL.Path != HandoverPath || r.Header.Get("Authorization") != "Bearer vmk_test" {
-				w.WriteHeader(http.StatusUnauthorized)
-				return
-			}
-			w.WriteHeader(status)
-		}))
-		t.Setenv("VIBEMON_SERVER_KEY", "vmk_test")
-		err := cmdHandover([]string{"--server", server.URL, "--yes"})
-		server.Close()
-		v, _ := loadVault()
-		if status != http.StatusOK {
-			if err == nil || len(v) != 5 {
-				t.Fatalf("a refused handover: %v, vault %d", err, len(v))
-			}
-			continue
+// Finding 1: one refused key refuses the whole bundle, and nothing is written.
+func TestImportHandoverIsAllOrNothing(t *testing.T) {
+	v, _ := handoverVault(t)
+	raw, _ := json.Marshal(gather(t, v, []string{"b@x.io", "k1"}))
+	s := importer(t)
+	if err := saveVault(Vault{"key:k1": {UUID: "key:k1", Email: "k1", APIKey: "sk-ant-api03-server"}}); err != nil {
+		t.Fatal(err)
+	}
+	handover, _ := ParseHandover(raw)
+	refuse := errors.New("not yours")
+	_, err := s.ImportHandover(handover, func(key string, exists bool) error {
+		if exists {
+			return refuse
 		}
-		if err != nil {
+		return nil
+	})
+	if !errors.Is(err, refuse) {
+		t.Fatalf("a foreign key in the bundle: %v", err)
+	}
+	if filed, _ := loadVault(); len(filed) != 1 || filed["key:k1"].APIKey != "sk-ant-api03-server" {
+		t.Fatalf("a refused bundle wrote %+v", filed)
+	}
+}
+
+// Finding 3, proof P8: a retried handover keeps the login the server refreshed since.
+func TestImportHandoverKeepsANewerLogin(t *testing.T) {
+	s := importer(t)
+	entry, _ := json.Marshal(&Account{UUID: "u-b", Email: "b@x.io", OAuth: OAuth{AccessToken: "at-mac", RefreshToken: "rt-mac", ExpiresAt: 1}})
+	raw, _ := json.Marshal(map[string]any{"version": 2, "transfer": "transfer-0123456789abcdef", "accounts": []map[string]any{{"entry": json.RawMessage(entry)}}})
+	handover, err := ParseHandover(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ImportHandover(handover, admitAll); err != nil {
+		t.Fatal(err)
+	}
+	v, _ := loadVault()
+	v["u-b"].OAuth = OAuth{AccessToken: "at-server", RefreshToken: "rt-server", ExpiresAt: time.Now().Add(6 * time.Hour).UnixMilli()}
+	if err := saveVault(v); err != nil {
+		t.Fatal(err)
+	}
+	filing, err := s.ImportHandover(handover, admitAll)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := loadVault(); v["u-b"].OAuth.RefreshToken != "rt-server" || !filing.Accounts[0].Kept || len(filing.New) != 0 {
+		t.Fatalf("the retry put the spent login back: %+v, filing %+v", v["u-b"].OAuth, filing)
+	}
+}
+
+// handoverServer answers the handover route with answer and the status route with the keys held.
+func handoverServer(t *testing.T, answer func(w http.ResponseWriter, bundle handoverBundle), held []string) (*httptest.Server, *handoverBundle) {
+	t.Helper()
+	var received handoverBundle
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		if r.Header.Get("Authorization") != "Bearer vmk_test" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case HandoverPath:
+			json.Unmarshal(raw, &received)
+			answer(w, received)
+		case HandoverStatusPath:
+			json.NewEncoder(w).Encode(HandoverStatus{Held: held})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server, &received
+}
+
+func receiptFor(bundle handoverBundle, keys ...string) []byte {
+	receipt := HandoverReceipt{Transfer: bundle.Transfer}
+	for _, key := range keys {
+		receipt.Accounts = append(receipt.Accounts, HandoverReceiptItem{Key: key, Held: true})
+	}
+	raw, _ := json.Marshal(receipt)
+	return raw
+}
+
+func runHandover(t *testing.T, server string) error {
+	t.Helper()
+	free, _ := net.Listen("tcp", "127.0.0.1:0")
+	t.Setenv("VIBEMON_PROXY_ADDR", free.Addr().String())
+	free.Close()
+	t.Setenv("VIBEMON_SERVER_KEY", "vmk_test")
+	return cmdHandover([]string{"--server", server, "--yes"})
+}
+
+// Finding 3: the Mac forgets only after a receipt that names the transfer and every key sent, and
+// then leaves no refresh token of a pooled login behind; anything else forgets nothing.
+func TestHandoverForgetsOnlyWhatTheReceiptNames(t *testing.T) {
+	answers := map[string]func(w http.ResponseWriter, bundle handoverBundle){
+		"a refusal":                func(w http.ResponseWriter, _ handoverBundle) { w.WriteHeader(http.StatusForbidden) },
+		"a 200 that is no receipt": func(w http.ResponseWriter, _ handoverBundle) { w.Write([]byte(`<html>login</html>`)) },
+		"another transfer": func(w http.ResponseWriter, b handoverBundle) {
+			b.Transfer = "another-transfer-0123"
+			w.Write(receiptFor(b, "u-b@x.io", "u-c@x.io", "codex:d@x.io", "key:k1"))
+		},
+		"a receipt missing a key": func(w http.ResponseWriter, b handoverBundle) { w.Write(receiptFor(b, "u-b@x.io")) },
+		"a redirect": func(w http.ResponseWriter, _ handoverBundle) {
+			w.Header().Set("Location", "https://elsewhere.example.com/")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		},
+	}
+	for name, answer := range answers {
+		t.Run(name, func(t *testing.T) {
+			_, home := handoverVault(t)
+			server, _ := handoverServer(t, answer, nil)
+			if err := runHandover(t, server.URL); err == nil {
+				t.Fatal("handed over")
+			}
+			if v, _ := loadVault(); len(v) != 5 {
+				t.Fatalf("forgot accounts: %d left", len(v))
+			}
+			if _, err := os.Stat(filepath.Join(home, "auth.json")); err != nil {
+				t.Fatal("the pooled login is gone")
+			}
+		})
+	}
+	t.Run("a full receipt", func(t *testing.T) {
+		_, home := handoverVault(t)
+		server, received := handoverServer(t, func(w http.ResponseWriter, b handoverBundle) {
+			w.Write(receiptFor(b, "u-b@x.io", "u-c@x.io", "codex:d@x.io", "key:k1"))
+		}, nil)
+		if err := runHandover(t, server.URL); err != nil {
 			t.Fatal(err)
 		}
+		v, _ := loadVault()
 		if len(received.Accounts) != 4 || len(v) != 1 || v["u-a@x.io"] == nil {
 			t.Fatalf("after the handover: sent %d, the vault keeps %v", len(received.Accounts), v)
 		}
-		if _, err := os.Stat(filepath.Join(home, "auth.json")); !os.IsNotExist(err) {
-			t.Fatal("the pooled home still holds its login")
+		entries, _ := os.ReadDir(home)
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), "auth.json") {
+				t.Fatalf("the pooled home still holds %s", entry.Name())
+			}
 		}
-		if raw, _ := secrets.read(ccService); !strings.Contains(string(raw), "mcpOAuth") {
+		if raw, _ := secrets.read(ccService); !strings.Contains(raw, "mcpOAuth") {
 			t.Fatal("Claude Code's own credentials were touched")
 		}
+	})
+	t.Run("a 5xx after the vault held two", func(t *testing.T) {
+		handoverVault(t)
+		server, _ := handoverServer(t, func(w http.ResponseWriter, _ handoverBundle) { w.WriteHeader(http.StatusBadGateway) },
+			[]string{"u-b@x.io", "key:k1"})
+		err := runHandover(t, server.URL)
+		if err == nil || !strings.Contains(err.Error(), "holds 2 of 4") {
+			t.Fatalf("a lost answer: %v", err)
+		}
+		if v, _ := loadVault(); v["u-b@x.io"] != nil || v["key:k1"] != nil || v["u-c@x.io"] == nil {
+			t.Fatalf("after asking: %v", v)
+		}
+	})
+}
+
+// Finding 8: the bundle and the key go over https only, plain http to a loopback address excepted.
+func TestServerURLsAreHTTPSOrLoopback(t *testing.T) {
+	for raw, ok := range map[string]bool{
+		"https://vibemon.example.com": true, "https://vibemon.example.com/": true, "http://127.0.0.1:6661": true,
+		"http://localhost:8080": true, "http://vibemon.example.com": false, "http://10.0.0.5": false,
+		"https://vibemon.example.com/path": false, "ftp://x": false, "https://user:pw@vibemon.example.com": false,
+	} {
+		if _, err := serverURL(raw); (err == nil) != ok {
+			t.Errorf("serverURL(%q): %v", raw, err)
+		}
+	}
+	if serverClient.CheckRedirect == nil {
+		t.Fatal("the client follows redirects")
 	}
 }

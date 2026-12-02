@@ -199,25 +199,52 @@ func (p *fakePool) SetReserve(key string, percent float64) error {
 
 func (p *fakePool) ParseHandover(raw []byte) (*model.Handover, error) { return core.ParseHandover(raw) }
 
-func (p *fakePool) ImportHandover(handover *model.Handover) ([]string, error) {
-	var keys []string
+func (p *fakePool) ImportHandover(handover *model.Handover, authorize service.Admit) (*model.HandoverFiling, error) {
+	type entry struct {
+		UUID  string `json:"uuid"`
+		Email string `json:"email"`
+		Kind  string `json:"kind"`
+	}
+	var entries []entry
 	for _, imported := range handover.Accounts {
-		var entry struct {
-			UUID  string `json:"uuid"`
-			Email string `json:"email"`
-			Kind  string `json:"kind"`
-		}
-		if err := json.Unmarshal(imported.Entry, &entry); err != nil {
+		var e entry
+		if err := json.Unmarshal(imported.Entry, &e); err != nil {
 			return nil, err
 		}
-		kind := entry.Kind
+		entries = append(entries, e)
+	}
+	held := map[string]bool{}
+	for _, account := range p.Accounts() {
+		held[account.Key] = true
+	}
+	for _, e := range entries {
+		if err := authorize(e.UUID, held[e.UUID]); err != nil {
+			return nil, err
+		}
+	}
+	filing := &model.HandoverFiling{Transfer: handover.Transfer}
+	for _, e := range entries {
+		kind := e.Kind
 		if kind == "" {
 			kind = model.KindClaude
 		}
-		if _, err := p.add(model.PoolAccount{Key: entry.UUID, Kind: kind, Email: entry.Email, HasLogin: true}, nil); err != nil {
+		if _, err := p.add(model.PoolAccount{Key: e.UUID, Kind: kind, Email: e.Email, HasLogin: true}, nil); err != nil {
 			return nil, err
 		}
-		keys = append(keys, entry.UUID)
+		if !held[e.UUID] {
+			filing.New = append(filing.New, e.UUID)
+		}
+		filing.Accounts = append(filing.Accounts, model.HandoverFiled{Key: e.UUID})
 	}
-	return keys, nil
+	return filing, nil
+}
+
+func (p *fakePool) Holds(keys []string) (map[string]bool, error) {
+	held := map[string]bool{}
+	for _, account := range p.Accounts() {
+		if slices.Contains(keys, account.Key) {
+			held[account.Key] = true
+		}
+	}
+	return held, nil
 }
