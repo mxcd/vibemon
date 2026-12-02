@@ -297,6 +297,24 @@ var switchPick = pickOptions{Dir: "/", Kind: kindClaude, Ceiling: 100, Login: tr
 // Codex order applies, at exec's ceiling.
 var codexPick = pickOptions{Dir: "/", Kind: kindCodex, Ceiling: defaultCeiling}
 
+// serverPick is how vibemon serve ranks an account of kind for a run: either kind up to its real
+// limit.
+func serverPick(kind string) pickOptions {
+	return pickOptions{Dir: "/", Kind: kind, Ceiling: 100, Server: true}
+}
+
+// poolPick is how the pool an account of kind belongs to judges it: vibemon serve's ranking on a
+// server, otherwise the auth proxy's and auto-switch's for Claude and the Codex proxy's for Codex.
+func poolPick(kind string, server bool) pickOptions {
+	switch {
+	case server:
+		return serverPick(kind)
+	case kind == kindCodex:
+		return codexPick
+	}
+	return switchPick
+}
+
 // rank walks the priority list for dir and returns every account with its verdict, runnable ones
 // first in priority order. The first runnable entry is what exec uses. A forced --account is
 // ranked on its own, whether or not the policy lists it.

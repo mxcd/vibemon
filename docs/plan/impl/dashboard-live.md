@@ -12,9 +12,11 @@ and htmx for the forms it already uses. No npm, no build step, nothing from a CD
 Each chart (one account, one gauge) gets, besides the usage line:
 
 - **Budget**: one source of truth with the pool that account belongs to. A window's budget is
-  `budget(ceiling, reserve)` from `pace.go`, with the ceiling of the pool of the account's kind
-  (`poolCeiling`): 100 for Claude (`switchPick`, the auth proxy and auto-switch), exec's 90 for
-  Codex (`codexPick`, the Codex proxy). Fix round 1 (review MAJOR): the first build drew every chart
+  `budget(ceiling, reserve)` from `pace.go`, with the ceiling of the pool the account is in where
+  the dashboard runs (`poolPick`, the one place a pool's options are chosen): 100 for Claude
+  (`switchPick`, the auth proxy and auto-switch), exec's 90 for Codex (`codexPick`, the Codex
+  proxy), and 100 for either kind under `vibemon serve` (`serverPick`, which `runs.go` ranks with;
+  fix round 2: serve shows this dashboard, and its Codex charts said spent at 91 %). Fix round 1 (review MAJOR): the first build drew every chart
   against 100, so a Codex week at 91 % read "over schedule" where the Codex pool called it spent.
 - **The reserve** (`keep 25%`, written like every other percentage on the page): the band above
   `100 - reserve` shaded as kept back, with its line; the 80 % and 95 % severity lines are not drawn

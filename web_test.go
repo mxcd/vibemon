@@ -532,7 +532,7 @@ func TestBuildCharts(t *testing.T) {
 		}
 		return names, first
 	}
-	names, session := flat(buildCharts(m.state, samples, setOf([]string{"session", "weekly"}), r, now))
+	names, session := flat(buildCharts(m.state, samples, setOf([]string{"session", "weekly"}), r, now, false))
 	// One row per account with history, b@x.io has none and gets no row.
 	if strings.Join(names, " ") != "a@x.io/5h window a@x.io/Weekly c@x.io/Weekly" {
 		t.Fatalf("charts: %v", names)
@@ -552,7 +552,7 @@ func TestBuildCharts(t *testing.T) {
 	if session.Reserve != 0 || session.Schedule == nil || session.Pace.Label() == "" {
 		t.Errorf("without a reserve: no budget line, a schedule and a pace: %+v", session)
 	}
-	names, model := flat(buildCharts(m.state, samples, setOf([]string{"model"}), r, now))
+	names, model := flat(buildCharts(m.state, samples, setOf([]string{"model"}), r, now, false))
 	if len(names) != 1 || model.Title != "Fable" || model.Class != "critical" {
 		t.Fatalf("per-model charts: %v %+v", names, model)
 	}
@@ -569,7 +569,7 @@ func TestBuildChartsWithReserve(t *testing.T) {
 		{At: now.Add(-time.Hour), Account: "a", Gauges: map[string]float64{"Session": 40, "Weekly": 60, "Fable": 90}},
 		{At: now.Add(-time.Hour), Account: "codex:c@x.io", Gauges: map[string]float64{"Weekly": 8, "gpt-5": 30}},
 	}
-	rows := buildCharts(m.state, samples, setOf([]string{"session", "weekly", "model"}), rangeOf("24h"), now)
+	rows := buildCharts(m.state, samples, setOf([]string{"session", "weekly", "model"}), rangeOf("24h"), now, false)
 	byTitle := map[string]chart{}
 	for _, row := range rows {
 		for _, c := range row.Charts {
@@ -594,7 +594,7 @@ func TestBuildChartsWithReserve(t *testing.T) {
 	}
 	// A 5% reserve leaves no room for the label above the line; it goes under it.
 	m.state.Accounts[0].Reserve = 5
-	rows = buildCharts(m.state, samples, setOf([]string{"weekly"}), rangeOf("24h"), now)
+	rows = buildCharts(m.state, samples, setOf([]string{"weekly"}), rangeOf("24h"), now, false)
 	if c := rows[0].Charts[0]; c.KeepLabelY <= c.KeepY {
 		t.Errorf("label at %.1f, line at %.1f", c.KeepLabelY, c.KeepY)
 	}
@@ -620,9 +620,10 @@ func TestChartsJudgeLikeThePool(t *testing.T) {
 	c.Usage.Extra = nil
 	samples := []sample{{At: now.Add(-time.Hour), Account: c.UUID, Gauges: map[string]float64{"Weekly": 91}},
 		{At: now.Add(-time.Hour), Account: "a", Gauges: map[string]float64{"Weekly": 63}}}
+	server := false
 	weekly := func(email string) chart {
 		t.Helper()
-		for _, row := range buildCharts(m.state, samples, setOf([]string{"weekly"}), rangeOf("24h"), now) {
+		for _, row := range buildCharts(m.state, samples, setOf([]string{"weekly"}), rangeOf("24h"), now, server) {
 			if row.Email == email {
 				return row.Charts[0]
 			}
@@ -638,6 +639,14 @@ func TestChartsJudgeLikeThePool(t *testing.T) {
 	if got := weekly("a@x.io"); got.Stop != 0 || got.Reserve != 0 {
 		t.Errorf("a Claude account without a reserve stops at 100: no line, got %+v", got)
 	}
+	// vibemon serve ranks either kind up to its real limit: there the week at 91 % still runs.
+	server = true
+	if reason, g := spentGauge(c.Usage, "", serverPick(kindCodex).Ceiling, 0, now); g != nil {
+		t.Fatalf("serve's pool must not judge the week spent: %s", reason)
+	} else if got := weekly("c@x.io"); got.Pace.Word == "budget spent" || got.Stop != 0 {
+		t.Errorf("on a server the chart must judge as serve's pool: %+v", got)
+	}
+	server = false
 
 	// A reserve below the ceiling sets the budget: the band, no second line.
 	c.Reserve = 25
@@ -871,17 +880,17 @@ func TestChartsAreCached(t *testing.T) {
 	if err := recordHistory(map[string]Usage{"a": *m.state.Accounts[0].Usage}, now.Add(-time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	first := cachedCharts(m.state, defaultCharts, rangeOf("24h"), now)
+	first := cachedCharts(m.state, defaultCharts, rangeOf("24h"), now, false)
 	if len(first) != 1 {
 		t.Fatalf("charts: %v", first)
 	}
-	if again := cachedCharts(m.state, defaultCharts, rangeOf("24h"), now.Add(time.Minute)); &again[0] != &first[0] {
+	if again := cachedCharts(m.state, defaultCharts, rangeOf("24h"), now.Add(time.Minute), false); &again[0] != &first[0] {
 		t.Error("nothing changed, the charts must come from the cache")
 	}
 	if err := recordHistory(map[string]Usage{"b": *m.state.Accounts[1].Usage}, now.Add(-time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if rows := cachedCharts(m.state, defaultCharts, rangeOf("24h"), now); len(rows) != 2 {
+	if rows := cachedCharts(m.state, defaultCharts, rangeOf("24h"), now, false); len(rows) != 2 {
 		t.Errorf("a new sample in the history must rebuild the charts, got %d rows", len(rows))
 	}
 }

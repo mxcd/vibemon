@@ -209,7 +209,9 @@ func (s *server) ranking(kind, family string) (rankView, error) {
 		p.Order = []string{autoSlot} // V13: an order that names no Claude account reads as auto
 	}
 	view = rankView{at: s.now(), v: v}
-	view.runnable, view.skipped, _ = rank(v, p, &st, pickOptions{Dir: "/", Kind: kind, Model: family, Ceiling: 100, Server: true})
+	o := serverPick(kind)
+	o.Model = family
+	view.runnable, view.skipped, _ = rank(v, p, &st, o)
 	s.mu.Lock()
 	s.rankings[key] = view
 	s.mu.Unlock()

@@ -118,16 +118,6 @@ func (n paceNote) Label() string {
 // KeptHeight is the height of the band above the reserve's line.
 func (c chart) KeptHeight() float64 { return c.KeepY - plotY0 }
 
-// poolCeiling is the usage percent the pool of an account's kind stops at before any reserve: the
-// switch pick's for Claude (the auth proxy and auto-switch), the Codex proxy's for Codex. The chart
-// judges against the same budget, so its schedule and pace are the pool's.
-func poolCeiling(kind string) float64 {
-	if kind == kindCodex {
-		return codexPick.Ceiling
-	}
-	return switchPick.Ceiling
-}
-
 func yOf(pct float64) float64 { return plotY1 - min(max(pct, 0), 100)/100*(plotY1-plotY0) }
 
 func xOf(t, since, until time.Time) float64 {
@@ -326,7 +316,11 @@ func polyline(pts []point, since, asOf time.Time) string {
 
 // buildCharts makes one chart per account and charted gauge that has history in the range ending at
 // asOf. Samples after asOf (a CLI poll since the monitor's) wait for the next poll.
-func buildCharts(state panelState, samples []sample, charted map[string]bool, r chartRange, asOf time.Time) []chartRow {
+//
+// server says the monitor is vibemon serve's: a window is judged against the budget of the pool the
+// account is in where the charts are shown (poolPick), so the schedule, the pace and the line where
+// the pool stops are that pool's.
+func buildCharts(state panelState, samples []sample, charted map[string]bool, r chartRange, asOf time.Time, server bool) []chartRow {
 	since := asOf.Add(-r.Span)
 	series := map[string][]sample{}
 	for _, s := range samples {
@@ -366,7 +360,7 @@ func buildCharts(state panelState, samples []sample, charted map[string]bool, r 
 			// Codex's per-model limits (Extra) never gate, so no pool stops at them.
 			budgetPct := 100.0
 			if g.gating {
-				budgetPct = budget(poolCeiling(a.Kind), a.Reserve)
+				budgetPct = budget(poolPick(a.Kind, server).Ceiling, a.Reserve)
 			}
 			if g.gating && a.Reserve > 0 {
 				c.Reserve, c.KeepY = a.Reserve, yOf(100-a.Reserve)
@@ -415,10 +409,10 @@ var chartCache struct {
 	rows []chartRow
 }
 
-func cachedCharts(state panelState, charted []string, r chartRange, now time.Time) []chartRow {
+func cachedCharts(state panelState, charted []string, r chartRange, now time.Time, server bool) []chartRow {
 	asOf := chartTime(state, now)
 	accounts, _ := json.Marshal(state.Accounts)
-	key := fmt.Sprintf("%s|%d|%s|%v|", historyPath(), asOf.UnixNano(), r.ID, charted)
+	key := fmt.Sprintf("%s|%d|%s|%v|%v|", historyPath(), asOf.UnixNano(), r.ID, charted, server)
 	if info, err := os.Stat(historyPath()); err == nil {
 		key += fmt.Sprintf("%d|%d|", info.Size(), info.ModTime().UnixNano())
 	}
@@ -426,7 +420,7 @@ func cachedCharts(state panelState, charted []string, r chartRange, now time.Tim
 	chartCache.Lock()
 	defer chartCache.Unlock()
 	if chartCache.key != key {
-		chartCache.rows = buildCharts(state, readHistory(asOf.Add(-r.Span)), setOf(charted), r, asOf)
+		chartCache.rows = buildCharts(state, readHistory(asOf.Add(-r.Span)), setOf(charted), r, asOf, server)
 		chartCache.key = key
 	}
 	return chartCache.rows

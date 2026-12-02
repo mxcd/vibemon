@@ -224,7 +224,7 @@ func (m *monitor) page(now time.Time) *webPage {
 	}
 	p.ModelName = modelName(p.State)
 	if len(charts) > 0 {
-		p.Charts = cachedCharts(p.State, charts, r, now)
+		p.Charts = cachedCharts(p.State, charts, r, now, m.server)
 	}
 	p.Sessions = m.sessionsView(p.State, now)
 	return p
