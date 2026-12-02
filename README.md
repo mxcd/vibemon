@@ -547,6 +547,137 @@ vibemon remote status                        # the server's accounts you may use
 Claude Code then sends every request to the server, which keeps each session on one account. codex
 takes the provider line `vibemon remote env` prints. The menu bar panel does not follow a server yet.
 
+### Moving accounts to a server
+
+There is no command for it: a few calls of the API above and one SQL load. Claude and ChatGPT rotate
+a login's refresh token on every refresh, so a login may have one refresher at a time, and the order
+below keeps it that way: the Mac stops refreshing first, the server takes the login, the Mac forgets
+it last.
+
+You need an API key of an admin (`VIBEMON_ADMIN_EMAILS`) with scope `write`: reserves and the order
+are admin only. The accounts belong to that key's user on the server; share them from there.
+
+```sh
+export SERVER=https://vibemon.example.com KEY=vmk_...
+```
+
+**1. Stop the refreshers on the Mac.** Stop the menu bar app (with `just autostart` it is a
+LaunchAgent with KeepAlive, so quitting it is not enough) and any `vibemon proxy`, and let running
+`vibemon exec` turns on these accounts end. Then `vibemon usage` once: it refreshes every parked
+login that is about to expire, so the copy you send is live. The server refuses an expired Claude
+login (it cannot tell whose it is without spending the grant), and it refreshes one that expires
+within 5 minutes itself. Never move the account Claude Code is logged into on the Mac (`vibemon list`
+marks it with `*`): Claude Code refreshes that one itself.
+
+```sh
+launchctl bootout gui/$(id -u)/com.mxcd.vibemon
+vibemon usage
+```
+
+**2. Read each credential and add it, without printing it.** vibemon's vault is a generic password
+in the login keychain, service `vibemon-accounts`, account your macOS user name: one JSON object of
+vault key to entry, read with `security find-generic-password -s vibemon-accounts -a "$USER" -w`
+(`$VIBEMON_STATE/vault.json`, by default `~/.config/vibemon/vault.json`, on Linux). Its keys, kinds
+and emails, no secret:
+
+```sh
+security find-generic-password -s vibemon-accounts -a "$USER" -w | jq -r 'to_entries[] | [.key,
+  (.value.kind // "claude"), .value.email, (if .value.apiKey then "key" elif .value.kind == "codex" then "login"
+  elif (.value.oauth.accessToken // "") == "" then "token" elif .value.headlessToken then "login+token"
+  else "login" end)] | @tsv'
+```
+
+`credential` is always a JSON string. A Claude login is the JSON Claude Code keeps in its keychain
+item and in `.credentials.json`, `{"claudeAiOauth":{...}}`; the vault entry's `oauth` object is that
+`claudeAiOauth` object field for field. The server reads `claudeAiOauth` and nothing else: any other
+key (`mcpOAuth`) is dropped and never stored, but send only `claudeAiOauth` anyway (the credential is
+at most 64 KiB). Each call answers the account with its `id`, the server's vault key.
+
+```sh
+ID=<the vault key>
+vault() { security find-generic-password -s vibemon-accounts -a "$USER" -w; }
+add() { curl -sS --fail-with-body "$SERVER/api/v1/accounts" -H "X-API-Key: $KEY" \
+  -H 'Content-Type: application/json' --data-binary @-; }
+
+# a Claude login (id: the account's UUID, the same key as on the Mac)
+vault | jq --arg key "$ID" '{kind: "claude", method: "login",
+  credential: ({claudeAiOauth: .[$key].oauth} | tojson)}' | add
+# a claude setup-token (one beside a login: after the login, so it lands on the same account)
+vault | jq --arg key "$ID" '{kind: "claude", method: "token", email: .[$key].email,
+  credential: .[$key].headlessToken}' | add
+# an API key (key:<name> or codex:key:<name>)
+vault | jq --arg key "$ID" '{kind: (.[$key].kind // "claude"), method: "key", name: .[$key].email,
+  credential: .[$key].apiKey, budgetUsd: (.[$key].budgetUsd // 0)}' | add
+# a ChatGPT login: its home's auth.json as it is (id: codex:<email>; VIBEMON_CODEX_HOMES moves the homes)
+EMAIL=you@example.com
+jq -Rs --arg email "$EMAIL" '{kind: "codex", method: "login", email: $email, credential: .}' \
+  "$HOME/.vibemon/codex/$EMAIL/auth.json" | add
+```
+
+**3. Check that the server polls it.** A new account shows up once the poll its addition starts has
+published, a second or two; until then its reserve and its shares answer 404. Go on when it has
+numbers and no error:
+
+```sh
+curl -sS "$SERVER/api/v1/overview" -H "X-API-Key: $KEY" | jq --arg id "$ID" '.accounts[]
+  | select(.id == $id) | {email, plan, needsReauth, error, fetchedAt: .usage.fetchedAt}'
+```
+
+**4. Reserves and the order**, as `vibemon reserve` and `vibemon order [--kind codex]` show them on
+the Mac. An order replaces the whole list and names only accounts the server holds (and `auto`, for
+Claude only):
+
+```sh
+curl -sS --fail-with-body -X PUT "$SERVER/api/v1/accounts/$ID/reserve" -H "X-API-Key: $KEY" \
+  -H 'Content-Type: application/json' -d '{"percent": 30}'
+curl -sS --fail-with-body -X PUT "$SERVER/api/v1/order/claude" -H "X-API-Key: $KEY" \
+  -H 'Content-Type: application/json' -d '{"keys": ["<id>", "auto"]}'
+```
+
+**5. Forget it on the Mac**, only now: `vibemon remove [--kind claude|codex] <email>`. For a ChatGPT
+login also delete `~/.vibemon/codex/<email>/auth.json`, which `remove` keeps (a codex run in that
+home would refresh the login). Then start the app again
+(`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.mxcd.vibemon.plist`).
+
+**6. The history.** Each line of the Mac's `history.jsonl`
+(`~/Library/Application Support/vibemon/history.jsonl`, 14 days) is one row of the server's
+`usage_samples`:
+
+| `history.jsonl` | `usage_samples` |
+|---|---|
+| `account`: the vault key | `account_key`: the same key, the `id` the server answered: a Claude login's account UUID, the email in lower case for a Claude account with a setup-token only, `codex:<email>` for a ChatGPT login, `key:<name>` or `codex:key:<name>` for an API key |
+| `at`: RFC 3339 with the Mac's offset and up to nine fraction digits | `at`: the instant; PostgreSQL `timestamptz` (a cast; microseconds), SQLite UTC text `YYYY-MM-DD HH:MM:SS.fff+00:00`, compared as text, so never the RFC 3339 form |
+| `gauges`: percent by label (`Session`, `Weekly`, model names) | `gauges`: that object as JSON text |
+
+The primary key is `(account_key, at)`, so a second load adds nothing. The server deletes samples
+older than 28 days within the hour, and its charts show the load after its next poll.
+
+```sh
+jq -r --argjson keys '["<id>", "codex:you@example.com"]' 'select(.account as $a | $keys | index($a))
+  | [.account, .at, (.gauges | tojson)] | @csv' \
+  "$HOME/Library/Application Support/vibemon/history.jsonl" > mac-history.csv
+```
+
+```sql
+-- PostgreSQL, in psql
+CREATE TEMP TABLE mac_history (account_key text, at text, gauges text);
+\copy mac_history FROM 'mac-history.csv' WITH (FORMAT csv)
+INSERT INTO usage_samples (account_key, at, gauges)
+SELECT account_key, at::timestamptz, gauges FROM mac_history
+ON CONFLICT (account_key, at) DO NOTHING;
+
+-- SQLite, in sqlite3 on $VIBEMON_STATE/vibemon.db with the server stopped
+CREATE TEMP TABLE mac_history (account_key text, at text, gauges text);
+.import --csv mac-history.csv mac_history
+INSERT INTO usage_samples (account_key, at, gauges)
+SELECT account_key, strftime('%Y-%m-%d %H:%M:%f', at) || '+00:00', gauges FROM mac_history WHERE true
+ON CONFLICT (account_key, at) DO NOTHING;
+```
+
+`TestMovingAnAccountThroughTheAPI` (`cmd/vibemon`), `TestAddClaudeLoginTakesTheCredentialsJSON` and
+`TestAddCodexLoginTakesTheAuthJSON` (`internal/core`) and `TestUsageSamplesLoadedBySQL`
+(`internal/repository`) hold these calls and statements.
+
 ## How it works
 
 Usage comes from `GET https://api.anthropic.com/api/oauth/usage`, the same endpoint `/usage` renders
