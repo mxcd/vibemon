@@ -2,11 +2,18 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/mxcd/vibemon/internal/testdatabase"
 )
 
 // The calls the README's "Moving accounts to a server" makes, as curl sends them: an admin's write
@@ -53,5 +60,58 @@ func TestMovingAnAccountThroughTheAPI(t *testing.T) {
 	}
 	if reserves["codex:moved@example.com"] != 20 || reserves[added.ID] != 10 || !slices.Equal(overview.Order, []string{added.ID, "auto"}) {
 		t.Fatalf("overview: %+v", overview)
+	}
+}
+
+// Review round 4, finding 1: on PostgreSQL a burst of adds three times the pool's size never leaves
+// the pool wedged. Every add holds its mutation's connection while its claim takes one of
+// Exclusive's own; every request answers, and afterwards the API and the readiness ping do too.
+func TestABurstOfAddsLeavesThePoolUsable(t *testing.T) {
+	url := testdatabase.PostgresURL(t)
+	separator := "?"
+	if strings.Contains(url, "?") {
+		separator = "&"
+	}
+	app := startTestApplication(t, url+separator+"pool_max_conns=4")
+	bob := app.signIn(t, "bob").withKey("read", "write")
+	client := &http.Client{Timeout: 30 * time.Second}
+	send := func(method, path string, body any) (int, string) {
+		var reader io.Reader
+		if body != nil {
+			raw, _ := json.Marshal(body)
+			reader = bytes.NewReader(raw)
+		}
+		request, _ := http.NewRequest(method, app.server.URL+path, reader)
+		request.Header.Set("X-API-Key", bob.key)
+		request.Header.Set("Content-Type", "application/json")
+		response, err := client.Do(request)
+		if err != nil {
+			return 0, err.Error()
+		}
+		defer func() { _ = response.Body.Close() }()
+		answer, _ := io.ReadAll(response.Body)
+		return response.StatusCode, string(answer)
+	}
+	var wait sync.WaitGroup
+	answers := make(chan string, 12)
+	for i := range 12 {
+		wait.Go(func() {
+			status, body := send(http.MethodPost, "/api/v1/accounts", map[string]any{"kind": "claude", "method": "token",
+				"credential": "sk-ant-oat01-x", "email": fmt.Sprintf("burst%d@example.com", i)})
+			if status != http.StatusCreated && !(status == http.StatusBadRequest && strings.Contains(body, "busy")) {
+				answers <- fmt.Sprintf("%d %s", status, body)
+			}
+		})
+	}
+	wait.Wait()
+	close(answers)
+	for answer := range answers {
+		t.Errorf("an add of the burst: %s", answer)
+	}
+	if status, body := send(http.MethodGet, "/api/v1/me", nil); status != http.StatusOK {
+		t.Fatalf("GET /api/v1/me after the burst: %d %s", status, body)
+	}
+	if err := app.database.Ping(context.Background()); err != nil {
+		t.Fatalf("the readiness ping after the burst: %v", err)
 	}
 }

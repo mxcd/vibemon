@@ -15,6 +15,8 @@ var (
 	ErrConflict  = errors.New("conflict")
 	ErrInvalid   = errors.New("invalid")
 	ErrForbidden = errors.New("forbidden")
+	// ErrBusy: the server could not take the request on now; the same request may pass a moment later.
+	ErrBusy = errors.New("busy")
 )
 
 // Reason is why a request was refused, in words that are safe to show the caller: no driver text,

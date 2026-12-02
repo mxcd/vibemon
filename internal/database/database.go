@@ -21,6 +21,8 @@ import (
 	"github.com/pressly/goose/v3"
 	"github.com/pressly/goose/v3/lock"
 	_ "modernc.org/sqlite" // the SQLite driver, pure Go: Linux builds stay CGO_ENABLED=0
+
+	"github.com/mxcd/vibemon/internal/model"
 )
 
 // Dialect is the SQL the database speaks.
@@ -36,17 +38,36 @@ const (
 var migrations embed.FS
 
 // Options says which database to open: PostgreSQL at URL when it is set, else SQLite at SQLitePath.
+// ExclusiveWait is how long Exclusive waits for a connection on PostgreSQL, 0 for 10 s.
 type Options struct {
-	URL        string
-	SQLitePath string
+	URL           string
+	SQLitePath    string
+	ExclusiveWait time.Duration
 }
+
+// The connections Exclusive runs on, PostgreSQL only: a pool of their own, so a claim never waits
+// for a connection a mutation holds while that mutation waits for its claim (review round 4,
+// finding 1). Each waits for a row lock at most exclusiveLockTimeout, so nothing under vault.lock
+// waits without end.
+const (
+	exclusiveConnections   = 2
+	defaultExclusiveWait   = 10 * time.Second
+	exclusiveLockTimeout   = "5s"
+	exclusiveStatementTime = "30s"
+	// pingWait bounds readiness: a pool that hands out no connection reads as not ready at once.
+	pingWait = 3 * time.Second
+)
 
 // Database is the open database with the change feed every write reports to.
 type Database struct {
 	dialect Dialect
 	db      *sql.DB
 	pool    *pgxpool.Pool // PostgreSQL only, under db
-	feed    *ChangeFeed
+	// PostgreSQL only: Exclusive's pool (exclusiveConnections), under exclusive.
+	exclusive     *sql.DB
+	exclusivePool *pgxpool.Pool
+	exclusiveWait time.Duration
+	feed          *ChangeFeed
 }
 
 // Open opens the database the options name; it does not migrate it.
@@ -55,13 +76,25 @@ func Open(ctx context.Context, options *Options) (*Database, error) {
 		return nil, errors.New("database: Options needs a URL or a SQLitePath")
 	}
 	if options.URL != "" {
-		return openPostgres(ctx, options.URL)
+		wait := options.ExclusiveWait
+		if wait <= 0 {
+			wait = defaultExclusiveWait
+		}
+		return openPostgres(ctx, options.URL, wait)
 	}
 	return openSQLite(ctx, options.SQLitePath)
 }
 
-func openPostgres(ctx context.Context, url string) (*Database, error) {
-	pool, err := pgxpool.New(ctx, url)
+func openPostgres(ctx context.Context, url string, exclusiveWait time.Duration) (*Database, error) {
+	config, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		return nil, fmt.Errorf("database: open PostgreSQL: %w", err)
+	}
+	exclusiveConfig := config.Copy()
+	exclusiveConfig.MaxConns, exclusiveConfig.MinConns = exclusiveConnections, 0
+	exclusiveConfig.ConnConfig.RuntimeParams["lock_timeout"] = exclusiveLockTimeout
+	exclusiveConfig.ConnConfig.RuntimeParams["statement_timeout"] = exclusiveStatementTime
+	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
 		return nil, fmt.Errorf("database: open PostgreSQL: %w", err)
 	}
@@ -69,7 +102,15 @@ func openPostgres(ctx context.Context, url string) (*Database, error) {
 		pool.Close()
 		return nil, fmt.Errorf("database: reach PostgreSQL: %w", err)
 	}
-	return &Database{dialect: Postgres, db: stdlib.OpenDBFromPool(pool), pool: pool, feed: NewChangeFeed()}, nil
+	exclusivePool, err := pgxpool.NewWithConfig(ctx, exclusiveConfig)
+	if err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("database: open PostgreSQL: %w", err)
+	}
+	exclusive := stdlib.OpenDBFromPool(exclusivePool)
+	exclusive.SetMaxOpenConns(exclusiveConnections)
+	return &Database{dialect: Postgres, db: stdlib.OpenDBFromPool(pool), pool: pool, exclusive: exclusive,
+		exclusivePool: exclusivePool, exclusiveWait: exclusiveWait, feed: NewChangeFeed()}, nil
 }
 
 // openSQLite opens the file in WAL mode with every transaction BEGIN IMMEDIATE: a transaction takes
@@ -105,12 +146,21 @@ func (d *Database) Feed() *ChangeFeed { return d.feed }
 // PostgresPool is the pgx pool under a PostgreSQL database, for the session backend; nil on SQLite.
 func (d *Database) PostgresPool() *pgxpool.Pool { return d.pool }
 
-// Ping checks the database answers, for readiness.
-func (d *Database) Ping(ctx context.Context) error { return d.db.PingContext(ctx) }
+// Ping checks the database answers, for readiness: through the pool every request uses, within
+// pingWait, so a pool that hands out no connection reads as not ready.
+func (d *Database) Ping(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, pingWait)
+	defer cancel()
+	return d.db.PingContext(ctx)
+}
 
 // Close closes the database.
 func (d *Database) Close() error {
 	err := d.db.Close()
+	if d.exclusive != nil {
+		err = errors.Join(err, d.exclusive.Close())
+		d.exclusivePool.Close()
+	}
 	if d.pool != nil {
 		d.pool.Close()
 	}
@@ -175,16 +225,22 @@ type connectionKey struct{}
 // Exclusive runs operation so that every owner row it writes is seen by any other writer before that
 // writer decides anything (review round 3, finding 1): on SQLite in one transaction, the mutation's
 // own when ctx carries one (BEGIN IMMEDIATE: every other writer waits for its end); on PostgreSQL on a
-// connection of its own, outside any transaction in ctx, whose statements commit one by one, so a
-// claim is visible before the caller releases vault.lock and not only when a mutation's transaction
-// commits after it. Either way operation waits for no pool connection, and the database is reached
-// before any lock operation takes.
+// connection of Exclusive's own pool, outside any transaction in ctx, whose statements commit one by
+// one, so a claim is visible before the caller releases vault.lock and not only when a mutation's
+// transaction commits after it. Either way operation waits for no pool connection, and the database
+// is reached before any lock operation takes. On PostgreSQL the wait for that connection is bounded:
+// past it Exclusive answers model.ErrBusy and operation does not run (review round 4, finding 1).
 func (d *Database) Exclusive(ctx context.Context, operation func(ctx context.Context) error) error {
 	if d.dialect == SQLite {
 		return d.InTransaction(ctx, operation)
 	}
-	connection, err := d.db.Conn(ctx)
+	wait, cancel := context.WithTimeout(ctx, d.exclusiveWait)
+	connection, err := d.exclusive.Conn(wait)
+	cancel()
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			return fmt.Errorf("%w: no connection for a claim within %s", model.ErrBusy, d.exclusiveWait)
+		}
 		return err
 	}
 	defer func() { _ = connection.Close() }()

@@ -297,6 +297,9 @@ func responseError(err error) error {
 		return livewire.Invalid(map[string]string{"request": invalidReason(err)})
 	case errors.Is(err, model.ErrForbidden):
 		return &auth.Error{Kind: auth.ErrForbidden, Code: "forbidden", Reason: "not yours"}
+	case errors.Is(err, model.ErrBusy):
+		// livewire's closed set has no 503 for a handler: the reason says to send it again
+		return livewire.Invalid(map[string]string{"request": "the server is busy: try again in a moment"})
 	}
 	return err
 }
