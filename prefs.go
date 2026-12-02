@@ -1,13 +1,13 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 )
 
 // prefsPath is a plain file rather than a keychain item: none of this is secret, and a corrupt or
@@ -208,12 +208,13 @@ func cleanPath(p string) string {
 }
 
 // accountOrder is the priority list exec uses for dir and kind: the project's entries of that kind,
-// else the global order of that kind, else every stored account of that kind alphabetically. An
-// explicit list whose entries have all left the vault yields nothing: a policy that names accounts
-// must never widen to "anyone" behind the user's back, unless it says so with the auto slot. A list
-// that names none of the requested kind was written before that kind existed and excludes nothing,
-// so the next source down applies. usage and now place the auto slot's accounts (rankAccounts).
-func (p prefs) accountOrder(v Vault, dir, kind string, usage map[string]Usage, now time.Time) (keys []string, project *projectPolicy) {
+// else the global order of that kind, else the auto slot alone, every stored account of that kind
+// balanced. An explicit list whose entries have all left the vault yields nothing: a policy that
+// names accounts must never widen to "anyone" behind the user's back, unless it says so with the
+// auto slot. A list that names none of the requested kind was written before that kind existed and
+// excludes nothing, so the next source down applies. cands, every account of kind judged by rank,
+// place the auto slot's accounts (rankAccounts).
+func (p prefs) accountOrder(v Vault, dir, kind string, cands map[string]candidate) (keys []string, project *projectPolicy) {
 	if kind == "" {
 		kind = kindClaude
 	}
@@ -224,18 +225,24 @@ func (p prefs) accountOrder(v Vault, dir, kind string, usage map[string]Usage, n
 	}
 	src := ofKind(global, kind)
 	if project != nil {
-		if fromProject := ofKind(project.Accounts, kind); len(fromProject) > 0 {
+		fromProject := ofKind(project.Accounts, kind)
+		if kind == kindCodex {
+			// A project list is one list for both kinds, and the settings page offers its slot for the
+			// Claude accounts: a ChatGPT account is in it by name only.
+			fromProject = slices.DeleteFunc(fromProject, func(k string) bool { return k == autoSlot })
+		}
+		if len(fromProject) > 0 {
 			src = fromProject
 		}
+	}
+	if len(src) == 0 {
+		src = []string{autoSlot}
 	}
 	var every []string
 	for _, a := range v.sorted() {
 		if a.kind() == kind {
 			every = append(every, a.UUID)
 		}
-	}
-	if len(src) == 0 {
-		return every, project
 	}
 	seen := map[string]bool{}
 	var listed []string
@@ -244,25 +251,24 @@ func (p prefs) accountOrder(v Vault, dir, kind string, usage map[string]Usage, n
 			listed, seen[k] = append(listed, k), true
 		}
 	}
-	return rankAccounts(listed, every, usage, now), project
+	return rankAccounts(listed, every, cands), project
 }
 
-// autoSlot is the one entry of a Claude order that names no account. It stands for every Claude
-// account the list does not name, soonest weekly reset first: what is left of a window at its reset
-// is lost, so the account whose window closes first is drained first. A newly captured account
-// lands in it by itself. ofKind drops it from a Codex order, where it means nothing.
+// autoSlot is the one entry of an order that names no account. It stands for every account of the
+// list's kind that the list does not name, balanced by pace, and a newly added account lands in it by
+// itself. An empty order is the slot alone.
 const autoSlot = "auto"
 
 // rankAccounts expands a priority list into the accounts to try, in order. A list without the auto
 // slot is that list. With it, the accounts listed before the slot come first and those after it
 // last, as reserves, and the slot holds every one of all that the list does not name.
 //
-// The slot sorts by weekly reset, never by percentage: usage moves with every request, and a ranking
-// that moved with it would switch back and forth, each switch costing the prompt cache. So the order
-// only changes when a window resets (that account moves to the back) and, through rank, when an
-// account is benched or spent. Ties go by key; a window with no reset, or one already past (the
-// cached numbers predate the reset), sorts last, since nothing on it runs out soon.
-func rankAccounts(order, all []string, usage map[string]Usage, now time.Time) []string {
+// The slot sorts by pace (standingOf), highest first: the account furthest behind its schedule, whose
+// quota is closest to being lost at a reset, goes first, and drops back as it is used, so every
+// account ends near its budget at the reset of the window that binds it. Ties (accounts without
+// numbers, or with every window fresh) go by the sooner reset of that window, then by key. cands
+// holds every account of all.
+func rankAccounts(order, all []string, cands map[string]candidate) []string {
 	slot := slices.Index(order, autoSlot)
 	if slot < 0 {
 		return order
@@ -278,7 +284,11 @@ func rankAccounts(order, all []string, usage map[string]Usage, now time.Time) []
 		}
 	}
 	slices.SortFunc(pool, func(a, b string) int {
-		if c := weeklyReset(usage[a], now).Compare(weeklyReset(usage[b], now)); c != 0 {
+		ca, cb := cands[a], cands[b]
+		if c := cmp.Compare(cb.Pace, ca.Pace); c != 0 {
+			return c
+		}
+		if c := ca.Reset.Compare(cb.Reset); c != 0 {
 			return c
 		}
 		return strings.Compare(a, b)
@@ -286,20 +296,11 @@ func rankAccounts(order, all []string, usage map[string]Usage, now time.Time) []
 	return slices.Concat(order[:slot], pool, order[slot+1:])
 }
 
-// weeklyReset is the auto slot's sort key. The API reports a reset with sub-second jitter around the
-// full hour (03:59:59.6, 15:00:00.2), so it is rounded to the minute: a truncation would let two
-// polls of one window land on either side of a minute.
-func weeklyReset(u Usage, now time.Time) time.Time {
-	if r := u.Weekly.ResetsAt; r != nil && r.After(now) {
-		return r.Round(time.Minute)
-	}
-	return time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
-}
-
+// ofKind keeps the entries of one kind, and the auto slot, which takes the kind of the order it is in.
 func ofKind(keys []string, kind string) []string {
 	var out []string
 	for _, k := range keys {
-		if keyKind(k) == kind {
+		if k == autoSlot || keyKind(k) == kind {
 			out = append(out, k)
 		}
 	}

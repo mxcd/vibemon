@@ -69,6 +69,17 @@ then by key. Accounts named in the list keep their list position; the reserve st
 `auto` is now valid in a Codex order too (`ofKind` keeps it for both kinds). An empty order of
 either kind means `["auto"]`: every account, balanced. That replaces "alphabetical" as the default.
 
+Consequences, decided while building it:
+
+- A project list is one list for both kinds, and the settings page offers its slot for the Claude
+  accounts. Its `auto` therefore stays Claude's: a Codex run reads only the ChatGPT accounts a
+  project list names (else the global Codex order applies, as before). Reading it for Codex too
+  would widen a project that names one ChatGPT account to all of them.
+- `vibemon codex add` appends a new account only to an explicit Codex list. An empty list or one
+  holding `auto` already holds it, balanced; appending would turn the default into a one-account
+  list, or put the account after the slot as a reserve.
+- The settings page shows an empty default list as `AUTO` alone, which is what it means now.
+
 ### Staying put (Claude)
 
 Every switch of the active login costs the prompt cache of every running session, so the ranking

@@ -60,7 +60,7 @@ type panelState struct {
 	Order      []string        `json:"order"`
 	CodexOrder []string        `json:"codexOrder"`
 	Projects   []projectPolicy `json:"projects"`
-	// AutoOrder is every Claude account in the order the auto slot tries them, so the settings
+	// AutoOrder is every account, each kind in the order its auto slot tries them, so the settings
 	// page can show what the slot holds in any list it is put into.
 	AutoOrder []string `json:"autoOrder"`
 }
@@ -334,7 +334,11 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 		}
 	}
 
-	autoOrder, _ := prefs{Order: []string{autoSlot}}.accountOrder(v, "/", kindClaude, fleet.Usage, time.Now())
+	var autoOrder []string
+	for _, o := range []pickOptions{switchPick, codexPick} {
+		keys, _ := prefs{}.accountOrder(v, "/", o.Kind, judgeAll(v, saved, &fleet, o, time.Now()))
+		autoOrder = append(autoOrder, keys...)
+	}
 	m.state = panelState{Accounts: accounts, UpdatedAt: time.Now(), Order: m.order,
 		CodexOrder: m.codexOrder, Projects: m.projects, AutoOrder: autoOrder}
 	if err := saveVault(v); err != nil {

@@ -161,7 +161,7 @@ func TestRankFollowsProjectOrderAndSkipsSpent(t *testing.T) {
 func TestAccountOrderFailsClosed(t *testing.T) {
 	v := testVault()
 	p := prefs{Projects: []projectPolicy{{Path: "/p", Accounts: []string{"gone"}}}}
-	keys, proj := p.accountOrder(v, "/p", kindClaude, nil, time.Now())
+	keys, proj := p.accountOrder(v, "/p", kindClaude, nil)
 	if proj == nil || len(keys) != 0 {
 		t.Fatalf("want no keys under a stale project policy, got %v", keys)
 	}
@@ -175,13 +175,17 @@ func emails(cs []candidate) []string {
 	return out
 }
 
-func TestAccountOrderFallsBackToEveryone(t *testing.T) {
+// No policy at all is the auto slot alone: every account of the kind, balanced.
+func TestAccountOrderEmptyIsTheAutoSlot(t *testing.T) {
 	v := testVault()
-	keys, _ := prefs{}.accountOrder(v, "/x", kindClaude, nil, time.Now())
-	if len(keys) != 4 {
-		t.Fatalf("no policy at all must mean every account, got %v", keys)
+	cands := map[string]candidate{"c": {standing: standing{Pace: 3}}, "codex:y@x.io": {standing: standing{Pace: 2}}}
+	if keys, _ := (prefs{}).accountOrder(v, "/x", kindClaude, cands); strings.Join(keys, " ") != "c a b d" {
+		t.Fatalf("an empty Claude order must mean every account by pace, got %v", keys)
 	}
-	keys, _ = prefs{Order: []string{"b", "b", "a"}}.accountOrder(v, "/x", kindClaude, nil, time.Now())
+	if keys, _ := (prefs{}).accountOrder(v, "/x", kindCodex, cands); strings.Join(keys, " ") != "codex:y@x.io codex:x@x.io" {
+		t.Fatalf("an empty Codex order too, got %v", keys)
+	}
+	keys, _ := prefs{Order: []string{"b", "b", "a"}}.accountOrder(v, "/x", kindClaude, cands)
 	if len(keys) != 2 || keys[0] != "b" || keys[1] != "a" {
 		t.Fatalf("duplicates must collapse, got %v", keys)
 	}
@@ -194,13 +198,15 @@ func weekly(pct float64, reset *time.Time) Usage {
 
 func TestRankAccountsAutoSlot(t *testing.T) {
 	now := time.Date(2026, 10, 31, 18, 0, 0, 0, time.UTC)
-	at := func(h int) *time.Time { t := now.Add(time.Duration(h) * time.Hour); return &t }
-	all := []string{"a", "b", "c", "d", "e"}
-	usage := map[string]Usage{
-		"a": weekly(10, at(100)),
-		"c": weekly(90, at(30)),
-		"d": weekly(5, at(60)),
-		"e": weekly(0, nil), // window not started: nothing on it runs out
+	at := func(h int) time.Time { return now.Add(time.Duration(h) * time.Hour) }
+	all := []string{"a", "b", "c", "d", "e", "f"}
+	cands := map[string]candidate{
+		"a": {standing: standing{Pace: 0.6, Reset: at(100)}}, // ahead of its schedule
+		"b": {standing: standing{Pace: 1, Reset: farOff}},    // no numbers
+		"c": {standing: standing{Pace: 2.5, Reset: at(30)}},  // furthest behind
+		"d": {standing: standing{Pace: 1.4, Reset: at(60)}},
+		"e": {standing: standing{Pace: 1, Reset: farOff}},   // every window fresh: ties with b, by key
+		"f": {standing: standing{Pace: 1.4, Reset: at(40)}}, // ties with d, resets sooner
 	}
 	cases := []struct {
 		name  string
@@ -208,44 +214,20 @@ func TestRankAccountsAutoSlot(t *testing.T) {
 		want  string
 	}{
 		{"no auto slot: the list as it is", []string{"b", "a"}, "b a"},
-		{"auto alone: soonest weekly reset first", []string{"auto"}, "c d a b e"},
-		{"listed before auto first, after it last", []string{"b", "auto", "a"}, "b c d e a"},
-		{"reserves only", []string{"auto", "c", "a"}, "d b e c a"},
+		{"auto alone: highest pace first", []string{"auto"}, "c f d b e a"},
+		{"listed before auto first, after it last", []string{"b", "auto", "a"}, "b c f d e a"},
+		{"reserves only", []string{"auto", "c", "a"}, "f d b e c a"},
 	}
 	for _, tc := range cases {
-		if got := strings.Join(rankAccounts(tc.order, all, usage, now), " "); got != tc.want {
+		if got := strings.Join(rankAccounts(tc.order, all, cands), " "); got != tc.want {
 			t.Errorf("%s: %s, want %s", tc.name, got, tc.want)
 		}
 	}
-
-	// Utilisation alone never reorders the slot: c, near its end, stays first even once it is
-	// fuller than everything else and d is emptier than ever, and jitter in the reported reset
-	// (sub-second, around the full hour) does not swap two windows closing in the same minute.
-	jittered := now.Add(60*time.Hour - 400*time.Millisecond)
-	usage["b"] = weekly(1, at(60))
-	usage["c"], usage["d"] = weekly(99, at(30)), weekly(1, &jittered) // d closes with b, reported a hair earlier
-	if got := strings.Join(rankAccounts([]string{"auto"}, all, usage, now), " "); got != "c b d a e" {
-		t.Errorf("after usage moved: %s, want c b d a e", got)
-	}
-	usage["d"] = weekly(1, at(60))
-	if got := strings.Join(rankAccounts([]string{"auto"}, all, usage, now), " "); got != "c b d a e" {
-		t.Errorf("a reset reported 0.4 s later moved d: %s", got)
-	}
-
-	// c's window resets: a new one starts a week out and c goes to the back. Before the next poll
-	// the cached reset is simply past, which sorts it last as well.
-	usage["c"] = weekly(0, at(30+7*24))
-	if got := strings.Join(rankAccounts([]string{"auto"}, all, usage, now), " "); got != "b d a c e" {
-		t.Errorf("after c reset: %s, want b d a c e", got)
-	}
-	usage["c"] = weekly(99, at(-1))
-	if got := strings.Join(rankAccounts([]string{"auto"}, all, usage, now), " "); got != "b d a c e" {
-		t.Errorf("c's reset passed before a poll: %s, want b d a c e", got)
-	}
 }
 
-// An order that drains whatever expires first, then a shared account, then the one the Claude app
-// on the phone uses, and how a bench moves the switch pick through it and back.
+// An order that balances every account, one shared with coworkers among them under a reserve, and
+// keeps the one the Claude app on the phone uses for last; how use, a bench and the reserve move the
+// picks through it.
 func TestRankAutoSlotThroughThePicks(t *testing.T) {
 	now := time.Now()
 	soon, later, latest := now.Add(20*time.Hour), now.Add(50*time.Hour), now.Add(90*time.Hour)
@@ -257,9 +239,9 @@ func TestRankAutoSlotThroughThePicks(t *testing.T) {
 		"dead":   {UUID: "dead", Email: "dead@x.io", OAuth: OAuth{AccessToken: "l5"}, NeedsReauth: true},
 		"token":  {UUID: "token", Email: "token@x.io", HeadlessToken: "sk-ant-oat01-6"},
 	}
-	p := prefs{Order: []string{"auto", "shared", "app"}}
+	p := prefs{Order: []string{"auto", "app"}, Reserve: map[string]float64{"shared": 30}}
 	st := &fleetState{Usage: map[string]Usage{
-		"mine": weekly(40, &later), "other": weekly(70, &soon), "shared": weekly(20, &soon),
+		"mine": weekly(40, &later), "other": weekly(65, &soon), "shared": weekly(20, &soon),
 		"app": weekly(5, &latest), "dead": weekly(0, &soon), "token": weekly(0, &soon),
 	}, Bench: map[string]benchEntry{}}
 
@@ -267,36 +249,75 @@ func TestRankAutoSlotThroughThePicks(t *testing.T) {
 		run, _, _ := rank(v, p, st, o)
 		return strings.Join(emails(run), " ")
 	}
-	// The switch pick runs on logins: the one needing re-auth and the token-only one never become
-	// Claude Code's account. exec runs on tokens, so the dead login is no obstacle there.
-	if got := pick(switchPick); got != "other@x.io mine@x.io shared@x.io app@x.io" {
+	// Paces for the switch pick (budget 100, shared's 70): shared 6.0, other 2.9, mine 2.0. The one
+	// needing re-auth and the token-only one never become Claude Code's account.
+	if got := pick(switchPick); got != "shared@x.io other@x.io mine@x.io app@x.io" {
 		t.Errorf("switch pick: %s", got)
 	}
-	if got := pick(pickOptions{Dir: "/x", Ceiling: 90}); got != "other@x.io token@x.io mine@x.io shared@x.io app@x.io" {
+	// exec runs on tokens at its ceiling: the untouched token account closes with the soonest window
+	// and leads (8.4), the dead login is no obstacle there.
+	if got := pick(pickOptions{Dir: "/x", Ceiling: 90}); got != "token@x.io shared@x.io other@x.io mine@x.io app@x.io" {
 		t.Errorf("exec pick: %s", got)
 	}
 	// A 5h limit benches other until it resets; it rejoins its place in the slot afterwards.
 	st.Bench["other"] = benchEntry{Until: now.Add(2 * time.Hour), Reason: "5h limit"}
-	if got := pick(switchPick); got != "mine@x.io shared@x.io app@x.io" {
+	if got := pick(switchPick); got != "shared@x.io mine@x.io app@x.io" {
 		t.Errorf("with other benched: %s", got)
 	}
 	st.Bench["other"] = benchEntry{Until: now.Add(-time.Minute)}
-	if got := pick(switchPick); got != "other@x.io mine@x.io shared@x.io app@x.io" {
+	if got := pick(switchPick); got != "shared@x.io other@x.io mine@x.io app@x.io" {
 		t.Errorf("after the bench: %s", got)
 	}
-	// The switch pick drains an account to its limit; exec stops at its ceiling.
+	// Used up toward its limit, other drops behind mine, and the switch pick drains it to the limit.
 	st.Usage["other"] = weekly(95, &soon)
-	if got := pick(switchPick); got != "other@x.io mine@x.io shared@x.io app@x.io" {
+	if got := pick(switchPick); got != "shared@x.io mine@x.io other@x.io app@x.io" {
 		t.Errorf("switch pick at 95%%: %s", got)
 	}
 	st.Usage["other"] = weekly(100, &soon)
-	if got := pick(switchPick); got != "mine@x.io shared@x.io app@x.io" {
+	if got := pick(switchPick); got != "shared@x.io mine@x.io app@x.io" {
 		t.Errorf("switch pick at 100%%: %s", got)
+	}
+	// The coworkers use the shared account: its pool share is gone at 70%, the rest is theirs.
+	st.Usage["shared"] = weekly(70, &soon)
+	if got := pick(switchPick); got != "mine@x.io app@x.io" {
+		t.Errorf("shared at its reserve: %s", got)
 	}
 	// A project list with the slot in it works the same way for exec.
 	p.Projects = []projectPolicy{{Path: "/proj", Accounts: []string{"app", "auto"}}}
-	if got := pick(pickOptions{Dir: "/proj", Ceiling: 90}); got != "app@x.io shared@x.io token@x.io mine@x.io" {
+	if got := pick(pickOptions{Dir: "/proj", Ceiling: 90}); got != "app@x.io token@x.io mine@x.io" {
 		t.Errorf("project pick: %s", got)
+	}
+}
+
+// The Codex order has the slot too, an empty one is the slot, and a project list's slot, which the
+// settings page offers for its Claude accounts, never widens what a Codex run may use.
+func TestRankCodexAutoSlot(t *testing.T) {
+	v := testVault()
+	v["codex:z@x.io"] = &Account{UUID: "codex:z@x.io", Email: "z@x.io", Kind: kindCodex}
+	codexHomes(t, "x@x.io", "y@x.io", "z@x.io")
+	soon := time.Now().Add(24 * time.Hour)
+	st := &fleetState{Usage: map[string]Usage{
+		"codex:x@x.io": weekly(80, &soon), "codex:y@x.io": weekly(10, &soon), "codex:z@x.io": weekly(40, &soon),
+	}, Bench: map[string]benchEntry{}}
+	pick := func(p prefs, dir string) string {
+		run, _, _ := rank(v, p, st, pickOptions{Dir: dir, Kind: kindCodex, Ceiling: 90})
+		return strings.Join(emails(run), " ")
+	}
+	if got := pick(prefs{}, "/x"); got != "y@x.io z@x.io x@x.io" {
+		t.Errorf("empty Codex order: %s", got)
+	}
+	if got := pick(prefs{CodexOrder: []string{"codex:x@x.io", "auto"}}, "/x"); got != "x@x.io y@x.io z@x.io" {
+		t.Errorf("named before the slot: %s", got)
+	}
+	p := prefs{CodexOrder: []string{"auto"}, Projects: []projectPolicy{
+		{Path: "/named", Accounts: []string{"a", "auto", "codex:z@x.io"}},
+		{Path: "/claude", Accounts: []string{"a", "auto"}},
+	}}
+	if got := pick(p, "/named"); got != "z@x.io" {
+		t.Errorf("a project naming one Codex account must run on that one alone: %s", got)
+	}
+	if got := pick(p, "/claude"); got != "y@x.io z@x.io x@x.io" {
+		t.Errorf("a project naming no Codex account follows the global Codex order: %s", got)
 	}
 }
 

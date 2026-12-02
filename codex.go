@@ -463,12 +463,12 @@ func registerCodex(v Vault, home string) (*Account, Usage, error) {
 	return a, r.normalize(time.Now()), nil
 }
 
-// appendCodexOrder puts a newly registered account at the end of the Codex priority list, so the
-// order accounts were added in is the order exec fills them up in and picking works without a trip
-// to the settings window. An account already in the list keeps its place.
+// appendCodexOrder puts a newly registered account at the end of an explicit Codex priority list, so
+// the order accounts were added in is the order exec fills them up in. An empty list, or one with the
+// auto slot, holds the account already, balanced; an account already in the list keeps its place.
 func appendCodexOrder(key string) {
 	p := loadPrefs()
-	if slices.Contains(p.CodexOrder, key) {
+	if len(p.CodexOrder) == 0 || slices.Contains(p.CodexOrder, autoSlot) || slices.Contains(p.CodexOrder, key) {
 		return
 	}
 	p.CodexOrder = append(p.CodexOrder, key)

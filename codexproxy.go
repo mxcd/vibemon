@@ -52,9 +52,7 @@ func codexPool() ([]codexAccount, error) {
 		return nil, err
 	}
 	p, st := loadPrefs(), readFleet()
-	// The proxy serves every project at once, so only the global Codex order applies; "/" is a
-	// directory no project policy names.
-	o := pickOptions{Dir: "/", Kind: kindCodex, Ceiling: defaultCeiling}
+	o := codexPick
 	fresh, _, _ := rank(v, p, &st, o)
 	o.Ceiling = math.Inf(1)
 	usable, _, _ := rank(v, p, &st, o)

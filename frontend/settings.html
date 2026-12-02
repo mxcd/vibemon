@@ -76,13 +76,14 @@
 
   <h2>Default order: Claude</h2>
   <p class="hint">Used wherever no project matches. Untick to leave an account out of automatic picking.
-  Tick <b>AUTO</b> and every account the list does not name joins it, the one whose weekly window
-  resets first ahead: what a window still holds at its reset is lost. Accounts above AUTO come
-  before it, those below it are reserves. Drag a row or use the arrows to move it.</p>
+  <b>AUTO</b> holds every account the list does not name, balanced: it draws first on the account
+  furthest behind its schedule, so each one ends near its limit just before the window that binds it
+  resets (the 5 h window where there is one, else the week). Accounts above AUTO come before it,
+  those below it are reserves; an empty list is AUTO alone. Drag a row or use the arrows to move it.</p>
   <ul class="order" id="order"></ul>
 
   <h2>Default order: Codex</h2>
-  <p class="hint">The same for ChatGPT accounts: <b>vibemon exec --kind codex</b> fills them up in this order.</p>
+  <p class="hint">The same for ChatGPT accounts: <b>vibemon exec --kind codex</b> and the Codex proxy take them in this order.</p>
   <ul class="order" id="codex-order"></ul>
 
   <h2>Projects</h2>
@@ -111,23 +112,26 @@ let dirty = false;
 
 const byKey = () => Object.fromEntries(state.accounts.map(a => [a.uuid, a]));
 
-// The auto slot: one entry of a Claude list that stands for every Claude account the list does not
-// name, soonest weekly reset first (Go sends that order as state.autoOrder).
+// The auto slot: one entry of a list that stands for every account of its kind the list does not
+// name, balanced by pace (Go sends each kind's order as state.autoOrder).
 const AUTO = 'auto';
+
+const kindOf = a => a.kind || 'claude';
 
 // The rows of an ordered list, in the order they are tried: its entries, with the accounts the auto
 // slot holds right under the slot, then every account of that kind left out (unticked), so nothing
-// is invisible. A Codex list has no slot; a project list's slot holds its Claude accounts only.
+// is invisible. A project list's slot holds its Claude accounts only.
 function orderRows(list, kind) {
   const keys = byKey();
-  const of = a => kind ? (a.kind || 'claude') === kind : true;
-  const listed = list.filter(k => k === AUTO ? kind !== 'codex' : keys[k] && of(keys[k]));
+  const of = a => kind ? kindOf(a) === kind : true;
+  const listed = list.filter(k => k === AUTO || keys[k] && of(keys[k]));
   const named = new Set(listed);
-  const held = named.has(AUTO) ? (state.autoOrder || []).filter(k => keys[k] && !named.has(k)) : [];
+  const held = named.has(AUTO)
+    ? (state.autoOrder || []).filter(k => keys[k] && kindOf(keys[k]) === (kind || 'claude') && !named.has(k)) : [];
   const rows = listed.flatMap(k => k === AUTO
     ? [{ key: k, type: 'auto' }, ...held.map(h => ({ key: h, type: 'held' }))]
     : [{ key: k, type: 'entry' }]);
-  if (kind !== 'codex' && !named.has(AUTO)) rows.push({ key: AUTO, type: 'off' });
+  if (!named.has(AUTO)) rows.push({ key: AUTO, type: 'off' });
   return rows.concat(state.accounts.filter(a => of(a) && !named.has(a.uuid) && !held.includes(a.uuid))
     .map(a => ({ key: a.uuid, type: 'off' })));
 }
@@ -137,7 +141,7 @@ function renderOrderList(container, list, onChange, kind) {
   let n = 0;
   container.innerHTML = rows.some(r => r.key !== AUTO) ? rows.map(({ key, type }) => {
     const i = list.indexOf(key), a = keys[key], movable = type === 'entry' || type === 'auto';
-    const label = key === AUTO ? 'AUTO <span class="dim">(soonest reset first)</span>'
+    const label = key === AUTO ? 'AUTO <span class="dim">(balanced)</span>'
       : esc(a.email) + (a.kind === 'codex' ? ' <span class="dim">(codex)</span>' : (a.hasToken ? '' : ' <span class="dim">(no token)</span>'));
     return `<li class="${type}" data-key="${esc(key)}" ${movable ? 'draggable="true"' : ''}>
       <input type="checkbox" ${movable ? 'checked' : ''} title="${type === 'held' ? 'list it on its own, right before AUTO' : ''}">
@@ -203,10 +207,13 @@ function render() {
 
 function touch() { dirty = true; render(); }
 
+// An empty default order is the auto slot alone, and shows as that.
+const orAuto = list => list && list.length ? [...list] : [AUTO];
+
 function resetDraft() {
   draft = {
-    order: [...(state.order || [])],
-    codexOrder: [...(state.codexOrder || [])],
+    order: orAuto(state.order),
+    codexOrder: orAuto(state.codexOrder),
     projects: (state.projects || []).map(p => ({ path: p.path, accounts: [...(p.accounts || [])] })),
   };
   dirty = false;

@@ -179,10 +179,11 @@ func lockVault() func() {
 // --- picking ----------------------------------------------------------------
 
 type candidate struct {
-	Account *Account
-	Usage   *Usage
-	Reason  string    // why it was passed over, empty when runnable
-	Until   time.Time // when a passed-over account comes back, zero if unknown
+	Account  *Account
+	Usage    *Usage
+	Reason   string    // why it was passed over, empty when runnable
+	Until    time.Time // when a passed-over account comes back, zero if unknown
+	standing           // under its budget: what the auto slot orders it by
 }
 
 // kindAll asks pick for both kinds at once; rank itself always runs one kind.
@@ -207,15 +208,19 @@ type pickOptions struct {
 // the account's reserve stops it sooner.
 var switchPick = pickOptions{Dir: "/", Kind: kindClaude, Ceiling: 100, Login: true}
 
+// codexPick is how the Codex proxy chooses: it serves every project at once, so only the global
+// Codex order applies, at exec's ceiling.
+var codexPick = pickOptions{Dir: "/", Kind: kindCodex, Ceiling: defaultCeiling}
+
 // rank walks the priority list for dir and returns every account with its verdict, runnable ones
 // first in priority order. The first runnable entry is what exec uses. A forced --account is
 // ranked on its own, whether or not the policy lists it.
 func rank(v Vault, p prefs, st *fleetState, o pickOptions) (runnable, skipped []candidate, project *projectPolicy) {
-	now := time.Now()
 	if o.Kind == "" {
 		o.Kind = kindClaude
 	}
-	keys, project := p.accountOrder(v, o.Dir, o.Kind, st.Usage, now)
+	cands := judgeAll(v, p, st, o, time.Now())
+	keys, project := p.accountOrder(v, o.Dir, o.Kind, cands)
 	if o.Only != "" {
 		keys = nil
 		if a, err := findByEmail(v, o.Kind, o.Only); err == nil {
@@ -223,11 +228,28 @@ func rank(v Vault, p prefs, st *fleetState, o pickOptions) (runnable, skipped []
 		}
 	}
 	for _, key := range keys {
-		a := v[key]
+		if c := cands[key]; c.Reason == "" {
+			runnable = append(runnable, c)
+		} else {
+			skipped = append(skipped, c)
+		}
+	}
+	return runnable, skipped, project
+}
+
+// judgeAll gives every account of o.Kind its verdict and standing, by vault key. A verdict does not
+// depend on the order, and the order's auto slot depends on the standings.
+func judgeAll(v Vault, p prefs, st *fleetState, o pickOptions, now time.Time) map[string]candidate {
+	cands := map[string]candidate{}
+	for key, a := range v {
+		if a.kind() != o.Kind {
+			continue
+		}
 		c := candidate{Account: a}
 		if u, ok := st.Usage[key]; ok {
 			c.Usage = &u
 		}
+		c.standing = standingOf(c.Usage, o.Model, budget(o.Ceiling, p.reserve(key)), now)
 		switch {
 		case containsFold(o.Exclude, a.Email):
 			c.Reason = "excluded"
@@ -251,13 +273,9 @@ func rank(v Vault, p prefs, st *fleetState, o pickOptions) (runnable, skipped []
 				}
 			}
 		}
-		if c.Reason == "" {
-			runnable = append(runnable, c)
-		} else {
-			skipped = append(skipped, c)
-		}
+		cands[key] = c
 	}
-	return runnable, skipped, project
+	return cands
 }
 
 func earliestReturn(skipped []candidate) (time.Time, bool) {
