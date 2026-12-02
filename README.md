@@ -21,13 +21,16 @@ On Linux it runs headless: the same CLI, proxies, usage monitor and dashboard, w
   limit when one is in play, each with its reset countdown.
 - **Every account at once.** Parked accounts keep reporting usage in the background, so you know
   which one has room before you switch to it.
-- **One-click switching.** Sessions on the [auth proxy](#switching-running-sessions-the-auth-proxy)
-  follow on their next request; any other picks up the new account on its next start.
+- **Every session on its own account.** Each Claude Code session on the
+  [auth proxy](#switching-running-sessions-the-auth-proxy) stays on one account for as long as it
+  can, so it keeps its prompt cache, and parallel sessions spread over the accounts.
+- **One-click switching** of Claude Code's own login, which sessions off the proxy pick up on their
+  next start.
 - **Your own codex on pooled ChatGPT accounts** through the [Codex proxy](#your-own-codex-on-the-pooled-accounts-the-codex-proxy),
   moving to the next account when a limit hits, mid-session.
 - **Limits handled in flight.** When an account hits a usage limit on the auth proxy, vibemon benches
-  it and moves Claude Code to the next account in your order, and the refused request goes out again
-  on that one before the session sees it.
+  it and moves the session to another account, and the refused request goes out again on that one
+  before the session sees it.
 - **Usage balancing.** The `auto` slot draws on every account at the pace that brings each one to
   its limit just before the window that binds it resets, keeps a [reserve](#account-order-the-auto-slot-and-reserves) back on
   the accounts the phone or coworkers use, and auto-switch (optional) keeps Claude Code on the
@@ -147,10 +150,11 @@ vibemon token you@example.com   # print the account's headless token, for script
 vibemon reserve you@example.com 30   # keep 30% of every window for the phone (see Reserves)
 ```
 
-**Restart Claude Code after a switch**, unless it runs through the auth proxy below. Running
+**Restart Claude Code after a switch** when it does not run through the auth proxy below. Running
 sessions hold their token in memory and keep using the old account until they exit; `vibemon
 switch` tells you how many are running. To carry on the same conversation afterwards, `claude -c`
-continues where you left off.
+continues where you left off. A session on the auth proxy is not moved by a switch: it runs on its
+own account (below).
 
 ### Switching running sessions: the auth proxy
 
@@ -162,26 +166,47 @@ export ANTHROPIC_BASE_URL=http://127.0.0.1:6661
 claude
 ```
 
-Every request then leaves with the token of whichever account is active right now, so a switch
-reaches sessions that are already running on their next request, no restart. The proxy only reads
-the keychain, or the credentials file on Linux (cached for 5 seconds, re-read after a 401), and
-never refreshes a token; if the read
-fails, the session's own credentials go through unchanged. `/status` inside a session still shows
-the email it started with, because Claude Code reads the profile once at startup. `vibemon exec`
-strips this base URL from its children, which run under their own account on purpose.
+**Each session on one account.** Claude Code names its session on every request
+(`x-claude-code-session-id`), and the proxy keeps each session on one account:
 
-**A usage limit moves the session on.** When upstream refuses the active account with a usage
-limit (a 429 whose `anthropic-ratelimit-unified-status` is `rejected`, the 5-hour, weekly or a
-per-model window), the proxy
+1. A session's first request is assigned an account: of the accounts the
+   [order](#account-order-the-auto-slot-and-reserves) ranks usable (a captured login, not benched,
+   under its budget) whose pace is within 1.25 times the first one's, the one with the fewest
+   sessions in the last hour. Parallel sessions spread before any usage number has moved.
+2. Later requests of that session go to the same account, so it keeps its prompt cache.
+3. It leaves that account only when the account is refused for a usage limit (below), stops being
+   usable (benched, needs a login, or at its reserve's budget: the reserve is hard, so a running
+   session moves too), or the session was silent for an hour, by which time its prompt cache is gone
+   anyway; then it is assigned afresh, still favouring the account it had.
+4. A request without a session id goes out as Claude Code's own login, as before.
+
+Assignments survive a restart (`sessions.json` beside `prefs.json`, written only when one changes)
+and are forgotten a day after the session was last seen. The panel and the dashboard show how many
+sessions each account served in the last hour, and an account serving sessions is polled every 3
+minutes like the active one.
+
+Credentials: the active login's token comes from the keychain, or the credentials file on Linux
+(cached for 5 seconds, re-read after a 401), and the proxy never refreshes it; any other account's
+comes from the vault, refreshed there when it is about to expire, never written into Claude Code's
+own credentials. If the keychain read fails, the session's own credentials go through unchanged.
+`/status` inside a session still shows the email it started with, because Claude Code reads the
+profile once at startup. `vibemon exec` strips this base URL from its children, which run under their
+own account on purpose.
+
+**A usage limit moves the session on.** When upstream refuses an account with a usage limit (a
+429 whose `anthropic-ratelimit-unified-status` is `rejected`, the 5-hour, weekly or a per-model
+window), the proxy
 
 1. benches that account in `fleet.json` until the reset the response names (plus two minutes, and
    at least a minute ahead), so `exec`, `pick` and the panel see it too;
-2. switches Claude Code to the first account the [order](#account-order-the-auto-slot-and-reserves) ranks
-   usable: a captured login that does not need re-auth, not benched, not at 100% or past its reserve
-   on any window; a parked token about to expire is refreshed first;
-3. sends the refused request again on that account before the session sees anything. When that one
-   is refused too (a parked account's numbers can be 20 minutes old), it goes back to step 1, each
-   account at most once per request.
+2. when the refused account is Claude Code's own login, switches that login to the first account
+   the [order](#account-order-the-auto-slot-and-reserves) ranks usable: a captured login that does
+   not need re-auth, not benched, not at 100% or past its reserve on any window; a parked token about
+   to expire is refreshed first. A limit on any other account leaves the login alone;
+3. sends the refused request again before the session sees anything, on the account the session is
+   placed on next (or the new login, for a request without a session id); the account's other
+   sessions move on with their own next request. When that one is refused too (a parked account's
+   numbers can be 20 minutes old), it goes back to step 1, each account at most once per request.
 
 This runs whether or not auto-switch is on: a refused account is of no use until its reset. Requests
 refused together cause one switch, not a walk through every account: the first moves off the
@@ -382,11 +407,12 @@ answer 503). Only an account you switch Claude Code to by hand runs on to its re
 a reserve account yourself is what the reserve is for. Listing an account after the slot still makes
 it a last resort on top of that.
 
-**Staying put.** Every switch of the active Claude login costs each running session its prompt
-cache, so the active account stays first in the slot until another one's pace beats its own by more
-than 1.25 times with at least 2 points left on every window, and switches that only balance are at
-least 15 minutes apart ([Auto-switch](#auto-switch)). The Codex proxy keeps its account for as long
-as a conversation runs (above). `exec` and `pick` have no account in use and take the highest pace.
+**Staying put.** A session on the auth proxy keeps its account (above). A switch of the active
+Claude login costs every session off the proxy its prompt cache, so the active account stays first
+in the slot until another one's pace beats its own by more than 1.25 times with at least 2 points
+left on every window, and switches that only balance are at least 15 minutes apart
+([Auto-switch](#auto-switch)). The Codex proxy keeps its account for as long as a conversation runs
+(above). `exec` and `pick` have no account in use and take the highest pace.
 
 Settings shows the accounts the slot holds right under it, numbered in the order they are tried; the
 panel and the dashboard number each Claude account by its place in the order auto-switch and the
@@ -399,16 +425,16 @@ minutes) then moves Claude Code to the first usable account in the default order
 another one: when the active account runs out, is benched or reaches its reserve, when one listed
 ahead of it comes back, and when another account in the `auto` slot falls clearly further behind its
 schedule ([staying put](#account-order-the-auto-slot-and-reserves)). Leaving an account that cannot go on waits at
-least 5 minutes after the last switch, a switch that only balances 15; each costs running sessions
-their prompt cache. A switch you make by hand (panel, tray or `vibemon switch`) holds until that
+least 5 minutes after the last switch, a switch that only balances 15. The login matters for
+sessions off the proxy and for requests without a session id; a session on the proxy keeps its own
+account. A switch you make by hand (panel, tray or `vibemon switch`) holds until that
 account is no longer usable, listed in the order or not, up to its real limit even past a reserve;
 turning auto-switch on hands the choice back to the order. (Any switch the app did not make counts as
 one by hand, including one by a separate `vibemon proxy`, which only happens when the app's own
 proxy could not take the port.)
 
 The hard case, an account refused mid-session, does not wait for a poll: the auth proxy handles it
-on the spot, auto-switch or not. Only sessions on the auth proxy follow a switch at once; any other
-keeps its account until it restarts.
+on the spot, auto-switch or not. A session off the proxy keeps its account until it restarts.
 
 On Linux there is no tray menu: set `"autoSwitch": true` in `prefs.json` and restart the unit. The
 preferred account of earlier versions is gone: put that account first in the order instead (a
