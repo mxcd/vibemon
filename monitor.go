@@ -337,8 +337,8 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 	}
 
 	var autoOrder []string
-	for _, o := range []pickOptions{switchPick, codexPick} {
-		keys, _ := prefs{}.accountOrder(v, "/", o.Kind, judgeAll(v, saved, &fleet, o, time.Now()), "")
+	for _, pick := range []pickOptions{switchPick, codexPick} {
+		keys, _ := prefs{}.accountOrder(v, "/", pick.Kind, judgeAll(v, saved, &fleet, pick, time.Now()), "")
 		autoOrder = append(autoOrder, keys...)
 	}
 	m.state = panelState{Accounts: accounts, UpdatedAt: time.Now(), Order: saved.Order,
