@@ -291,6 +291,13 @@ check, the login re-checked on a limit, the Codex idle decision taken at the pic
 writer, the ceiling range, and the separate proxy's book read by the monitor. The balance switches of
 the login stay as built (Riker's decision).
 
+Review round 2 (APPROVE, 10 MINOR) was fixed in its own commits after round 1's: one refresh per
+burst and a backoff a success clears, the proxy's own 429 shaped as a usage refusal, the login judged
+itself for its reserve (with or without a session id, listed or not), the reserve refusal after a
+replay, the hold recorded in `fleet.json`, the flaky Codex idle test, and tests for the two
+mutations that survived. Items 8 (a stale settings draft, the vault read before the prefs lock) and
+10 (both caches dropped while the login stays torn) are in `TODO.md`.
+
 As built, the settings page's Codex `AUTO` row and the slot's hint texts landed with commit 4 (the
 page would otherwise have listed Codex accounts under the Claude slot in between), and two small
 commits follow the docs: `pick` prints the pace on skipped rows too, and a shadowed variable in the
