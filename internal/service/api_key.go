@@ -84,7 +84,7 @@ func (s *APIKeyService) Create(ctx context.Context, input CreateAPIKeyInput) (*C
 	}
 	name := strings.TrimSpace(input.Name)
 	if name == "" || len(name) > keyNameMaximum {
-		return nil, errors.Join(model.ErrInvalid, errors.New("a key's name has 1 to 100 characters"))
+		return nil, model.Invalid("a key's name has 1 to 100 characters")
 	}
 	scopes, err := model.NormalizeScopes(input.Scopes)
 	if err != nil {
@@ -92,7 +92,7 @@ func (s *APIKeyService) Create(ctx context.Context, input CreateAPIKeyInput) (*C
 	}
 	now := s.now()
 	if input.ExpiresAt != nil && !input.ExpiresAt.After(now) {
-		return nil, errors.Join(model.ErrInvalid, errors.New("a key's expiry lies ahead"))
+		return nil, model.Invalid("a key's expiry lies ahead")
 	}
 	id, secret := make([]byte, keyIDBytes), make([]byte, keySecretBytes)
 	rand.Read(id)

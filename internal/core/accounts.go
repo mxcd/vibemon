@@ -386,6 +386,25 @@ func findByEmail(v Vault, kind, email string) (*Account, error) {
 // addHeadlessToken stores a setup-token on the account matching email, creating a token-only entry
 // keyed by the email when no captured login exists yet.
 func addHeadlessToken(v Vault, email, token string) (*Account, error) {
+	return addHeadlessTokenAs(v, email, token, nil)
+}
+
+// Admit decides, under vault.lock and before anything is written, whether a write to the vault key
+// may go ahead: exists says whether the vault holds it. vibemon serve's dashboard passes one that
+// lets only an account's owner or an admin replace it and claims a new key for the user in the same
+// step (review round 1, finding 2); nil admits every write, as the CLI does.
+type Admit = func(key string, exists bool) error
+
+func admit(check Admit, key string, exists bool) error {
+	if check == nil {
+		return nil
+	}
+	return check(key, exists)
+}
+
+// addHeadlessTokenAs is addHeadlessToken with the admission of the key it writes; the caller holds
+// vault.lock.
+func addHeadlessTokenAs(v Vault, email, token string, check Admit) (*Account, error) {
 	token = strings.TrimSpace(token)
 	if !strings.HasPrefix(token, "sk-ant-oat") {
 		return nil, fmt.Errorf("that does not look like a `claude setup-token` token (expected sk-ant-oat…)")
@@ -397,8 +416,13 @@ func addHeadlessToken(v Vault, email, token string) (*Account, error) {
 	a, err := findByEmail(v, kindClaude, email)
 	if err != nil {
 		key := strings.ToLower(email)
+		if err := admit(check, key, v[key] != nil); err != nil {
+			return nil, err
+		}
 		a = &Account{UUID: key, Email: email, Label: email, CapturedAt: time.Now()}
 		v[key] = a
+	} else if err := admit(check, a.UUID, true); err != nil {
+		return nil, err
 	}
 	a.HeadlessToken = token
 	// A fresh token lifts any "token rejected" bench the old one earned.
@@ -413,6 +437,11 @@ var keyNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
 // the old key earned. budget is US dollars per UTC month, 0 for no ceiling, negative to keep the
 // stored one.
 func addKey(v Vault, kind, name, key string, budget float64) (*Account, error) {
+	return addKeyAs(v, kind, name, key, budget, nil)
+}
+
+// addKeyAs is addKey with the admission of the key it writes; the caller holds vault.lock.
+func addKeyAs(v Vault, kind, name, key string, budget float64, check Admit) (*Account, error) {
 	key = strings.TrimSpace(key)
 	if strings.IndexFunc(key, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
 		return nil, fmt.Errorf("a key is one line without spaces")
@@ -442,6 +471,9 @@ func addKey(v Vault, kind, name, key string, budget float64) (*Account, error) {
 		return nil, fmt.Errorf("unknown --kind %q: claude or codex", kind)
 	}
 	a, ok := v[vaultKey]
+	if err := admit(check, vaultKey, ok); err != nil {
+		return nil, err
+	}
 	if !ok {
 		a = &Account{UUID: vaultKey, Email: name, Label: name, Kind: kind, CapturedAt: time.Now()}
 		v[vaultKey] = a
@@ -475,6 +507,13 @@ func capture() (*Account, error) {
 // about to expire is refreshed once before it is filed. userID and oauthAccount stay empty: a server
 // never switches Claude Code. A new login lifts the "login rejected" bench the old one earned.
 func captureFrom(raw []byte) (*Account, error) {
+	return captureFromAs(raw, nil)
+}
+
+// captureFromAs is captureFrom with the admission of the account it files. With a check the login
+// must not have expired: the account is known only once the profile answered, and a refresh before
+// that would spend the grant whether or not the write is admitted.
+func captureFromAs(raw []byte, check Admit) (*Account, error) {
 	blob := map[string]json.RawMessage{}
 	if err := json.Unmarshal(raw, &blob); err != nil {
 		return nil, fmt.Errorf("not a .credentials.json: %w", err)
@@ -486,6 +525,9 @@ func captureFrom(raw []byte) (*Account, error) {
 	// Claude Code's own login on this machine: a second holder of its grant would end it (rule 3).
 	if cc, err := ccOAuth(); err == nil && (cc.RefreshToken == o.RefreshToken || cc.AccessToken == o.AccessToken) {
 		return nil, errors.New("that is Claude Code's own login on this machine: log in again in a throwaway CLAUDE_CONFIG_DIR and pipe that one in")
+	}
+	if check != nil && o.expired() {
+		return nil, errors.New("that login has expired: log in again and paste the fresh .credentials.json")
 	}
 	unlock := lockVault()
 	defer unlock()
@@ -506,6 +548,9 @@ func captureFrom(raw []byte) (*Account, error) {
 		// A dead login in the vault is replaced by anything that works.
 		if held := v[p.Account.UUID]; held != nil && !held.NeedsReauth && held.OAuth.ExpiresAt > o.ExpiresAt {
 			return nil, fmt.Errorf("%w: the vault holds a newer login of %s; nothing was filed", errSuperseded, held.Email)
+		}
+		if err := admit(check, p.Account.UUID, v[p.Account.UUID] != nil); err != nil {
+			return nil, err
 		}
 	}
 	incoming, refreshed := o.RefreshToken, false

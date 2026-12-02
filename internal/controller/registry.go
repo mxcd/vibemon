@@ -301,16 +301,12 @@ func responseError(err error) error {
 	return err
 }
 
-// invalidReason is what the domain said besides ErrInvalid: its own words, which name no secret
-// (the vault's errors never quote a credential).
+// invalidReason is the Reason an ErrInvalid carries, words safe to show; anything else (a driver's
+// constraint text) stays on the server (review round 1, finding 21).
 func invalidReason(err error) string {
-	var joined interface{ Unwrap() []error }
-	if errors.As(err, &joined) {
-		for _, part := range joined.Unwrap() {
-			if part != model.ErrInvalid {
-				return part.Error()
-			}
-		}
+	var reason model.Reason
+	if errors.As(err, &reason) {
+		return string(reason)
 	}
-	return "invalid"
+	return "the request is not valid"
 }

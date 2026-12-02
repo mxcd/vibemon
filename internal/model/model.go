@@ -17,6 +17,15 @@ var (
 	ErrForbidden = errors.New("forbidden")
 )
 
+// Reason is why a request was refused, in words that are safe to show the caller: no driver text,
+// no secret. The controller shows only a Reason, never another error's text (review round 1).
+type Reason string
+
+func (r Reason) Error() string { return string(r) }
+
+// Invalid is ErrInvalid with the reason the caller is told.
+func Invalid(reason string) error { return errors.Join(ErrInvalid, Reason(reason)) }
+
 // Role is what a user may do beyond their own accounts and keys.
 type Role string
 
@@ -68,11 +77,11 @@ func NormalizeScopes(scopes []Scope) ([]Scope, error) {
 	}
 	for _, scope := range scopes {
 		if !slices.Contains(AllScopes, scope) {
-			return nil, errors.Join(ErrInvalid, errors.New("unknown scope "+string(scope)))
+			return nil, Invalid("unknown scope " + string(scope))
 		}
 	}
 	if len(normalized) == 0 {
-		return nil, errors.Join(ErrInvalid, errors.New("a key needs at least one scope"))
+		return nil, Invalid("a key needs at least one scope")
 	}
 	return normalized, nil
 }

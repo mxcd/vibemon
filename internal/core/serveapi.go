@@ -170,27 +170,59 @@ func (s *Serve) Runs() []model.PoolRun {
 // Refresh polls every account now, in the background.
 func (s *Serve) Refresh() { go s.server.mon.poll(true) }
 
+// The account operations of the dashboard run the CLI's functions with an admission: check runs
+// under vault.lock before anything is written (Admit). A refusal of the check comes back as it is,
+// any other failure as model.Invalid with core's own words: the credential was not one vibemon takes
+// (core's messages never quote a credential).
+
+// checked wraps check so its own refusal can be told apart from core's.
+func checked(check Admit) (Admit, *error) {
+	var own error
+	return func(key string, exists bool) error {
+		if err := check(key, exists); err != nil {
+			own = err
+			return err
+		}
+		return nil
+	}, &own
+}
+
+func refusalOf(err error, own *error) error {
+	if err == nil {
+		return nil
+	}
+	if *own != nil && errors.Is(err, *own) {
+		return err
+	}
+	return model.Invalid(err.Error())
+}
+
 // AddClaudeLogin stores the login of a .credentials.json, as capture --stdin does.
-func (s *Serve) AddClaudeLogin(raw []byte) (string, error) {
-	a, err := captureFrom(raw)
+func (s *Serve) AddClaudeLogin(raw []byte, check Admit) (string, error) {
+	admitted, own := checked(check)
+	a, err := captureFromAs(raw, admitted)
 	if err != nil {
-		return "", err
+		return "", refusalOf(err, own)
 	}
 	s.changedVault()
 	return a.UUID, nil
 }
 
 // AddClaudeToken stores a claude setup-token for the email, as add-token does.
-func (s *Serve) AddClaudeToken(email, token string) (string, error) {
-	unlock := lockVault()
+func (s *Serve) AddClaudeToken(email, token string, check Admit) (string, error) {
+	unlock, err := vaultLock(true)
+	if err != nil {
+		return "", err
+	}
 	defer unlock()
 	v, err := loadVault()
 	if err != nil {
 		return "", err
 	}
-	a, err := addHeadlessToken(v, email, strings.TrimSpace(token))
+	admitted, own := checked(check)
+	a, err := addHeadlessTokenAs(v, email, strings.TrimSpace(token), admitted)
 	if err != nil {
-		return "", err
+		return "", refusalOf(err, own)
 	}
 	s.changedVault()
 	return a.UUID, nil
@@ -198,19 +230,23 @@ func (s *Serve) AddClaudeToken(email, token string) (string, error) {
 
 // AddAPIKey stores an API key as an account of its own, as add-key does; a negative budget keeps the
 // stored one.
-func (s *Serve) AddAPIKey(kind, name, key string, budget float64) (string, error) {
+func (s *Serve) AddAPIKey(kind, name, key string, budget float64, check Admit) (string, error) {
 	if kind != kindClaude && kind != kindCodex {
-		return "", fmt.Errorf("unknown kind %q: claude or codex", kind)
+		return "", model.Invalid(fmt.Sprintf("unknown kind %q: claude or codex", kind))
 	}
-	unlock := lockVault()
+	unlock, err := vaultLock(true)
+	if err != nil {
+		return "", err
+	}
 	defer unlock()
 	v, err := loadVault()
 	if err != nil {
 		return "", err
 	}
-	a, err := addKey(v, kind, name, key, budget)
+	admitted, own := checked(check)
+	a, err := addKeyAs(v, kind, name, key, budget, admitted)
 	if err != nil {
-		return "", err
+		return "", refusalOf(err, own)
 	}
 	s.changedVault()
 	return a.UUID, nil
@@ -218,10 +254,11 @@ func (s *Serve) AddAPIKey(kind, name, key string, budget float64) (string, error
 
 // AddCodexLogin stores the ChatGPT login of an auth.json, as codex add --auth-stdin does; email, when
 // set, must be the login's.
-func (s *Serve) AddCodexLogin(raw []byte, email string) (string, error) {
-	home, err := adoptCodexAuth(raw, email)
+func (s *Serve) AddCodexLogin(raw []byte, email string, check Admit) (string, error) {
+	admitted, own := checked(check)
+	home, err := adoptCodexAuthAs(raw, email, admitted)
 	if err != nil {
-		return "", err
+		return "", refusalOf(err, own)
 	}
 	s.changedVault()
 	return codexKey(codexEmailOfHome(home)), nil

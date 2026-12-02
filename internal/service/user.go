@@ -148,7 +148,7 @@ func (s *UserService) List(ctx context.Context) ([]model.User, error) {
 func (s *UserService) SetRole(ctx context.Context, id string, role model.Role) (*model.User, error) {
 	return s.change(ctx, id, func(ctx context.Context, user *model.User) error {
 		if !role.Valid() {
-			return errors.Join(model.ErrInvalid, errors.New("unknown role"))
+			return model.Invalid("unknown role")
 		}
 		if user.Role == model.RoleAdmin && role != model.RoleAdmin && user.Active {
 			if err := s.notLastAdmin(ctx); err != nil {
@@ -163,7 +163,7 @@ func (s *UserService) SetRole(ctx context.Context, id string, role model.Role) (
 func (s *UserService) SetActive(ctx context.Context, id string, active bool) (*model.User, error) {
 	return s.change(ctx, id, func(ctx context.Context, user *model.User) error {
 		if who, _ := acting(ctx); who.UserID == id && !active {
-			return errors.Join(model.ErrInvalid, errors.New("an admin cannot deactivate themselves"))
+			return model.Invalid("an admin cannot deactivate themselves")
 		}
 		if !active && user.Role == model.RoleAdmin && user.Active {
 			if err := s.notLastAdmin(ctx); err != nil {

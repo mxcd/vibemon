@@ -11,6 +11,7 @@ import (
 
 	"github.com/mxcd/vibemon/internal/core"
 	"github.com/mxcd/vibemon/internal/model"
+	"github.com/mxcd/vibemon/internal/service"
 )
 
 // fakePool stands in for core's engine: accounts and runs in memory, the operations recorded. It
@@ -91,49 +92,66 @@ func (p *fakePool) Refresh() {
 	p.mutex.Unlock()
 }
 
-func (p *fakePool) add(account model.PoolAccount) (string, error) {
+// add files the account after admit allowed it, as core does under vault.lock.
+func (p *fakePool) add(account model.PoolAccount, admit service.Admit) (string, error) {
 	p.mutex.Lock()
 	defer p.changed()
 	defer p.mutex.Unlock()
-	for i, held := range p.accounts {
-		if held.Key == account.Key {
-			p.accounts[i] = account
-			return account.Key, nil
+	index := slices.IndexFunc(p.accounts, func(held model.PoolAccount) bool { return held.Key == account.Key })
+	if admit != nil {
+		if err := admit(account.Key, index >= 0); err != nil {
+			return "", err
 		}
+	}
+	if index >= 0 {
+		p.accounts[index] = account
+		return account.Key, nil
 	}
 	p.accounts = append(p.accounts, account)
 	return account.Key, nil
 }
 
-func (p *fakePool) AddClaudeLogin(raw []byte) (string, error) {
+// keyOfEmail is the key of the Claude account with the email, or a new one: core's findByEmail.
+func (p *fakePool) keyOfEmail(email string, fresh string) string {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	for _, held := range p.accounts {
+		if held.Kind == model.KindClaude && strings.EqualFold(held.Email, email) {
+			return held.Key
+		}
+	}
+	return fresh
+}
+
+func (p *fakePool) AddClaudeLogin(raw []byte, admit service.Admit) (string, error) {
 	if strings.Contains(string(raw), "bad") {
-		return "", errors.New("the login was refused: log in again")
+		return "", model.Invalid("the login was refused: log in again")
 	}
 	key := fmt.Sprintf("22222222-2222-4222-8222-%012d", len(raw))
-	return p.add(model.PoolAccount{Key: key, Kind: model.KindClaude, Email: "login@example.com", HasLogin: true})
+	return p.add(model.PoolAccount{Key: key, Kind: model.KindClaude, Email: "login@example.com", HasLogin: true}, admit)
 }
 
-func (p *fakePool) AddClaudeToken(email, token string) (string, error) {
+func (p *fakePool) AddClaudeToken(email, token string, admit service.Admit) (string, error) {
 	if !strings.Contains(email, "@") || token == "bad" {
-		return "", errors.New("an email and a setup-token are needed")
+		return "", model.Invalid("that does not look like a `claude setup-token` token (expected sk-ant-oat…)")
 	}
-	return p.add(model.PoolAccount{Key: "33333333-3333-4333-8333-" + fmt.Sprintf("%012d", len(email)), Kind: model.KindClaude,
-		Email: email, HasToken: true})
+	key := p.keyOfEmail(email, strings.ToLower(email))
+	return p.add(model.PoolAccount{Key: key, Kind: model.KindClaude, Email: email, HasToken: true}, admit)
 }
 
-func (p *fakePool) AddAPIKey(kind, name, key string, budget float64) (string, error) {
+func (p *fakePool) AddAPIKey(kind, name, key string, budget float64, admit service.Admit) (string, error) {
 	vaultKey := "key:" + name
 	if kind == model.KindCodex {
 		vaultKey = "codex:key:" + name
 	}
-	return p.add(model.PoolAccount{Key: vaultKey, Kind: kind, Email: name, APIKey: true})
+	return p.add(model.PoolAccount{Key: vaultKey, Kind: kind, Email: name, APIKey: true}, admit)
 }
 
-func (p *fakePool) AddCodexLogin(raw []byte, email string) (string, error) {
+func (p *fakePool) AddCodexLogin(raw []byte, email string, admit service.Admit) (string, error) {
 	if email == "" {
 		email = "codex@example.com"
 	}
-	return p.add(model.PoolAccount{Key: "codex:" + email, Kind: model.KindCodex, Email: email, HasLogin: true})
+	return p.add(model.PoolAccount{Key: "codex:" + email, Kind: model.KindCodex, Email: email, HasLogin: true}, admit)
 }
 
 func (p *fakePool) Remove(key string) error {
@@ -196,7 +214,7 @@ func (p *fakePool) ImportHandover(handover *model.Handover) ([]string, error) {
 		if kind == "" {
 			kind = model.KindClaude
 		}
-		if _, err := p.add(model.PoolAccount{Key: entry.UUID, Kind: kind, Email: entry.Email, HasLogin: true}); err != nil {
+		if _, err := p.add(model.PoolAccount{Key: entry.UUID, Kind: kind, Email: entry.Email, HasLogin: true}, nil); err != nil {
 			return nil, err
 		}
 		keys = append(keys, entry.UUID)

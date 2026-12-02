@@ -19,10 +19,10 @@ type Pool interface {
 	Runs() []model.PoolRun
 	Charts(rangeID string, gauges []string) []model.ChartRow
 	Refresh()
-	AddClaudeLogin(raw []byte) (string, error)
-	AddClaudeToken(email, token string) (string, error)
-	AddAPIKey(kind, name, key string, budget float64) (string, error)
-	AddCodexLogin(raw []byte, email string) (string, error)
+	AddClaudeLogin(raw []byte, admit Admit) (string, error)
+	AddClaudeToken(email, token string, admit Admit) (string, error)
+	AddAPIKey(kind, name, key string, budget float64, admit Admit) (string, error)
+	AddCodexLogin(raw []byte, email string, admit Admit) (string, error)
 	Remove(key string) error
 	Order(kind string) []string
 	SetOrder(kind string, keys []string) error
@@ -30,6 +30,10 @@ type Pool interface {
 	ParseHandover(raw []byte) (*model.Handover, error)
 	ImportHandover(handover *model.Handover) ([]string, error)
 }
+
+// Admit is what the Pool asks, under vault.lock and before it writes a vault key, whether the write
+// may go ahead (core.Admit). Its refusal comes back from the Pool's call as it is.
+type Admit = func(key string, exists bool) error
 
 // PoolServiceOptions configures the PoolService; every field but Clock is required.
 type PoolServiceOptions struct {
@@ -199,9 +203,10 @@ type AddAccountInput struct {
 	BudgetUSD  float64
 }
 
-// AddAccount files the credential in the vault, through the CLI's own functions, and makes the
-// acting user the owner of an account that was not in the vault before. An account that was there
-// keeps its owner, or stays the admins'.
+// AddAccount files the credential in the vault, through the CLI's own functions. Under vault.lock,
+// before anything is written, an existing account may be written only by its owner or an admin (an
+// account without an owner is the admins'), and a new one is claimed for the acting user in the same
+// step (review round 1, finding 2).
 func (s *PoolService) AddAccount(ctx context.Context, input AddAccountInput) (*model.PoolAccount, error) {
 	who, err := acting(ctx)
 	if err != nil {
@@ -209,35 +214,44 @@ func (s *PoolService) AddAccount(ctx context.Context, input AddAccountInput) (*m
 	}
 	credential := strings.TrimSpace(input.Credential)
 	if credential == "" {
-		return nil, errors.Join(model.ErrInvalid, errors.New("the credential is empty"))
+		return nil, model.Invalid("the credential is empty")
 	}
-	before := map[string]bool{}
-	for _, account := range s.pool.Accounts() {
-		before[account.Key] = true
+	admit := func(key string, exists bool) error {
+		if !exists {
+			_, err := s.accounts.Claim(ctx, key, who.UserID, s.now())
+			return err
+		}
+		owner, err := s.accounts.Owner(ctx, key)
+		switch {
+		case errors.Is(err, model.ErrNotFound):
+			if !who.Admin {
+				return model.ErrForbidden // the admins' account
+			}
+		case err != nil:
+			return err
+		case owner.UserID != who.UserID && !who.Admin:
+			return model.ErrForbidden
+		}
+		return nil
 	}
 	var key string
 	switch {
 	case input.Kind == model.KindClaude && input.Method == MethodLogin:
-		key, err = s.pool.AddClaudeLogin([]byte(credential))
+		key, err = s.pool.AddClaudeLogin([]byte(credential), admit)
 	case input.Kind == model.KindClaude && input.Method == MethodToken:
-		key, err = s.pool.AddClaudeToken(input.Email, credential)
+		key, err = s.pool.AddClaudeToken(input.Email, credential, admit)
 	case input.Kind == model.KindCodex && input.Method == MethodLogin:
-		key, err = s.pool.AddCodexLogin([]byte(credential), input.Email)
+		key, err = s.pool.AddCodexLogin([]byte(credential), input.Email, admit)
 	case input.Method == MethodKey && (input.Kind == model.KindClaude || input.Kind == model.KindCodex):
 		if input.BudgetUSD < 0 {
-			return nil, errors.Join(model.ErrInvalid, errors.New("a budget is not negative"))
+			return nil, model.Invalid("a budget is not negative")
 		}
-		key, err = s.pool.AddAPIKey(input.Kind, input.Name, credential, input.BudgetUSD)
+		key, err = s.pool.AddAPIKey(input.Kind, input.Name, credential, input.BudgetUSD, admit)
 	default:
-		return nil, errors.Join(model.ErrInvalid, errors.New("unknown kind or method"))
+		return nil, model.Invalid("unknown kind or method")
 	}
 	if err != nil {
-		return nil, errors.Join(model.ErrInvalid, err)
-	}
-	if !before[key] {
-		if _, err := s.accounts.Claim(ctx, key, who.UserID, s.now()); err != nil {
-			return nil, err
-		}
+		return nil, err
 	}
 	account := model.PoolAccount{Key: key, Kind: input.Kind, Email: input.Email}
 	if input.Method == MethodKey {
@@ -263,7 +277,7 @@ func (s *PoolService) RemoveAccount(ctx context.Context, key string) error {
 // SetReserve keeps a share of an account the acting user manages out of the pool.
 func (s *PoolService) SetReserve(ctx context.Context, key string, percent float64) error {
 	if percent < 0 || percent > 100 {
-		return errors.Join(model.ErrInvalid, errors.New("a reserve is 0 to 100 percent"))
+		return model.Invalid("a reserve is 0 to 100 percent")
 	}
 	if err := s.mustManage(ctx, key); err != nil {
 		return err
@@ -281,7 +295,7 @@ func (s *PoolService) SetOrder(ctx context.Context, kind string, keys []string) 
 		return model.ErrForbidden
 	}
 	if err := s.pool.SetOrder(kind, keys); err != nil {
-		return errors.Join(model.ErrInvalid, err)
+		return model.Invalid(err.Error())
 	}
 	return nil
 }
@@ -305,7 +319,7 @@ func (s *PoolService) Share(ctx context.Context, key, userID string) error {
 		return err
 	}
 	if a.owners[key] == userID {
-		return errors.Join(model.ErrInvalid, errors.New("the owner uses the account already"))
+		return model.Invalid("the owner uses the account already")
 	}
 	if _, err := s.users.Get(ctx, userID); err != nil {
 		return err

@@ -580,3 +580,42 @@ func TestCapturePendingDropsWhatCannotBeFiled(t *testing.T) {
 		t.Fatalf("a dead vault login must be replaceable: %v %v", filed, err)
 	}
 }
+
+// Review round 1, finding 2: the admission sees the key the write goes to and whether the vault holds
+// it, before anything is written; its refusal writes nothing.
+func TestAdmissionRunsBeforeTheWrite(t *testing.T) {
+	sandbox(t)
+	v := Vault{}
+	refuse := errors.New("not yours")
+	var asked []string
+	check := func(key string, exists bool) error {
+		asked = append(asked, fmt.Sprintf("%s %v", key, exists))
+		if exists {
+			return refuse
+		}
+		return nil
+	}
+	if _, err := addHeadlessTokenAs(v, "a@x.io", "sk-ant-oat01-a", check); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := addHeadlessTokenAs(v, "A@x.io", "sk-ant-oat01-b", check); !errors.Is(err, refuse) {
+		t.Fatalf("a second token for the account: %v", err)
+	}
+	if _, err := addKeyAs(v, kindClaude, "k1", "sk-ant-api03-a", 0, check); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := addKeyAs(v, kindClaude, "k1", "sk-ant-api03-b", 5, check); !errors.Is(err, refuse) {
+		t.Fatalf("a second key under the name: %v", err)
+	}
+	saved, _ := loadVault()
+	if saved["a@x.io"].HeadlessToken != "sk-ant-oat01-a" || saved["key:k1"].APIKey != "sk-ant-api03-a" || saved["key:k1"].BudgetUSD != 0 {
+		t.Fatalf("a refused write reached the vault: %+v %+v", saved["a@x.io"], saved["key:k1"])
+	}
+	if strings.Join(asked, ",") != "a@x.io false,a@x.io true,key:k1 false,key:k1 true" {
+		t.Fatalf("asked %v", asked)
+	}
+	expired := fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"A1","refreshToken":"R1","expiresAt":%d}}`, time.Now().Add(-time.Minute).UnixMilli())
+	if _, err := captureFromAs([]byte(expired), check); err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("an expired login with an admission: %v", err)
+	}
+}

@@ -483,6 +483,14 @@ func registerCodex(v Vault, home string) (*Account, Usage, error) {
 // the home's lock, which is released before lockVault: the poll takes the two the other way round.
 // Filing lifts the "login rejected" bench the old login earned.
 func adoptCodexAuth(raw []byte, asked string) (home string, err error) {
+	return adoptCodexAuthAs(raw, asked, nil)
+}
+
+// adoptCodexAuthAs is adoptCodexAuth with the admission of the account it files. With a check it holds
+// vault.lock from the moment the login is identified, so the admission and the write of the home's
+// auth.json see the same vault (vault.lock before the home's lock: nothing takes them the other way
+// round). Without one, the CLI's order stands: the home is written first, vault.lock taken after.
+func adoptCodexAuthAs(raw []byte, asked string, check Admit) (home string, err error) {
 	if asked != "" {
 		if err := codexEmailOK(asked); err != nil {
 			return "", err
@@ -512,6 +520,22 @@ func adoptCodexAuth(raw []byte, asked string) (home string, err error) {
 	if asked != "" && !strings.EqualFold(asked, r.Email) {
 		return "", fmt.Errorf("that login is %s, not %s; nothing was filed", r.Email, asked)
 	}
+	locked := false
+	if check != nil {
+		unlock, err := vaultLock(true)
+		if err != nil {
+			return "", err
+		}
+		defer unlock()
+		locked = true
+		v, err := loadVault()
+		if err != nil {
+			return "", err
+		}
+		if err := check(codexKey(r.Email), v[codexKey(r.Email)] != nil); err != nil {
+			return "", err
+		}
+	}
 	home = codexHome(r.Email)
 	if _, err := os.Stat(home); err == nil {
 		if isOwnCodexHome(home) {
@@ -536,8 +560,10 @@ func adoptCodexAuth(raw []byte, asked string) (home string, err error) {
 		}
 		linkConfig(dest)
 	}
-	unlock := lockVault()
-	defer unlock()
+	if !locked {
+		unlock := lockVault()
+		defer unlock()
+	}
 	v, err := loadVault()
 	if err != nil {
 		return "", err
