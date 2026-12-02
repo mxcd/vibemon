@@ -98,6 +98,7 @@ func (l sessionLine) StatusClass() string {
 // the most recently seen), at most crewCap, and how many there are in each state. A Codex account's
 // crew is the Codex proxy on its sticky account: one mascot while it is in use.
 type crew struct {
+	ID                            string // the crew link's own id, so focus survives a pushed row
 	Link                          string // the account's group in the detail
 	Codex, Sticky                 bool
 	Shown                         []sessionLine
@@ -215,7 +216,7 @@ type codexView struct {
 func (v sessionsView) Crew(key, kind string) crew {
 	c, ok := v.Crews[key]
 	if !ok {
-		c = crew{Link: fragmentID("sess", key), Codex: kind == kindCodex}
+		c = crew{ID: fragmentID("crew", key), Link: fragmentID("sess", key), Codex: kind == kindCodex}
 	}
 	return c
 }
@@ -273,7 +274,7 @@ func (m *monitor) sessionsView(state panelState, now time.Time) sessionsView {
 	}
 	add := func(key, email string, lines []sessionLine) {
 		sortLines(lines)
-		c := crew{Link: fragmentID("sess", key)}
+		c := crew{ID: fragmentID("crew", key), Link: fragmentID("sess", key)}
 		g := sessionGroup{ID: c.Link, Email: email}
 		for _, l := range lines {
 			c.add(l)
@@ -313,7 +314,7 @@ func (m *monitor) sessionsView(state panelState, now time.Time) sessionsView {
 			if a.Kind != kindCodex || email == "" || a.Email != email {
 				continue
 			}
-			c := crew{Link: "sess-codex", Codex: true, Sticky: true, InFlight: n}
+			c := crew{ID: fragmentID("crew", a.UUID), Link: "sess-codex", Codex: true, Sticky: true, InFlight: n}
 			seen := lastEnd
 			if n > 0 {
 				seen = now

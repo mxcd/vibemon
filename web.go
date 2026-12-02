@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -241,6 +243,7 @@ func (p *webPage) sections() ([]section, error) {
 	var r renderer
 	out := []section{
 		{ID: "stamp", HTML: r.html("stamp", p)},
+		{ID: "menus", HTML: r.html("menus", p)},
 		{ID: "notice", HTML: r.html("notice", p)},
 	}
 	accounts := section{ID: "accounts"}
@@ -340,14 +343,39 @@ func (m *monitor) renderWeb(w http.ResponseWriter, name string) {
 	_, _ = buf.WriteTo(w)
 }
 
-// saveWebSelection and saveWebRange each set only their own part of the dashboard's prefs, under
-// updatePrefs' lock: the column menu and the range switch save separately.
-func saveWebSelection(cols, charts []string) error {
+// toggleWebPick turns one column or chart on or off, under updatePrefs' lock, starting from what is
+// saved rather than from what the page sent: a tab with a stale menu changes only the box it
+// toggled. kind is "col" or "chart"; an id outside its catalogue is an error.
+func toggleWebPick(kind, id string, on bool) error {
+	catalogue := columns
+	if kind == "chart" {
+		catalogue = chartGauges
+	}
+	if kind != "col" && kind != "chart" || !slices.ContainsFunc(catalogue, func(c column) bool { return c.ID == id }) {
+		return fmt.Errorf("%w: %s %q", errUnknownPick, kind, id)
+	}
 	return updatePrefs(func(p *prefs) error {
+		cols, charts, _ := p.Web.effective()
+		set := func(ids []string) []string {
+			ids = slices.DeleteFunc(slices.Clone(ids), func(x string) bool { return x == id })
+			if on {
+				ids = append(ids, id)
+			}
+			return known(catalogue, ids)
+		}
+		if kind == "col" {
+			cols = set(cols)
+		} else {
+			charts = set(charts)
+		}
 		p.Web.Configured, p.Web.Columns, p.Web.Charts = true, cols, charts
 		return nil
 	})
 }
+
+var errUnknownPick = errors.New("no such column or chart")
+
+// saveWebRange sets only the range, under updatePrefs' lock.
 
 func saveWebRange(id string) error {
 	return updatePrefs(func(p *prefs) error { p.Web.Range = id; return nil })
@@ -375,7 +403,16 @@ func (m *monitor) webHandler() http.Handler {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		changed(w, saveWebSelection(known(columns, r.Form["col"]), known(chartGauges, r.Form["chart"])))
+		kind, id := "col", r.PostForm.Get("col")
+		if id == "" {
+			kind, id = "chart", r.PostForm.Get("chart")
+		}
+		err := toggleWebPick(kind, id, r.PostForm.Get("on") == "1")
+		if errors.Is(err, errUnknownPick) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		changed(w, err)
 	})
 	mux.HandleFunc("POST /range", func(w http.ResponseWriter, r *http.Request) {
 		changed(w, saveWebRange(rangeOf(r.FormValue("range")).ID))

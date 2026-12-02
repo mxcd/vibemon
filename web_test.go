@@ -69,6 +69,7 @@ func headers(body string) []string {
 }
 
 // The column picker is the whole point of the page: what it saves is what the next render shows.
+// Each box posts only itself, so a tab with a stale menu cannot undo another tab's choice.
 func TestWebColumnsPersist(t *testing.T) {
 	m := webFixture(t)
 	h := m.webHandler()
@@ -80,22 +81,37 @@ func TestWebColumnsPersist(t *testing.T) {
 	if rec := post(t, h, "/range", "range=7d", true); rec.Code != http.StatusNoContent {
 		t.Fatalf("POST /range: %d %s", rec.Code, rec.Body)
 	}
-	if rec := post(t, h, "/view", "col=weekly&col=email&col=bogus", true); rec.Code != http.StatusNoContent {
+	if rec := post(t, h, "/view", "col=plan&on=0", true); rec.Code != http.StatusNoContent {
 		t.Fatalf("POST /view: %d %s", rec.Code, rec.Body)
 	}
-	// Catalogue order wins over form order, and unknown ids are dropped.
-	if got := headers(get(t, h, "/")); strings.Join(got, ",") != "Account,Weekly" {
-		t.Fatalf("after reload: %v", got)
+	// A second tab still shows Plan ticked and ticks Org: Plan stays off.
+	post(t, h, "/view", "col=org&on=1", true)
+	if got := headers(get(t, h, "/")); strings.Join(got, ",") != "Account,Org,Status,5h window,Weekly,Fable,Turns / 1h,Sessions" {
+		t.Fatalf("after two tabs: %v", got)
 	}
 	p := loadPrefs().Web
-	if !p.Configured || p.Range != "7d" || len(p.Charts) != 0 {
-		t.Fatalf("the column form must keep the range it does not carry: %+v", p)
+	if !p.Configured || p.Range != "7d" || strings.Join(p.Charts, ",") != strings.Join(defaultCharts, ",") {
+		t.Fatalf("a column toggle keeps the range and the charts: %+v", p)
+	}
+	post(t, h, "/view", "chart=weekly&on=0", true)
+	if p := loadPrefs().Web; strings.Join(p.Charts, ",") != "session,model" {
+		t.Errorf("chart toggle: %+v", p.Charts)
+	}
+	for _, form := range []string{"col=bogus&on=1", "chart=email&on=1", "on=1"} {
+		if rec := post(t, h, "/view", form, true); rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: %d, want 400", form, rec.Code)
+		}
 	}
 
-	// Saved with nothing ticked means an empty table, not the defaults back.
-	post(t, h, "/view", "", true)
+	// Every column off means an empty table, not the defaults back.
+	for _, id := range []string{"email", "org", "status", "session", "weekly", "model", "turns", "sessions"} {
+		post(t, h, "/view", "col="+id+"&on=0", true)
+	}
 	if got := headers(get(t, h, "/")); len(got) != 0 {
 		t.Fatalf("empty selection rendered %v", got)
+	}
+	if body := get(t, h, "/"); !strings.Contains(body, `id="pick-col-plan" data-kind="col" value="plan">`) {
+		t.Error("the menu shows the saved state: Plan unticked")
 	}
 }
 
@@ -336,7 +352,7 @@ func TestWebEventsStream(t *testing.T) {
 	s := openStream(t, srv)
 
 	first := s.next()
-	if got := strings.Join(topIDs(first), " "); got != "stamp notice accounts sessions charts" {
+	if got := strings.Join(topIDs(first), " "); got != "stamp menus notice accounts sessions charts" {
 		t.Fatalf("the first event must carry every section, got %q", got)
 	}
 
@@ -390,6 +406,19 @@ func TestWebEventsStream(t *testing.T) {
 	resp.Body.Close()
 	if ev := joined(s.next()); !strings.HasPrefix(ev, `<section id="charts" aria-labelledby="charts-title" data-range="6h"`) {
 		t.Errorf("the range change must send the charts section whole, got %.120q", ev)
+	}
+
+	// A column toggled in another tab reaches this one's menu and table.
+	req, _ = http.NewRequest(http.MethodPost, srv.URL+"/view", strings.NewReader("col=plan&on=0"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("HX-Request", "true")
+	if resp, err := srv.Client().Do(req); err != nil || resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("POST /view: %v %v", err, resp)
+	} else {
+		resp.Body.Close()
+	}
+	if got := strings.Join(topIDs(s.next()), " "); got != "menus accounts" {
+		t.Errorf("a toggled column sends the menu and the table, got %q", got)
 	}
 }
 

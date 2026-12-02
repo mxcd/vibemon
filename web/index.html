@@ -77,6 +77,7 @@
   button:hover, header summary:hover, header details[open] summary { border-color: var(--muted); }
   button.htmx-request { opacity: .5; cursor: progress; }
 
+  .menus { display: contents; }
   header details { position: relative; }
   details .menu {
     position: absolute; right: 0; top: calc(100% + 6px); z-index: 3; min-width: 190px;
@@ -234,22 +235,7 @@
     <span id="conn" class="conn" data-state="connecting" role="status" aria-live="polite"><i></i><span class="label">connecting</span></span>
     <div class="tools">
       <button hx-post="/refresh" hx-swap="none" hx-disabled-elt="this" title="poll every account now">Refresh</button>
-      <form hx-post="/view" hx-trigger="change" hx-swap="none" style="display:contents">
-        <details>
-          <summary>Columns</summary>
-          <div class="menu">
-            {{range .Columns}}<label><input type="checkbox" name="col" value="{{.ID}}"{{if index $.Shown .ID}} checked{{end}}> {{if eq .ID "model"}}{{$.ModelName}}{{else}}{{.Name}}{{end}}</label>
-            {{end}}
-          </div>
-        </details>
-        <details>
-          <summary>Charts</summary>
-          <div class="menu">
-            {{range .ChartGauges}}<label><input type="checkbox" name="chart" value="{{.ID}}"{{if index $.Charted .ID}} checked{{end}}> {{if eq .ID "model"}}{{$.ModelName}}{{else}}{{.Name}}{{end}}</label>
-            {{end}}
-          </div>
-        </details>
-      </form>
+      {{template "menus" .}}
     </div>
   </header>
 
@@ -340,10 +326,35 @@
     connect();
 
     // Every POST answers 204 and the stream brings the change; without a stream, fetch it.
+    const refetch = () => { if (!live) htmx.ajax('GET', '/view', { target: '#main', swap: 'innerHTML' }); };
     document.body.addEventListener('htmx:afterRequest', e => {
-      if (!live && e.detail.successful && e.detail.requestConfig.verb === 'post') {
-        htmx.ajax('GET', '/view', { target: '#main', swap: 'innerHTML' });
+      if (e.detail.successful && e.detail.requestConfig.verb === 'post') refetch();
+      const b = e.detail.elt;
+      if (!b.matches?.('.seg button')) return;
+      // A refused range keeps the saved one: undo the optimistic marking. A saved one is undimmed
+      // by the charts the stream sends; the timer only covers a push that never comes.
+      const charts = document.getElementById('charts');
+      if (!e.detail.successful) {
+        for (const o of b.parentElement.children) o.setAttribute('aria-pressed', String(o.value === charts.dataset.range));
+        charts.classList.remove('pending');
+      } else {
+        setTimeout(() => document.getElementById('charts')?.classList.remove('pending'), 3000);
       }
+    });
+    // The pressed range is the saved one: asking for it again would change nothing.
+    document.body.addEventListener('htmx:beforeRequest', e => {
+      if (e.detail.elt.matches?.('.seg button[aria-pressed=true]')) e.preventDefault();
+    });
+
+    // A menu box posts only itself, so a tab whose menu is stale changes nothing else.
+    document.addEventListener('change', e => {
+      const box = e.target.closest('#menus input[type=checkbox]');
+      if (!box) return;
+      fetch('/view', {
+        method: 'POST',
+        headers: { 'HX-Request': 'true' },
+        body: new URLSearchParams({ [box.dataset.kind]: box.value, on: box.checked ? '1' : '0' }),
+      }).then(r => { if (!r.ok) throw new Error(r.status); refetch(); }).catch(() => { box.checked = !box.checked; });
     });
 
     // A crew opens the session detail at its account's sessions, without touching the URL.
@@ -359,7 +370,7 @@
         to.scrollIntoView({ block: 'center', behavior: still.matches ? 'auto' : 'smooth' });
       }
       const b = e.target.closest('.seg button');
-      if (b) {
+      if (b && b.getAttribute('aria-pressed') !== 'true') {
         for (const o of b.parentElement.children) o.setAttribute('aria-pressed', String(o === b));
         document.getElementById('charts').classList.add('pending');
       }
@@ -432,6 +443,24 @@
 </body>
 </html>{{end}}
 
+{{/* menus is a fragment, so a choice made in another tab reaches these boxes too. */}}
+{{define "menus"}}<div id="menus" class="menus">
+        <details id="menu-columns">
+          <summary id="menu-columns-summary">Columns</summary>
+          <div class="menu">
+            {{range .Columns}}<label><input type="checkbox" id="pick-col-{{.ID}}" data-kind="col" value="{{.ID}}"{{if index $.Shown .ID}} checked{{end}}> {{if eq .ID "model"}}{{$.ModelName}}{{else}}{{.Name}}{{end}}</label>
+            {{end}}
+          </div>
+        </details>
+        <details id="menu-charts">
+          <summary id="menu-charts-summary">Charts</summary>
+          <div class="menu">
+            {{range .ChartGauges}}<label><input type="checkbox" id="pick-chart-{{.ID}}" data-kind="chart" value="{{.ID}}"{{if index $.Charted .ID}} checked{{end}}> {{if eq .ID "model"}}{{$.ModelName}}{{else}}{{.Name}}{{end}}</label>
+            {{end}}
+          </div>
+        </details>
+      </div>{{end}}
+
 {{define "stamp"}}<span id="stamp" class="stamp num"{{if .OOB}} hx-swap-oob="true"{{end}}>{{if .State.UpdatedAt.IsZero}}waiting for the first poll{{else}}polled {{stamp .State.UpdatedAt}}{{end}}</span>{{end}}
 
 {{define "notice"}}<div id="notice" class="notice" role="status"{{if not .State.Notice}} hidden{{end}}>{{.State.Notice}}</div>{{end}}
@@ -492,12 +521,12 @@
   </tr>{{end}}
 
 {{/* crew is one account's sessions as mascots; an account without any keeps an empty spot. */}}
-{{define "crew"}}{{if .Shown}}<a class="crew" href="#{{.Link}}" aria-label="{{.Label}}"><span class="mascots" style="--cols: {{.Cols}}; --cols-narrow: {{.NarrowCols}}" aria-hidden="true">{{range .Shown}}<span class="mascot {{.State}}" title="{{.Title}}"><svg focusable="false"><use href="#m-{{.State}}"/></svg></span>{{end}}{{with .More}}<span class="more">+{{.}}</span>{{end}}</span><span class="count">{{if .Codex}}{{if .InFlight}}<b>{{.InFlight}}</b> in flight{{else}}sticky{{end}}{{else}}<b>{{.Drawn}}</b> {{plural .Drawn "session" "sessions"}}{{with .Working}}, {{.}} working{{end}}{{end}}</span></a>
+{{define "crew"}}{{if .Shown}}<a class="crew" id="{{.ID}}" href="#{{.Link}}" aria-label="{{.Label}}"><span class="mascots" style="--cols: {{.Cols}}; --cols-narrow: {{.NarrowCols}}" aria-hidden="true">{{range .Shown}}<span class="mascot {{.State}}" title="{{.Title}}"><svg focusable="false"><use href="#m-{{.State}}"/></svg></span>{{end}}{{with .More}}<span class="more">+{{.}}</span>{{end}}</span><span class="count">{{if .Codex}}{{if .InFlight}}<b>{{.InFlight}}</b> in flight{{else}}sticky{{end}}{{else}}<b>{{.Drawn}}</b> {{plural .Drawn "session" "sessions"}}{{with .Working}}, {{.}} working{{end}}{{end}}</span></a>
 {{- else}}<span class="crew empty" title="{{.Label}}"><span class="slot" aria-hidden="true"></span><span class="count">{{if .Codex}}not in use{{else}}no sessions{{end}}</span></span>{{end}}{{end}}
 
 {{define "sessions"}}<section id="sessions" aria-labelledby="sessions-title">
 <details id="sessions-detail" class="disclosure">
-<summary class="head"><h2 id="sessions-title">Session detail</h2><span class="note">{{if .Sessions.FromFile}}from sessions.json: the auth proxy runs in another process, so nothing in flight is known and last seen may lag 10 min{{else}}{{.Sessions.Live}} live on the auth proxy, last hour{{end}}</span></summary>
+<summary class="head" id="sessions-summary"><h2 id="sessions-title">Session detail</h2><span class="note">{{if .Sessions.FromFile}}from sessions.json: the auth proxy runs in another process, so nothing in flight is known and last seen may lag 10 min{{else}}{{.Sessions.Live}} live on the auth proxy, last hour{{end}}</span></summary>
 {{$s := .Sessions}}
 {{if or $s.Groups $s.Loose $s.Codex}}<div class="card scroll">
 <table class="sessions">

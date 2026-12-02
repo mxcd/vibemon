@@ -91,6 +91,38 @@ try {
   await page.click("#range-24h");
   await page.waitForFunction(() => (document.querySelector("#charts") as HTMLElement)?.dataset.range === "24h", null, { timeout: 5000 });
   check(navigations === 1 && (await page.evaluate(() => (window as any).__e2e)) === "same document", "no navigation, no reload");
+  const dimmed = () => page.$eval("#charts", (c: Element) => c.classList.contains("pending"));
+  await page.click("#range-24h");
+  await page.waitForTimeout(400);
+  check(!(await dimmed()), "a click on the pressed range dims nothing");
+  await page.route("**/range", (r: any) => r.fulfill({ status: 500, body: "refused" }));
+  await page.click("#range-3d");
+  await page.waitForFunction(
+    () => document.getElementById("range-24h")?.getAttribute("aria-pressed") === "true" && !document.getElementById("charts")!.classList.contains("pending"),
+    null,
+    { timeout: 5000 },
+  );
+  check(true, "a refused range switch puts the pressed range back and undims the charts");
+  await page.unroute("**/range");
+
+  // 1b. Two tabs: a box ticked in one reaches the other's menu, and the other's next tick keeps it.
+  const tab2 = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  await tab2.goto(base);
+  await tab2.waitForSelector("#conn[data-state=live]", { timeout: 5000 });
+  await page.click("#menu-columns-summary");
+  await page.click("#pick-col-plan");
+  await tab2.waitForFunction(() => !(document.getElementById("pick-col-plan") as HTMLInputElement).checked, null, { timeout: 5000 });
+  check(true, "a column hidden in one tab is unticked in the other");
+  await tab2.click("#menu-columns-summary");
+  await tab2.click("#pick-col-org");
+  await page.waitForFunction(() => Array.from(document.querySelectorAll("#accounts th"), (th) => th.textContent).includes("Org"), null, { timeout: 5000 });
+  const heads = await page.$$eval("#accounts th", (ths: Element[]) => ths.map((th) => th.textContent).join(","));
+  check(heads.includes("Org") && !heads.includes("Plan"), `the second tab's tick keeps the first tab's choice (${heads})`);
+  await tab2.click("#pick-col-org");
+  await tab2.click("#pick-col-plan");
+  await page.waitForFunction(() => Array.from(document.querySelectorAll("#accounts th"), (th) => th.textContent).join(",").startsWith("Account,Plan,"), null, { timeout: 5000 });
+  await tab2.close();
+  await page.keyboard.press("Escape");
 
   // 2. A pushed update with a menu open: one row changes, the table and the menu stay.
   await page.click("summary:text('Columns')");
@@ -112,16 +144,21 @@ try {
   // 3. A request on a session: its mascot works while the request runs and is awake after it; the
   // crew opens the detail, which stays open through the pushes.
   check(!(await page.$eval("#sessions-detail", (d: Element) => (d as HTMLDetailsElement).open)), "the session detail starts collapsed");
+  await page.focus(crewA);
+  const crewId = await page.$eval(crewA, (a: Element) => a.id);
   await post("/e2e/begin");
   await page.waitForSelector(`${crewA} .mascot.working[title^='3f2a9c1d']`, { timeout: 5000 });
+  check((await page.evaluate(() => document.activeElement?.id)) === crewId, "focus on a crew survives its row being replaced");
   check((await page.getAttribute(crewA, "aria-label"))!.startsWith("3 sessions, 2 working"), "a request in flight puts its mascot to work");
   await page.click(crewA);
   await page.waitForSelector("#sessions-detail[open] tr:has(.mono:text('3f2a9c1d')) .flying", { timeout: 5000 });
   check(true, "the crew opens the detail with the session in flight");
   check(!(await page.content()).includes("3f2a9c1d-6e0b"), "no more than 8 characters of a session id reach the page");
   if (shots) await (await page.$("#sessions"))!.screenshot({ path: join(shots, "sessions-mid-request.png") });
+  await page.focus("#sessions-summary");
   await post("/e2e/end");
   await page.waitForSelector(`${crewA} .mascot.awake[title^='3f2a9c1d']`, { timeout: 5000 });
+  check((await page.evaluate(() => document.activeElement?.id)) === "sessions-summary", "focus on the detail's toggle survives the pushed section");
   check(true, "the finished request leaves its mascot awake, not working");
   await page.waitForSelector("#sessions-detail[open] tr:has(.mono:text('3f2a9c1d')) .status.ok", { timeout: 5000 });
   check(true, "the detail stays open through the push and shows the status");
@@ -136,9 +173,20 @@ try {
   await page.mouse.move(0, 0);
   await page.evaluate(() => window.scrollTo(0, 0));
 
-  // 5. Countdowns tick between pushes.
-  const cd = await page.$eval("time[data-until]", (t: Element) => t.textContent);
-  check(/^(\d+m|\d+h\d\dm|\d+d\d\dh|now)$/.test(cd ?? ""), `countdowns read like the server's (${cd})`);
+  // 5. Countdowns tick between pushes: with the page's clock two minutes on, the same element (no
+  // push replaced it) reads two minutes less.
+  const clocked = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  await clocked.clock.install({ time: Date.now() });
+  await clocked.goto(base);
+  await clocked.waitForSelector("#conn[data-state=live]", { timeout: 5000 });
+  const cdEl = (await clocked.$("#accounts time[data-until]"))!;
+  await cdEl.evaluate((t: any) => (t.__e2e = "kept"));
+  const cdBefore = await cdEl.textContent();
+  await clocked.clock.fastForward("02:00");
+  const cdAfter = await cdEl.textContent();
+  const sameNode = await cdEl.evaluate((t: any) => t.__e2e === "kept" && t.isConnected);
+  check(sameNode && cdBefore !== cdAfter && /^(\d+m|\d+h\d\dm|\d+d\d\dh|now)$/.test(cdAfter ?? ""), `a countdown ticks in the page without a push (${cdBefore} to ${cdAfter})`);
+  await clocked.close();
   check(errors.length === 0, `no script errors${errors.length ? ": " + errors.join("; ") : ""}`);
 
   // 6. A phone: nothing wider than the screen but the tables, which scroll inside their cards.

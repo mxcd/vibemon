@@ -74,6 +74,7 @@ Every render is a list of sections, each with a stable element id:
 | section | id | parts |
 |---|---|---|
 | poll stamp | `stamp` | none |
+| Columns and Charts menus | `menus` | none |
 | notice | `notice` | none |
 | accounts table | `accounts` | one per account row, `row-<hash>` |
 | sessions | `sessions` | none |
@@ -104,7 +105,15 @@ fragment, and a chart under the pointer shows its value again after it is replac
 the next try. Reconnects back off from 1 s doubling to 30 s; every connect starts with a full sync.
 
 POSTs (`/view`, `/range`, `/refresh`) answer 204 and wake every stream, so every open tab converges
-on the saved prefs; a tab whose stream is down fetches `/view` after its POST instead.
+on the saved prefs; a tab whose stream is down fetches `/view` after its POST instead. A menu box
+posts only itself (`col=plan&on=0`), applied to what is saved under `updatePrefs`, and the menus
+are a fragment: a tab with a stale menu neither shows nor saves another tab's choice back (fix
+round 1).
+
+Fix round 1, page behaviour: a click on the pressed range sends nothing and dims nothing; a refused
+range POST puts `aria-pressed` back on the saved range and undims the charts, and a timer undims
+them should a push never come. The crew link (`crew-<hash>`), the detail's toggle
+(`sessions-summary`), the menus' summaries and boxes carry ids, so focus survives every swap.
 
 ### Rendering off the monitor lock
 
