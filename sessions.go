@@ -209,7 +209,7 @@ func (p *authProxy) sessionCreds(id string, exclude []string) (proxyCreds, error
 			return active, nil
 		}
 		activeKey := holder(view.v, active)
-		key := p.sessions.place(id, view.runnable, exclude, time.Now())
+		key := p.sessions.place(id, view.runnable, append(slices.Clone(exclude), p.unplaceable(view, activeKey)...), time.Now())
 		if key == "" {
 			return p.loginFallback(active, activeKey, view)
 		}
@@ -217,7 +217,7 @@ func (p *authProxy) sessionCreds(id string, exclude []string) (proxyCreds, error
 			active.uuid = key
 			return active, nil
 		}
-		c, err := parkedCreds(view.v[key])
+		c, err := p.parkedCreds(view.v[key])
 		switch {
 		case err == nil:
 			if c.token != view.v[key].OAuth.AccessToken {
@@ -237,35 +237,75 @@ func (p *authProxy) sessionCreds(id string, exclude []string) (proxyCreds, error
 
 var errBecameActive = errors.New("became the active login")
 
-// parkedCreds is a parked account's token from the vault. One about to expire is refreshed first,
-// under vault.lock and only while the account is still parked there (rule 3), the way takeOver
-// readies an account before a switch. A refresh that fails for any other reason than a dead login
-// (a throttle, the network) leaves a token that has not expired yet usable as it is.
-func parkedCreds(a *Account) (proxyCreds, error) {
+// unplaceable are the parked accounts whose token has expired while a failed refresh holds the next
+// one back: nothing could be sent with them before then.
+func (p *authProxy) unplaceable(view poolView, activeKey string) []string {
+	p.refreshMu.Lock()
+	defer p.refreshMu.Unlock()
+	var keys []string
+	for _, c := range view.runnable {
+		if _, wait := p.refreshWait.waiting(c.Account.UUID, time.Now()); wait && c.Account.UUID != activeKey && c.Account.OAuth.expired() {
+			keys = append(keys, c.Account.UUID)
+		}
+	}
+	return keys
+}
+
+// parkedCreds is a parked account's token from the vault. One about to expire is refreshed first
+// (refreshForSession). A refresh that fails for any other reason than a dead login (a throttle, a
+// server fault, the network) is not asked again before refreshWait says, honouring Retry-After as
+// the monitor's polls do; until then a token that has not expired is sent as it is, and an expired
+// one is no use. A dead login is flagged NeedsReauth by refreshParked, a throttle never is (rule 4).
+func (p *authProxy) parkedCreds(a *Account) (proxyCreds, error) {
 	o := a.OAuth
-	if o.expiresSoon() {
-		unlock := lockVault()
-		defer unlock()
-		v, err := loadVault()
-		if err != nil {
-			return proxyCreds{}, err
-		}
-		if _, err := ccOAuth(); err != nil {
-			return proxyCreds{}, err // which account is active is unknown: refresh nothing
-		}
-		fresh, ok := v[a.UUID]
+	p.refreshMu.Lock()
+	_, held := p.refreshWait.waiting(a.UUID, time.Now())
+	p.refreshMu.Unlock()
+	if o.expiresSoon() && !held {
+		fresh, err := refreshForSession(a)
 		switch {
-		case !ok:
-			return proxyCreds{}, fmt.Errorf("%s left the vault", a.Email)
-		case activeUUID(v) == a.UUID:
-			return proxyCreds{}, errBecameActive
-		}
-		if err := refreshParked(v, fresh); err != nil && (errors.Is(err, errNeedsReauth) || fresh.OAuth.expired()) {
+		case err == nil:
+			o = fresh
+		case errors.Is(err, errBecameActive), errors.Is(err, errNeedsReauth):
 			return proxyCreds{}, err
+		default:
+			p.refreshMu.Lock()
+			wait := p.refreshWait.penalise(a.UUID, err, time.Now())
+			p.refreshMu.Unlock()
+			log.Printf("vibemon proxy: refresh of %s failed, next try in %s: %v", a.Email, wait.Round(time.Second), err)
+			if fresh.AccessToken != "" {
+				o = fresh
+			}
 		}
-		o = fresh.OAuth
+	}
+	if o.expired() {
+		return proxyCreds{}, fmt.Errorf("%s: token expired and not refreshed", a.Email)
 	}
 	return proxyCreds{token: o.AccessToken, email: a.Email, uuid: a.UUID, parked: true}, nil
+}
+
+// refreshForSession refreshes a parked account's token under vault.lock, the way takeOver readies an
+// account before a switch, and only while the account is still parked there (rule 3). It returns
+// the token the vault holds afterwards, refreshed or not.
+func refreshForSession(a *Account) (OAuth, error) {
+	unlock := lockVault()
+	defer unlock()
+	v, err := loadVault()
+	if err != nil {
+		return OAuth{}, err
+	}
+	if _, err := ccOAuth(); err != nil {
+		return OAuth{}, err // which account is active is unknown: refresh nothing
+	}
+	fresh, ok := v[a.UUID]
+	switch {
+	case !ok:
+		return OAuth{}, fmt.Errorf("%s left the vault", a.Email)
+	case activeUUID(v) == a.UUID:
+		return OAuth{}, errBecameActive
+	}
+	err = refreshParked(v, fresh)
+	return fresh.OAuth, err
 }
 
 // shortID keeps log lines readable; a session id is no secret.

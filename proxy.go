@@ -132,6 +132,10 @@ type authProxy struct {
 	// as the active login. pool is what it assigns from.
 	sessions *sessionBook
 	pool     *ttlCache[poolView]
+	// refreshWait holds back a parked token's refresh after one failed (rule 4): the unexpired token
+	// is sent meanwhile, and an expired one keeps its account from being placed until then.
+	refreshMu   sync.Mutex
+	refreshWait backoffs
 	// lastNotice keeps a refusal from posting the same notice for every request.
 	noticeMu   sync.Mutex
 	lastNotice string

@@ -109,7 +109,7 @@ type monitor struct {
 	// sessions is the auth proxy's session affinity, which this process serves.
 	sessions *sessionBook
 	// Per-account "do not call before" state, so one failing account cannot keep hammering the API.
-	backoff map[string]backoffState
+	backoff backoffs
 }
 
 type backoffState struct {
@@ -132,10 +132,24 @@ func (h *heldAccount) set(key string) { h.v.Store(key) }
 // penalise records a failed fetch and returns how long that account is now benched. The server's
 // own Retry-After wins over our guess whenever it sends one.
 func (m *monitor) penalise(uuid string, err error) time.Duration {
-	if m.backoff == nil {
-		m.backoff = map[string]backoffState{}
+	return m.backoff.penalise(uuid, err, time.Now())
+}
+
+// benched reports whether an account is still serving a backoff, and for how much longer.
+func (m *monitor) benched(uuid string) (backoffState, bool) {
+	return m.backoff.waiting(uuid, time.Now())
+}
+
+// backoffs is per-account "do not call before" after failed calls: doubling from backoffBase up to
+// backoffCap, and the server's own Retry-After whenever it sends one. The monitor keeps one for usage
+// polls, the auth proxy one for parked-token refreshes. Not safe for concurrent use.
+type backoffs map[string]backoffState
+
+func (b *backoffs) penalise(key string, err error, now time.Time) time.Duration {
+	if *b == nil {
+		*b = backoffs{}
 	}
-	s := m.backoff[uuid]
+	s := (*b)[key]
 	s.failures++
 
 	wait := backoffBase << min(s.failures-1, 8)
@@ -150,15 +164,14 @@ func (m *monitor) penalise(uuid string, err error) time.Duration {
 	}
 	wait = min(wait, backoffCap)
 
-	s.until = time.Now().Add(wait)
-	m.backoff[uuid] = s
+	s.until = now.Add(wait)
+	(*b)[key] = s
 	return wait
 }
 
-// benched reports whether an account is still serving a backoff, and for how much longer.
-func (m *monitor) benched(uuid string) (backoffState, bool) {
-	s, ok := m.backoff[uuid]
-	if !ok || time.Now().After(s.until) {
+func (b backoffs) waiting(key string, now time.Time) (backoffState, bool) {
+	s, ok := b[key]
+	if !ok || now.After(s.until) {
 		return backoffState{}, false
 	}
 	return s, true

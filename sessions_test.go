@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -457,5 +458,84 @@ func TestSessionReserveIsHard(t *testing.T) {
 	at(100, 0)
 	if post("s2"); strings.Join(r.seen()[1:], " ") != "OLD-ACCESS:s2" {
 		t.Errorf("no reserve involved: the request goes upstream as before, upstream saw %v", r.seen())
+	}
+}
+
+// tokenEndpoint answers every refresh with status (and Retry-After, when set) and counts the calls.
+func tokenEndpoint(t *testing.T, status int, retryAfter string) *atomic.Int32 {
+	t.Helper()
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
+		}
+		w.WriteHeader(status)
+		io.WriteString(w, `{"error":"no"}`)
+	}))
+	t.Cleanup(srv.Close)
+	old := tokenURL
+	tokenURL = srv.URL
+	t.Cleanup(func() { tokenURL = old })
+	return &hits
+}
+
+// A refresh the token endpoint throttles is not asked again before its Retry-After: the token, still
+// good for minutes, goes out meanwhile, and a throttle never reads as a dead login (rule 4).
+func TestSessionRefreshBacksOff(t *testing.T) {
+	r := sessionProxy(t)
+	hits := tokenEndpoint(t, http.StatusTooManyRequests, "600")
+	r.v["uuid-b"].OAuth.ExpiresAt = time.Now().Add(4 * time.Minute).UnixMilli()
+	if err := saveVault(r.v); err != nil {
+		t.Fatal(err)
+	}
+	if err := savePrefs(prefs{Order: []string{"uuid-b"}}); err != nil {
+		t.Fatal(err)
+	}
+	for range 10 {
+		postSession(t, r.base, "s1")
+	}
+	if n := hits.Load(); n != 1 {
+		t.Errorf("%d refresh attempts for 10 requests against a 429 with Retry-After 600, want 1", n)
+	}
+	if got := r.seen(); len(got) != 10 || got[9] != "B-ACCESS:s1" {
+		t.Errorf("the unexpired token must go out meanwhile: %v", got)
+	}
+	if stored, _ := loadVault(); stored["uuid-b"].NeedsReauth {
+		t.Error("a throttle must never flag a dead login")
+	}
+}
+
+// An expired token whose refresh failed for a passing reason keeps its account from being placed
+// until the next try; a refresh the token endpoint rejects flags the login as dead, as the monitor's
+// parked path does.
+func TestSessionExpiredTokenWaitsOrDies(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		dead   bool
+	}{{"server fault", http.StatusServiceUnavailable, false}, {"rejected grant", http.StatusBadRequest, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := sessionProxy(t)
+			hits := tokenEndpoint(t, tc.status, "")
+			r.v["uuid-b"].OAuth.ExpiresAt = time.Now().Add(-time.Minute).UnixMilli()
+			if err := saveVault(r.v); err != nil {
+				t.Fatal(err)
+			}
+			if err := savePrefs(prefs{Order: []string{"uuid-b", "uuid-c"}}); err != nil {
+				t.Fatal(err)
+			}
+			postSession(t, r.base, "s1")
+			postSession(t, r.base, "s2")
+			if got := strings.Join(r.seen(), " "); got != "C-ACCESS:s1 C-ACCESS:s2" {
+				t.Errorf("b cannot serve: upstream saw %s", got)
+			}
+			if n := hits.Load(); n != 1 {
+				t.Errorf("%d refresh attempts, want 1", n)
+			}
+			if stored, _ := loadVault(); stored["uuid-b"].NeedsReauth != tc.dead {
+				t.Errorf("NeedsReauth = %v, want %v", stored["uuid-b"].NeedsReauth, tc.dead)
+			}
+		})
 	}
 }
