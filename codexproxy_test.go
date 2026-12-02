@@ -64,6 +64,15 @@ func (c *clock) add(d time.Duration) {
 // pool and now replace the vault, the real homes and the clock.
 func codexProxyTo(t *testing.T, upstream http.HandlerFunc, pool func(current string) ([]codexAccount, error), now func() time.Time) string {
 	t.Helper()
+	base, _ := codexProxySettling(t, upstream, pool, now)
+	return base
+}
+
+// codexProxySettling is codexProxyTo with settle, which waits until the proxy holds no exchange: a
+// client has its whole answer a moment before the proxy closes the response and records the end, so
+// a test stepping the clock waits for that first.
+func codexProxySettling(t *testing.T, upstream http.HandlerFunc, pool func(current string) ([]codexAccount, error), now func() time.Time) (base string, settle func()) {
+	t.Helper()
 	sandbox(t)
 	t.Setenv("VIBEMON_CODEX_PROXY_ADDR", "")
 	up := httptest.NewServer(upstream)
@@ -72,9 +81,23 @@ func codexProxyTo(t *testing.T, upstream http.HandlerFunc, pool func(current str
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := httptest.NewServer(newCodexProxy(u, pool, now))
+	h, proxy := codexProxyWith(u, pool, now)
+	p := httptest.NewServer(h)
 	t.Cleanup(p.Close)
-	return p.URL
+	return p.URL, func() {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+			proxy.activity.Lock()
+			n := proxy.inFlight
+			proxy.activity.Unlock()
+			if n == 0 {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("the proxy still holds %d exchanges", n)
+			}
+		}
+	}
 }
 
 func poolOf(pool []codexAccount) func(string) ([]codexAccount, error) {
@@ -464,7 +487,7 @@ func TestCodexProxyRepicksOnlyAfterAnIdleGap(t *testing.T) {
 	clk := &clock{t: time.Now()}
 	release := make(chan struct{})
 	var seen []string
-	base := codexProxyTo(t, func(w http.ResponseWriter, r *http.Request) {
+	base, settle := codexProxySettling(t, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		seen = append(seen, tagOf(r))
 		mu.Unlock()
@@ -482,11 +505,13 @@ func TestCodexProxyRepicksOnlyAfterAnIdleGap(t *testing.T) {
 	post := func(query string) { postCodex(t, base+"/backend-api/codex/responses"+query, "{}") }
 
 	post("")
+	settle()
 	mu.Lock()
 	pool = []codexAccount{accounts[1], accounts[0]} // b is now further behind its schedule
 	mu.Unlock()
 	clk.add(5 * time.Minute)
 	post("")
+	settle()
 
 	// A stream that runs past the gap holds the account for the request that follows it.
 	streaming := make(chan struct{})
@@ -511,9 +536,11 @@ func TestCodexProxyRepicksOnlyAfterAnIdleGap(t *testing.T) {
 	post("")
 	close(release)
 	<-streaming
+	settle()
 
 	clk.add(codexIdleRepick - time.Second)
 	post("")
+	settle()
 	clk.add(codexIdleRepick)
 	post("")
 
@@ -561,7 +588,7 @@ func TestCodexProxyRepickIsOneStep(t *testing.T) {
 	pool := accounts
 	var seen []string
 	clk := &clock{t: time.Now()}
-	base := codexProxyTo(t, func(w http.ResponseWriter, r *http.Request) {
+	base, settle := codexProxySettling(t, func(w http.ResponseWriter, r *http.Request) {
 		io.ReadAll(r.Body)
 		mu.Lock()
 		seen = append(seen, tagOf(r))
@@ -569,6 +596,7 @@ func TestCodexProxyRepickIsOneStep(t *testing.T) {
 	}, func(string) ([]codexAccount, error) { mu.Lock(); defer mu.Unlock(); return pool, nil }, clk.now)
 
 	postCodex(t, base+"/backend-api/codex/responses", "{}") // a
+	settle()
 	mu.Lock()
 	pool = []codexAccount{accounts[1], accounts[0]}
 	mu.Unlock()

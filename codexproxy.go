@@ -107,6 +107,12 @@ type codexProxy struct {
 // newCodexProxy forwards to upstream with the path unchanged and swaps Authorization and
 // ChatGPT-Account-Id for the pooled account's. pool and now are the seams tests replace.
 func newCodexProxy(upstream *url.URL, pool func(current string) ([]codexAccount, error), now func() time.Time) http.Handler {
+	h, _ := codexProxyWith(upstream, pool, now)
+	return h
+}
+
+// codexProxyWith is newCodexProxy with the proxy behind the handler, for tests that wait on it.
+func codexProxyWith(upstream *url.URL, pool func(current string) ([]codexAccount, error), now func() time.Time) (http.Handler, *codexProxy) {
 	p := &codexProxy{pool: pool, now: now, next: http.DefaultTransport, benched: map[string]time.Time{}}
 	rp := &httputil.ReverseProxy{
 		FlushInterval: -1, // SSE: each event goes out the moment it arrives
@@ -139,7 +145,7 @@ func newCodexProxy(upstream *url.URL, pool func(current string) ([]codexAccount,
 			return
 		}
 		rp.ServeHTTP(w, r)
-	})
+	}), p
 }
 
 // RoundTrip counts the exchange as in flight from the moment it holds an account until the
