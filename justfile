@@ -40,15 +40,35 @@ icon:
     sips -z 264 264 "$out" --out "${out%.png}-8x.png" >/dev/null
     open "${out%.png}-8x.png"
 
-# Render the dashboard with seeded accounts and a day of history, and open it in the browser.
+# Render the dashboard with seeded accounts and two weeks of history, and open it in the browser
+# (a static file: the live stream needs `just web-e2e`'s server).
 [macos]
 web-preview:
     #!/usr/bin/env bash
     set -euo pipefail
     dir=$(mktemp -d)
     cp web/htmx.min.js "$dir/"
-    VIBEMON_STATE="$dir/state" VIBEMON_WEB_OUT="$dir/index.html" go test -run TestWebPreview . >/dev/null
+    VIBEMON_WEB_OUT="$dir/index.html" go test -run '^TestWebPreview$' . >/dev/null
     open "$dir/index.html"
+
+# Drive the dashboard in a headless browser against the seeded fixture (TestWebE2EServer: a random
+# loopback port, sandboxed state, never the running app): range switch, a pushed row, a session in
+# flight. Needs bun and an installed Playwright (PLAYWRIGHT_DIR); a directory saves screenshots.
+web-e2e shots="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    pw="${PLAYWRIGHT_DIR:-$HOME/riker/bridge/node_modules/playwright}"
+    command -v bun >/dev/null || { echo "web-e2e: bun is not on PATH" >&2; exit 1; }
+    [ -f "$pw/index.js" ] || { echo "web-e2e: no Playwright at $pw; point PLAYWRIGHT_DIR at a node_modules/playwright directory" >&2; exit 1; }
+    dir=$(mktemp -d)
+    go test -c -o "$dir/vibemon.test" .
+    VIBEMON_E2E_ADDR_FILE="$dir/addr" "$dir/vibemon.test" -test.run '^TestWebE2EServer$' -test.v >"$dir/server.log" 2>&1 &
+    pid=$!
+    trap 'kill $pid 2>/dev/null || true; rm -rf "$dir"' EXIT
+    for _ in $(seq 100); do [ -s "$dir/addr" ] && break; sleep 0.1; done
+    [ -s "$dir/addr" ] || { cat "$dir/server.log" >&2; echo "web-e2e: the fixture server did not start" >&2; exit 1; }
+    PLAYWRIGHT_DIR="$pw" bun hack/web-e2e.ts "$(cat "$dir/addr")" "{{shots}}"
+    wait $pid || { cat "$dir/server.log" >&2; exit 1; }
 
 # Swap the binary in atomically, then restart. Stopping first raced KeepAlive: launchd relaunched the
 # old binary before the copy landed.
