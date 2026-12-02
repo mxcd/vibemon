@@ -2,7 +2,9 @@ package core
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -39,7 +41,8 @@ type HistoryStore interface {
 	// Append queues the samples of a poll; Store stores samples before it returns.
 	Append(samples []model.UsageSample) error
 	Store(samples []model.UsageSample) error
-	Since(since time.Time) ([]model.UsageSample, error)
+	// Since reads on ctx, the caller's: a request that ends stops waiting for the database.
+	Since(ctx context.Context, since time.Time) ([]model.UsageSample, error)
 }
 
 // historyStore is serve's store; nil keeps the file (the desktop, a CLI poll).
@@ -53,7 +56,7 @@ var historyVersion atomic.Int64
 // once and renamed history.jsonl.imported. serve wrote its polls to that file until it had a
 // database, so an upgraded server keeps its charts; on a new state directory there is none.
 func (s *Serve) UseHistory(store HistoryStore) error {
-	if old := readHistory(time.Now().Add(-historyKeep)); len(old) > 0 {
+	if old := readHistoryFile(time.Now().Add(-historyKeep)); len(old) > 0 {
 		// Stored, not queued, before the file goes: a failed write keeps the file for the next start
 		// (review round 2, H).
 		if err := store.Store(modelSamples(old)); err != nil {
@@ -127,21 +130,27 @@ func gaugesOf(u Usage) map[string]float64 {
 	return g
 }
 
-// readHistory returns every sample taken at or after since, in file order. The monitor and the
-// CLI may append out of order by a few seconds; chart builders sort per series.
-func readHistory(since time.Time) []sample {
-	if store := historyStore.Load(); store != nil {
-		stored, err := (*store).Since(since)
-		if err != nil {
-			log.Printf("vibemon: the usage history: %v", err)
-			return nil
-		}
-		out := make([]sample, 0, len(stored))
-		for _, s := range stored {
-			out = append(out, sample{At: s.At, Account: s.Account, Gauges: s.Gauges})
-		}
-		return out
+// historySince returns every sample taken at or after since: from serve's store when it has one,
+// read on ctx, else from history.jsonl. The monitor and the CLI may append out of order by a few
+// seconds; chart builders sort per series.
+func historySince(ctx context.Context, since time.Time) ([]sample, error) {
+	store := historyStore.Load()
+	if store == nil {
+		return readHistoryFile(since), nil
 	}
+	stored, err := (*store).Since(ctx, since)
+	if err != nil {
+		return nil, fmt.Errorf("the usage history: %w", err)
+	}
+	out := make([]sample, 0, len(stored))
+	for _, s := range stored {
+		out = append(out, sample{At: s.At, Account: s.Account, Gauges: s.Gauges})
+	}
+	return out, nil
+}
+
+// readHistoryFile returns every sample of history.jsonl taken at or after since, in file order.
+func readHistoryFile(since time.Time) []sample {
 	f, err := os.Open(historyPath())
 	if err != nil {
 		return nil
@@ -163,7 +172,7 @@ func readHistory(since time.Time) []sample {
 // compactHistory rewrites the file with only the samples newer than since, atomically, so a reader
 // never sees a half-written file.
 func compactHistory(since time.Time) error {
-	kept := readHistory(since)
+	kept := readHistoryFile(since)
 	tmp := historyPath() + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {

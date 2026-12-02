@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mxcd/vibemon/internal/model"
 )
 
 func webFixture(t *testing.T) *monitor {
@@ -988,21 +990,62 @@ func TestDownsampleKeepsShape(t *testing.T) {
 func TestChartsAreCached(t *testing.T) {
 	m := webFixture(t)
 	now := m.state.UpdatedAt
+	charts := func(at time.Time) []chartRow {
+		t.Helper()
+		rows, err := cachedCharts(context.Background(), m.state, defaultCharts, rangeOf("24h"), at, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rows
+	}
 	if err := recordHistory(map[string]Usage{"a": *m.state.Accounts[0].Usage}, now.Add(-time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	first := cachedCharts(m.state, defaultCharts, rangeOf("24h"), now, false)
+	first := charts(now)
 	if len(first) != 1 {
 		t.Fatalf("charts: %v", first)
 	}
-	if again := cachedCharts(m.state, defaultCharts, rangeOf("24h"), now.Add(time.Minute), false); &again[0] != &first[0] {
+	if again := charts(now.Add(time.Minute)); &again[0] != &first[0] {
 		t.Error("nothing changed, the charts must come from the cache")
 	}
 	if err := recordHistory(map[string]Usage{"b": *m.state.Accounts[1].Usage}, now.Add(-time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if rows := cachedCharts(m.state, defaultCharts, rangeOf("24h"), now, false); len(rows) != 2 {
+	if rows := charts(now); len(rows) != 2 {
 		t.Errorf("a new sample in the history must rebuild the charts, got %d rows", len(rows))
+	}
+}
+
+// busyHistory is a store whose reads fail until it is told otherwise.
+type busyHistory struct {
+	memoryHistory
+	busy bool
+}
+
+func (b *busyHistory) Since(ctx context.Context, since time.Time) ([]model.UsageSample, error) {
+	if b.busy {
+		return nil, errors.New("busy")
+	}
+	return b.memoryHistory.Since(ctx, since)
+}
+
+// Review round 5, finding 1: a history read that fails answers the error and is not cached, so the
+// next read builds the charts.
+func TestAFailedHistoryReadIsNotCached(t *testing.T) {
+	m := webFixture(t)
+	now := m.state.UpdatedAt
+	store := &busyHistory{busy: true}
+	store.samples = []model.UsageSample{{Account: "a", At: now.Add(-time.Hour), Gauges: map[string]float64{"Weekly": 10}}}
+	var history HistoryStore = store
+	historyStore.Store(&history)
+	historyVersion.Add(1)
+	t.Cleanup(func() { historyStore.Store(nil) })
+	if rows, err := cachedCharts(context.Background(), m.state, defaultCharts, rangeOf("24h"), now, true); err == nil || rows != nil {
+		t.Fatalf("a failed read: %v, %v", rows, err)
+	}
+	store.busy = false
+	if rows, err := cachedCharts(context.Background(), m.state, defaultCharts, rangeOf("24h"), now, true); err != nil || len(rows) == 0 {
+		t.Fatalf("the read after it: %v, %v", rows, err)
 	}
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -8,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mxcd/vibemon/internal/core"
 	"github.com/mxcd/vibemon/internal/model"
 	"github.com/mxcd/vibemon/internal/service"
 )
@@ -23,6 +25,12 @@ type fakePool struct {
 	refreshes  int
 	onChange   func()
 	chartsAsOf time.Time
+	// history, when set, is read as core's chart cache reads it (webchart.go, cachedCharts): under one
+	// process-wide lock, once per range and change of the pool.
+	history    core.HistoryStore
+	charts     sync.Mutex
+	chartsKey  string
+	generation int
 }
 
 func newFakePool(now time.Time) *fakePool {
@@ -49,6 +57,9 @@ func newFakePool(now time.Time) *fakePool {
 }
 
 func (p *fakePool) changed() {
+	p.mutex.Lock()
+	p.generation++
+	p.mutex.Unlock()
 	if p.onChange != nil {
 		p.onChange()
 	}
@@ -66,7 +77,21 @@ func (p *fakePool) Runs() []model.PoolRun {
 	return slices.Clone(p.runs)
 }
 
-func (p *fakePool) Charts(rangeID string, gauges []string) []model.ChartRow {
+func (p *fakePool) Charts(ctx context.Context, rangeID string, gauges []string) ([]model.ChartRow, error) {
+	if p.history != nil {
+		p.mutex.Lock()
+		key := fmt.Sprintf("%s|%v|%d", rangeID, gauges, p.generation)
+		p.mutex.Unlock()
+		p.charts.Lock()
+		if p.chartsKey != key {
+			if _, err := p.history.Since(ctx, time.Now().Add(-24*time.Hour)); err != nil {
+				p.charts.Unlock()
+				return nil, err
+			}
+			p.chartsKey = key
+		}
+		p.charts.Unlock()
+	}
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 	var rows []model.ChartRow
@@ -82,7 +107,7 @@ func (p *fakePool) Charts(rangeID string, gauges []string) []model.ChartRow {
 			Since: p.chartsAsOf.Add(-24 * time.Hour).UnixMilli(), AsOf: p.chartsAsOf.UnixMilli(), WarnY: &warn, CriticalY: &critical,
 		}}})
 	}
-	return rows
+	return rows, nil
 }
 
 func (p *fakePool) Refresh() {

@@ -123,7 +123,7 @@ func runServe(args []string) error {
 		// The writer has a context of its own: it ends after the engine stopped polling, and the
 		// database closes only once it stored the last samples (review round 2, H).
 		historyContext, stopHistory := context.WithCancel(context.Background())
-		history := startDatabaseHistory(historyContext, app.repositories.history)
+		history := startDatabaseHistory(historyContext, app.database, app.repositories.history)
 		app.beforeClose = func() {
 			stopHistory()
 			history.Wait()
@@ -373,6 +373,7 @@ func keyAdmission(services *serviceSet) *core.KeyAdmission {
 // stores the samples, outside any mutation's transaction (a poll may append while a mutation holds
 // SQLite's write lock, review round 1, finding 7) and outside vault.lock.
 type databaseHistory struct {
+	database   *database.Database
 	repository *repository.HistoryRepository
 	queue      chan []model.UsageSample
 	done       chan struct{}
@@ -385,8 +386,8 @@ const historyRetention = 28 * 24 * time.Hour
 const historyQueue = 256
 
 // startDatabaseHistory starts the writer; it stores what was queued and stops when ctx ends.
-func startDatabaseHistory(ctx context.Context, history *repository.HistoryRepository) *databaseHistory {
-	h := &databaseHistory{repository: history, queue: make(chan []model.UsageSample, historyQueue), done: make(chan struct{})}
+func startDatabaseHistory(ctx context.Context, db *database.Database, history *repository.HistoryRepository) *databaseHistory {
+	h := &databaseHistory{database: db, repository: history, queue: make(chan []model.UsageSample, historyQueue), done: make(chan struct{})}
 	go h.write(ctx)
 	return h
 }
@@ -408,8 +409,18 @@ func (h *databaseHistory) Store(samples []model.UsageSample) error {
 // Wait returns once the writer stored what was queued and stopped (its context ended).
 func (h *databaseHistory) Wait() { <-h.done }
 
-func (h *databaseHistory) Since(since time.Time) ([]model.UsageSample, error) {
-	return h.repository.Since(context.Background(), since)
+// Since reads on a connection beside the caller's transaction (Database.Aside): a rundown read
+// holds its transaction's connection while the charts, under one process-wide lock, read the
+// history; from the main pool that read would wait for a connection those reads hold (review
+// round 5, finding 1).
+func (h *databaseHistory) Since(ctx context.Context, since time.Time) ([]model.UsageSample, error) {
+	var samples []model.UsageSample
+	err := h.database.Aside(ctx, func(ctx context.Context) error {
+		var err error
+		samples, err = h.repository.Since(ctx, since)
+		return err
+	})
+	return samples, err
 }
 
 // write stores every queued append and sweeps the old samples once an hour.

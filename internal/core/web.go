@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -227,7 +228,9 @@ func (m *monitor) shown() panelState {
 	return m.snapshot()
 }
 
-func (m *monitor) page(now time.Time) *webPage {
+// page renders the dashboard as of now; the charts' history is read on ctx, the request's. Charts
+// that cannot be read are left out of this render and logged.
+func (m *monitor) page(ctx context.Context, now time.Time) *webPage {
 	cols, charts, r := loadPrefs().Web.effective()
 	p := &webPage{
 		State: m.shown(), Columns: columns, Shown: setOf(cols),
@@ -235,7 +238,11 @@ func (m *monitor) page(now time.Time) *webPage {
 	}
 	p.ModelName = modelName(p.State)
 	if len(charts) > 0 {
-		p.Charts = cachedCharts(p.State, charts, r, now, m.server)
+		rows, err := cachedCharts(ctx, p.State, charts, r, now, m.server)
+		if err != nil {
+			log.Printf("vibemon: dashboard charts: %v", err)
+		}
+		p.Charts = rows
 	}
 	p.Sessions = m.sessionsView(p.State, now)
 	return p
@@ -336,8 +343,8 @@ func (sf *sentFragments) update(sections []section) []string {
 
 // --- the server --------------------------------------------------------------
 
-func (m *monitor) renderWeb(w http.ResponseWriter, name string) {
-	p := m.page(time.Now())
+func (m *monitor) renderWeb(w http.ResponseWriter, r *http.Request, name string) {
+	p := m.page(r.Context(), time.Now())
 	var buf bytes.Buffer
 	if err := webTmpl.ExecuteTemplate(&buf, name, p); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -409,8 +416,8 @@ func (m *monitor) webHandler() http.Handler {
 	static, _ := fs.Sub(webAssets, "web")
 	mux := http.NewServeMux()
 	mux.Handle("GET /htmx.min.js", http.FileServerFS(static))
-	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) { m.renderWeb(w, "page") })
-	mux.HandleFunc("GET /view", func(w http.ResponseWriter, r *http.Request) { m.renderWeb(w, "view") })
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) { m.renderWeb(w, r, "page") })
+	mux.HandleFunc("GET /view", func(w http.ResponseWriter, r *http.Request) { m.renderWeb(w, r, "view") })
 	mux.HandleFunc("POST /view", func(w http.ResponseWriter, r *http.Request) {
 		if err := r.ParseForm(); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -522,7 +529,7 @@ func (m *monitor) webEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	sent := newSentFragments()
 	send := func() error {
-		sections, err := m.page(time.Now()).sections()
+		sections, err := m.page(r.Context(), time.Now()).sections()
 		if err != nil {
 			log.Printf("vibemon: dashboard render: %v", err)
 			return nil

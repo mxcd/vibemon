@@ -392,14 +392,18 @@ func codexEmailOfHome(home string) string {
 }
 
 // Charts is the rundown of every account over the range (model.ChartRanges; another reads as the
-// default) for the gauges (session, weekly, model), drawn as the loopback dashboard draws it.
-func (s *Serve) Charts(rangeID string, gauges []string) []model.ChartRow {
+// default) for the gauges (session, weekly, model), drawn as the loopback dashboard draws it. The
+// history is read on ctx, the request's.
+func (s *Serve) Charts(ctx context.Context, rangeID string, gauges []string) ([]model.ChartRow, error) {
 	state := s.server.mon.shown()
 	keyOf := map[string]string{}
 	for _, a := range state.Accounts {
 		keyOf[a.Kind+"/"+strings.ToLower(a.Email)] = a.UUID
 	}
-	rows := cachedCharts(state, known(chartGauges, gauges), rangeOf(rangeID), s.server.now(), true)
+	rows, err := cachedCharts(ctx, state, known(chartGauges, gauges), rangeOf(rangeID), s.server.now(), true)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]model.ChartRow, 0, len(rows))
 	for _, row := range rows {
 		converted := model.ChartRow{AccountKey: keyOf[row.Kind+"/"+strings.ToLower(row.Email)], Email: row.Email, Kind: row.Kind}
@@ -408,7 +412,7 @@ func (s *Serve) Charts(rangeID string, gauges []string) []model.ChartRow {
 		}
 		out = append(out, converted)
 	}
-	return out
+	return out, nil
 }
 
 func modelChart(c chart) model.Chart {

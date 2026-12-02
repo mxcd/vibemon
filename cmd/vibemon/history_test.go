@@ -14,7 +14,7 @@ func TestHistoryAppendNeverWaitsForAMutation(t *testing.T) {
 	app := startTestApplication(t, "")
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
-	history := startDatabaseHistory(ctx, app.repositories.history)
+	history := startDatabaseHistory(ctx, app.database, app.repositories.history)
 	sample := model.UsageSample{Account: "codex:x@example.com", At: time.Now().UTC().Truncate(time.Microsecond), Gauges: map[string]float64{"Session": 1}}
 	var waited time.Duration
 	err := app.database.InTransaction(context.Background(), func(ctx context.Context) error {
@@ -30,7 +30,7 @@ func TestHistoryAppendNeverWaitsForAMutation(t *testing.T) {
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		stored, err := history.Since(time.Now().Add(-time.Hour))
+		stored, err := history.Since(context.Background(), time.Now().Add(-time.Hour))
 		if err == nil && len(stored) == 1 {
 			break
 		}

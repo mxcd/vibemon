@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
@@ -457,7 +458,8 @@ var chartCache struct {
 	rows []chartRow
 }
 
-func cachedCharts(state panelState, charted []string, r chartRange, now time.Time, server bool) []chartRow {
+// cachedCharts reads the history on ctx; a read that fails is not cached and answers the error.
+func cachedCharts(ctx context.Context, state panelState, charted []string, r chartRange, now time.Time, server bool) ([]chartRow, error) {
 	asOf := chartTime(state, now)
 	accounts, _ := json.Marshal(state.Accounts)
 	key := fmt.Sprintf("%s|%d|%s|%v|%v|%d|", historyPath(), asOf.UnixNano(), r.ID, charted, server, historyVersion.Load())
@@ -468,8 +470,12 @@ func cachedCharts(state panelState, charted []string, r chartRange, now time.Tim
 	chartCache.Lock()
 	defer chartCache.Unlock()
 	if chartCache.key != key {
-		chartCache.rows = buildCharts(state, readHistory(asOf.Add(-r.Span)), setOf(charted), r, asOf, server)
+		history, err := historySince(ctx, asOf.Add(-r.Span))
+		if err != nil {
+			return nil, err
+		}
+		chartCache.rows = buildCharts(state, history, setOf(charted), r, asOf, server)
 		chartCache.key = key
 	}
-	return chartCache.rows
+	return chartCache.rows, nil
 }

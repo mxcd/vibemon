@@ -19,7 +19,7 @@ import (
 type Pool interface {
 	Accounts() []model.PoolAccount
 	Runs() []model.PoolRun
-	Charts(rangeID string, gauges []string) []model.ChartRow
+	Charts(ctx context.Context, rangeID string, gauges []string) ([]model.ChartRow, error)
 	Refresh()
 	AddClaudeLogin(raw []byte, admit Admit) (string, error)
 	AddClaudeToken(email, token string, admit Admit) (string, error)
@@ -147,8 +147,12 @@ func (s *PoolService) Rundown(ctx context.Context, rangeID string, gauges []stri
 	if err != nil {
 		return nil, err
 	}
+	charts, err := s.pool.Charts(ctx, rangeID, gauges)
+	if err != nil {
+		return nil, err
+	}
 	var rows []model.ChartRow
-	for _, row := range s.pool.Charts(rangeID, gauges) {
+	for _, row := range charts {
 		if a.uses(row.AccountKey) {
 			rows = append(rows, row)
 		}

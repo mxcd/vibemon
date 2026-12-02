@@ -47,10 +47,39 @@ The macOS menu bar app, its plain-HTML panel and settings window, a bare `vibemo
 | D10 | One public listener: `/v1/`, `/backend-api/`, `/api/hello` go to the existing admission; `/api/v1`, `/auth`, `/assets` and the app go to the new router (gin). The loopback htmx dashboard (`VIBEMON_WEB`) stays as it is in serve and on the desktop. | V2 of the server-mode plan (one host, one port) holds; the desktop dashboard is not touched. |
 | D11 | The dashboard: Vue 3 + TS + vue-router + vue-i18n + date-fns (govengers/ui D3), pieces copied from govengers/ui @ 9fe8ba1, quick mode, preset `neutral`, livewire's generated TypeScript client (`cmd/generate`). Built by `just web-build` with bun into `internal/web/dist`, embedded. The "no npm, no frontend build step" rule of `CLAUDE.md` now covers the Wails panel only. | The order. Charts reuse `webchart.go`'s server-side SVG (an object read answers them), so the rundown is not drawn twice. |
 | D12 | New server config through govengers/config v2 (env, validated at start, no `.env` read: a CLI runs in any directory), wide events through govengers/wide-event-logger, metrics through client_golang on the ops listener next to serve's hand-written ones (both rendered on `/metrics`). `server.json` stays for the run-token endpoints and is optional with an IdP. | The standards for new code; converting the existing metrics and `server.json` is outside this order. |
-| D13 | serve keeps its usage history in the database (`usage_samples`, 28 days), through a `HistoryStore` core consults; a `history.jsonl` in the state directory is moved in once at the start. The desktop keeps the file. | Scope addition 3. serve wrote its polls to `history.jsonl` until it had a database, so the import at the start keeps an upgraded server's charts; a Mac's history is loaded by SQL (D14). |
+| D13 | serve keeps its usage history in the database (`usage_samples`, 28 days), through a `HistoryStore` core consults; a `history.jsonl` in the state directory is moved in once at the start. The desktop keeps the file. | Scope addition 3. serve wrote its polls to `history.jsonl` until it had a database, so the import at the start keeps an upgraded server's charts; a Mac's history is loaded by SQL (D14). The charts read it beside the transaction of the read that asks for them (`Database.Aside`, review round 5). |
 | D14 | Moving a Mac's accounts to a server is not part of the app (MaPa, 03.12.2026). An operator adds each account through the write API (`addAccount` with method `login`, `token` or `key`; `setReserve`, `setOrder` with an admin's key), checks that the server polls it, then removes it on the Mac with `vibemon remove`; the Mac's `history.jsonl` is loaded once into `usage_samples` by SQL. The README's "Moving accounts to a server" names the payloads, the order and the history mapping. The handover built in phase 9 and hardened in review rounds 1 to 3 is removed: `vibemon handover`, `POST /api/v1/handover` and `/handover/status`, the bundle with its transfer id and receipt, the transfer id on vault entries, and `exec`'s per-account turn lock with the re-read of the account under it, which only the handover took. What those rounds added to the write API stays: the admission under vault.lock (`writableBy`, `claimFresh` through `Database.Exclusive`), a removed ChatGPT login's `auth.json` deleted under its refresh lock, the server's removal failing closed without vault.lock. `vibemon remote` keeps the handover's https-only, no-redirect client. | A one-time move of a handful of accounts does not carry a protocol of its own with a lock in `exec`; the write API already decides ownership under vault.lock, and the operator holds the one-refresher rule by the order of the steps. |
 | D15 | The Mac as a client: Claude Code and codex point at the server with an inference key (`vibemon remote env`), `vibemon remote status` reads the overview with a read key. The menu bar panel does not follow a server. | Works with phase 6 as built; the panel's remote mode is a change to the desktop app the order keeps unchanged. |
 | D16 | The image: `docker/vibemon.Dockerfile` (bun, then Go cross-compiled with `CGO_ENABLED=0`, distroless nonroot 65532, `/data` volume), `deploy/vibemon.yaml` as an example. Release on a tag `v*`: tests, the image to `ghcr.io/mxcd/vibemon` (version, tag, `sha-<short>`, amd64 and arm64), linux and darwin binaries, the GitHub release. | Scope additions 1 and 2. |
+
+## Connections beside a transaction (review round 5)
+
+On PostgreSQL every livewire read and mutation holds one connection of the main pool for its
+transaction. Anything it needs a second connection for comes from a side pool (`Database.Exclusive`
+for the claims of `addAccount`, `Database.Aside` for the history reads of the charts: two
+connections each, a bounded wait answering busy, `lock_timeout` 5 s, `statement_timeout` 30 s,
+Aside's read only), never from the main pool, or as many of them at once as the pool has
+connections wait for ever (rounds 4 and 5 found two such paths). What the audit of round 5 checked,
+each a path that holds a transaction's connection or a process-wide lock and what it waits for:
+
+| Path | Waits for | Verdict |
+|---|---|---|
+| reads `me`, `overview`, `users`, `apiKeys`, `auditLog` | statements on the read's transaction; the overview's pool state is memory and prefs files | one connection |
+| read `rundown` (REST and live subscriptions), the loopback dashboard's page and stream | the history under the charts' process-wide lock (`cachedCharts`) | fixed: `databaseHistory.Since` runs on `Aside` with the request's context; a failed read is not cached (`TestRundownReadsLeaveThePoolUsable`, `TestAsideNeverWaitsForAReadsConnection`) |
+| mutation `addAccount` | the claim under vault.lock | fixed in round 4: `Exclusive` (`TestABurstOfAddsLeavesThePoolUsable`) |
+| mutations `removeAccount`, `share`, `unshare`, `setReserve`, `setOrder`, `refreshUsage`, `createApiKey`, `revokeApiKey` | statements on the mutation's transaction; prefs files; the vault after the commit (`AfterCommit`, connection released) | one connection |
+| mutations `setUserRole`, `setUserActive` | `InTransaction` joins the mutation's transaction; `LockAdmins` waits for a row lock another transaction holds, never for a connection | one connection |
+| the audit entry | in the mutation's transaction; a failed call's entry after the rollback | one connection |
+| rollback work (`OnRollback`) | vault.lock, before the rollback; vault.lock's holders (the poll, a claim) never wait for a main pool connection | no cycle |
+| REST authentication (API key, session, `Member`), the socket's identification and re-validation | statements before any transaction begins | no connection held |
+| the proxy's key admission (`Resolve`, `Usable`) | statements on the request's context, outside `server.mu` | no connection held |
+| the history writer, the hourly sweep, the session sweep, `followAccessChanges`, `pumpPoolChanges` | goroutines that hold nothing while they wait | no cycle |
+| core's locks: vault.lock, the monitor, `server.mu`, change hooks, the sessions book, fleet.json | no database call under them (the poll's history only queues) | no cycle |
+| readiness | the main pool's ping within 3 s | reflects a wedged pool |
+| SQLite | a read holds no connection of its transaction (no BEGIN); a write holds the write lock and its connection, and every statement of it runs on that transaction (`Exclusive` joins it); other writers wait for the lock within the busy timeout | no cycle |
+
+The history import at the start (`UseHistory`, `Store`) runs on `context.Background()` before
+anything is served.
 
 ## Configuration (new, all optional unless OIDC is wanted)
 

@@ -38,36 +38,47 @@ const (
 var migrations embed.FS
 
 // Options says which database to open: PostgreSQL at URL when it is set, else SQLite at SQLitePath.
-// ExclusiveWait is how long Exclusive waits for a connection on PostgreSQL, 0 for 10 s.
+// SideWait is how long Exclusive and Aside wait for a connection of their pools on PostgreSQL, 0 for
+// 10 s.
 type Options struct {
-	URL           string
-	SQLitePath    string
-	ExclusiveWait time.Duration
+	URL        string
+	SQLitePath string
+	SideWait   time.Duration
 }
 
-// The connections Exclusive runs on, PostgreSQL only: a pool of their own, so a claim never waits
-// for a connection a mutation holds while that mutation waits for its claim (review round 4,
-// finding 1). Each waits for a row lock at most exclusiveLockTimeout, so nothing under vault.lock
-// waits without end.
+// On PostgreSQL, work that runs while a livewire transaction holds a connection of the main pool and
+// needs a connection of its own takes it from a side pool, never from the main one: otherwise as
+// many of those transactions at once as the main pool has connections each wait for a second one,
+// for ever. Exclusive's pool serves the claims of addAccount (review round 4, finding 1), Aside's the
+// history reads of the charts (review round 5, finding 1). Each waits a bounded time for a
+// connection and answers model.ErrBusy past it; each statement on them ends after
+// sideStatementTimeout, a wait for a row lock after sideLockTimeout, so nothing under vault.lock or
+// the charts' lock waits without end.
 const (
-	exclusiveConnections   = 2
-	defaultExclusiveWait   = 10 * time.Second
-	exclusiveLockTimeout   = "5s"
-	exclusiveStatementTime = "30s"
+	sideConnections      = 2
+	defaultSideWait      = 10 * time.Second
+	sideLockTimeout      = "5s"
+	sideStatementTimeout = "30s"
 	// pingWait bounds readiness: a pool that hands out no connection reads as not ready at once.
 	pingWait = 3 * time.Second
 )
+
+// sidePool is a pool beside the main one, PostgreSQL only.
+type sidePool struct {
+	name string // what it serves, for the busy answer
+	db   *sql.DB
+	pool *pgxpool.Pool
+}
 
 // Database is the open database with the change feed every write reports to.
 type Database struct {
 	dialect Dialect
 	db      *sql.DB
 	pool    *pgxpool.Pool // PostgreSQL only, under db
-	// PostgreSQL only: Exclusive's pool (exclusiveConnections), under exclusive.
-	exclusive     *sql.DB
-	exclusivePool *pgxpool.Pool
-	exclusiveWait time.Duration
-	feed          *ChangeFeed
+	// PostgreSQL only: Exclusive's and Aside's pools, and how long each waits for a connection.
+	exclusive, aside *sidePool
+	sideWait         time.Duration
+	feed             *ChangeFeed
 }
 
 // Open opens the database the options name; it does not migrate it.
@@ -76,24 +87,20 @@ func Open(ctx context.Context, options *Options) (*Database, error) {
 		return nil, errors.New("database: Options needs a URL or a SQLitePath")
 	}
 	if options.URL != "" {
-		wait := options.ExclusiveWait
+		wait := options.SideWait
 		if wait <= 0 {
-			wait = defaultExclusiveWait
+			wait = defaultSideWait
 		}
 		return openPostgres(ctx, options.URL, wait)
 	}
 	return openSQLite(ctx, options.SQLitePath)
 }
 
-func openPostgres(ctx context.Context, url string, exclusiveWait time.Duration) (*Database, error) {
+func openPostgres(ctx context.Context, url string, sideWait time.Duration) (*Database, error) {
 	config, err := pgxpool.ParseConfig(url)
 	if err != nil {
 		return nil, fmt.Errorf("database: open PostgreSQL: %w", err)
 	}
-	exclusiveConfig := config.Copy()
-	exclusiveConfig.MaxConns, exclusiveConfig.MinConns = exclusiveConnections, 0
-	exclusiveConfig.ConnConfig.RuntimeParams["lock_timeout"] = exclusiveLockTimeout
-	exclusiveConfig.ConnConfig.RuntimeParams["statement_timeout"] = exclusiveStatementTime
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
 		return nil, fmt.Errorf("database: open PostgreSQL: %w", err)
@@ -102,15 +109,45 @@ func openPostgres(ctx context.Context, url string, exclusiveWait time.Duration) 
 		pool.Close()
 		return nil, fmt.Errorf("database: reach PostgreSQL: %w", err)
 	}
-	exclusivePool, err := pgxpool.NewWithConfig(ctx, exclusiveConfig)
+	exclusive, err := openSidePool(ctx, config, "claim", nil)
 	if err != nil {
 		pool.Close()
-		return nil, fmt.Errorf("database: open PostgreSQL: %w", err)
+		return nil, err
 	}
-	exclusive := stdlib.OpenDBFromPool(exclusivePool)
-	exclusive.SetMaxOpenConns(exclusiveConnections)
-	return &Database{dialect: Postgres, db: stdlib.OpenDBFromPool(pool), pool: pool, exclusive: exclusive,
-		exclusivePool: exclusivePool, exclusiveWait: exclusiveWait, feed: NewChangeFeed()}, nil
+	// Aside only reads: a statement that would write there fails instead.
+	aside, err := openSidePool(ctx, config, "history read", map[string]string{"default_transaction_read_only": "on"})
+	if err != nil {
+		exclusive.close()
+		pool.Close()
+		return nil, err
+	}
+	return &Database{dialect: Postgres, db: stdlib.OpenDBFromPool(pool), pool: pool, exclusive: exclusive, aside: aside,
+		sideWait: sideWait, feed: NewChangeFeed()}, nil
+}
+
+// openSidePool opens a pool of sideConnections on the main pool's configuration, with the side
+// timeouts and params on every connection.
+func openSidePool(ctx context.Context, config *pgxpool.Config, name string, params map[string]string) (*sidePool, error) {
+	side := config.Copy()
+	side.MaxConns, side.MinConns = sideConnections, 0
+	side.ConnConfig.RuntimeParams["lock_timeout"] = sideLockTimeout
+	side.ConnConfig.RuntimeParams["statement_timeout"] = sideStatementTimeout
+	for key, value := range params {
+		side.ConnConfig.RuntimeParams[key] = value
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, side)
+	if err != nil {
+		return nil, fmt.Errorf("database: open PostgreSQL's %s pool: %w", name, err)
+	}
+	db := stdlib.OpenDBFromPool(pool)
+	db.SetMaxOpenConns(sideConnections)
+	return &sidePool{name: name, db: db, pool: pool}, nil
+}
+
+func (p *sidePool) close() error {
+	err := p.db.Close()
+	p.pool.Close()
+	return err
 }
 
 // openSQLite opens the file in WAL mode with every transaction BEGIN IMMEDIATE: a transaction takes
@@ -157,9 +194,10 @@ func (d *Database) Ping(ctx context.Context) error {
 // Close closes the database.
 func (d *Database) Close() error {
 	err := d.db.Close()
-	if d.exclusive != nil {
-		err = errors.Join(err, d.exclusive.Close())
-		d.exclusivePool.Close()
+	for _, side := range []*sidePool{d.exclusive, d.aside} {
+		if side != nil {
+			err = errors.Join(err, side.close())
+		}
 	}
 	if d.pool != nil {
 		d.pool.Close()
@@ -208,7 +246,7 @@ type Executor interface {
 	QueryRowContext(ctx context.Context, query string, arguments ...any) *sql.Row
 }
 
-// Executor is the engine's transaction when ctx carries one, else the connection Exclusive
+// Executor is the engine's transaction when ctx carries one, else the connection Exclusive or Aside
 // reserved, else the database, each speaking the dialect's placeholders.
 func (d *Database) Executor(ctx context.Context) Executor {
 	if transaction := transactionFrom(ctx); transaction != nil {
@@ -234,17 +272,35 @@ func (d *Database) Exclusive(ctx context.Context, operation func(ctx context.Con
 	if d.dialect == SQLite {
 		return d.InTransaction(ctx, operation)
 	}
-	wait, cancel := context.WithTimeout(ctx, d.exclusiveWait)
-	connection, err := d.exclusive.Conn(wait)
+	return d.onSide(ctx, d.exclusive, operation)
+}
+
+// Aside runs a read beside the transaction in ctx, never in it and never on the main pool's
+// connections: on PostgreSQL on a connection of Aside's own pool, waited for a bounded time (past it
+// model.ErrBusy), so a read that holds its transaction's connection never needs a second one of the
+// same pool (review round 5, finding 1). On SQLite on the database, where a read takes no lock and
+// holds no connection of its transaction.
+func (d *Database) Aside(ctx context.Context, operation func(ctx context.Context) error) error {
+	detached := livewire.WithTransaction(ctx, nil)
+	if d.dialect == SQLite {
+		return operation(detached)
+	}
+	return d.onSide(ctx, d.aside, operation)
+}
+
+// onSide runs operation on a connection of the side pool, outside any transaction in ctx.
+func (d *Database) onSide(ctx context.Context, side *sidePool, operation func(ctx context.Context) error) error {
+	wait, cancel := context.WithTimeout(ctx, d.sideWait)
+	connection, err := side.db.Conn(wait)
 	cancel()
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-			return fmt.Errorf("%w: no connection for a claim within %s", model.ErrBusy, d.exclusiveWait)
+			return fmt.Errorf("%w: no connection for a %s within %s", model.ErrBusy, side.name, d.sideWait)
 		}
 		return err
 	}
 	defer func() { _ = connection.Close() }()
-	detached := livewire.WithTransaction(ctx, nil) // the mutation's transaction stays outside
+	detached := livewire.WithTransaction(ctx, nil) // the caller's transaction stays outside
 	return operation(context.WithValue(detached, connectionKey{}, connection))
 }
 

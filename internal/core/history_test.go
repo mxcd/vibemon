@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"os"
 	"strings"
@@ -24,10 +25,10 @@ func TestHistoryRoundTrip(t *testing.T) {
 	if err := recordHistory(fresh, now); err != nil {
 		t.Fatal(err)
 	}
-	if got := readHistory(now.Add(-time.Hour)); len(got) != 2 {
+	if got := readHistoryFile(now.Add(-time.Hour)); len(got) != 2 {
 		t.Fatalf("want the 2 fresh samples, got %d", len(got))
 	}
-	all := readHistory(time.Time{})
+	all := readHistoryFile(time.Time{})
 	if len(all) != 3 || all[0].Account != "a" || all[0].Gauges["Session"] != 10 {
 		t.Fatalf("file order and content: %+v", all)
 	}
@@ -47,7 +48,7 @@ func TestHistoryRoundTrip(t *testing.T) {
 	if err := compactHistory(now.Add(-historyKeep)); err != nil {
 		t.Fatal(err)
 	}
-	if got := readHistory(time.Time{}); len(got) != 2 {
+	if got := readHistoryFile(time.Time{}); len(got) != 2 {
 		t.Fatalf("compaction should drop the 20-day-old sample, kept %d", len(got))
 	}
 	raw, _ := os.ReadFile(historyPath())
@@ -58,7 +59,7 @@ func TestHistoryRoundTrip(t *testing.T) {
 	if err := os.WriteFile(historyPath(), append(raw, []byte(`{"at":"2026-`)...), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := readHistory(time.Time{}); len(got) != 2 {
+	if got := readHistoryFile(time.Time{}); len(got) != 2 {
 		t.Errorf("a corrupt tail line should be skipped, got %d samples", len(got))
 	}
 }
@@ -80,7 +81,7 @@ func TestUseHistoryMovesTheFileIntoTheStore(t *testing.T) {
 	if err := recordHistory(map[string]Usage{"u-b": {Weekly: Gauge{Label: "Weekly", Percent: 3}}}, nowForHistory()); err != nil {
 		t.Fatal(err)
 	}
-	if got := readHistory(nowForHistory().Add(-historyKeep)); len(got) != 2 {
+	if got := readThrough(t, nowForHistory().Add(-historyKeep)); len(got) != 2 {
 		t.Fatalf("read back %+v", got)
 	}
 }
@@ -94,7 +95,7 @@ func (m *memoryHistory) Append(samples []model.UsageSample) error {
 
 func (m *memoryHistory) Store(samples []model.UsageSample) error { return m.Append(samples) }
 
-func (m *memoryHistory) Since(since time.Time) ([]model.UsageSample, error) {
+func (m *memoryHistory) Since(_ context.Context, since time.Time) ([]model.UsageSample, error) {
 	var out []model.UsageSample
 	for _, s := range m.samples {
 		if !s.At.Before(since) {
@@ -123,4 +124,14 @@ func TestUseHistoryKeepsTheFileWhenStoringFails(t *testing.T) {
 	if _, err := os.Stat(historyPath()); err != nil {
 		t.Fatalf("the file went although nothing was stored: %v", err)
 	}
+}
+
+// readThrough reads the history as the charts do: the store when serve set one.
+func readThrough(t *testing.T, since time.Time) []sample {
+	t.Helper()
+	samples, err := historySince(context.Background(), since)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return samples
 }
