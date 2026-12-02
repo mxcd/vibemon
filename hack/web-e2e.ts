@@ -50,6 +50,25 @@ try {
   await page.waitForSelector("#conn[data-state=live]", { timeout: 5000 });
   check(true, "the stream connects and the page says live");
   await page.evaluate(() => ((window as any).__e2e = "same document"));
+  if (shots) mkdirSync(shots, { recursive: true });
+
+  // 0. The crew on a's row: one mascot per live session, in the pose of its state, resting ones only
+  // counted, and a text alternative that says all of it.
+  const crewA = "#accounts tr:has(td.email:has-text('a@x.io')) a.crew";
+  const states = await page.$$eval(`${crewA} .mascot`, (ms: Element[]) => ms.map((m) => m.className.replace("mascot ", "")).join(" "));
+  check(states === "working awake idle", `a's crew draws working, awake, idle (${states})`);
+  const label = await page.getAttribute(crewA, "aria-label");
+  check(label === "3 sessions, 1 working, 1 awake, 1 idle, 2 resting", `a's crew says what it shows (${label})`);
+  check(/^\d\d:\d\d$/.test((await page.getAttribute(`${crewA} .mascot.idle`, "title"))!.split("last seen ")[1]), "a mascot's title has the last seen time as HH:mm");
+  check((await page.$$("#accounts tr:has(td.email:has-text('b@x.io')) .mascot.idle")).length === 1, "b's idle session sits on b's row");
+  check((await page.$$("#accounts tr:has(td.email:has-text('c@x.io')) .mascot.working")).length === 1, "the Codex proxy's sticky account shows one working mascot");
+  const hop = await page.$eval(`${crewA} .mascot.working svg`, (s: Element) => getComputedStyle(s).animationName);
+  check(hop === "hop", `a working mascot hops (${hop})`);
+  if (shots) await (await page.$("#accounts tr:has(td.email:has-text('a@x.io'))"))!.screenshot({ path: join(shots, "mascots-1440.png") });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const still = await page.$eval(`${crewA} .mascot.working svg`, (s: Element) => getComputedStyle(s).animationName);
+  check(still === "none", `reduced motion stops the hop, the pose stays (${still})`);
+  await page.emulateMedia({ reducedMotion: "no-preference" });
 
   // 1. The range switch: charts change in place, the pressed button follows, focus stays.
   const pointsOf = () => page.$$eval("#charts polyline", (ls: Element[]) => ls.map((l) => l.getAttribute("points")).join("|"));
@@ -72,7 +91,7 @@ try {
   // 2. A pushed update with a menu open: one row changes, the table and the menu stay.
   await page.click("summary:text('Columns')");
   await page.evaluate(() => ((document.querySelector("#accounts table") as HTMLElement).dataset.e2e = "kept"));
-  const rowB = await page.$eval("#accounts tr:has(td.email:text-matches('b@x.io'))", (r: Element) => r.id);
+  const rowB = await page.$eval("#accounts tr:has(td.email:has-text('b@x.io'))", (r: Element) => r.id);
   const weeklyB = await page.$eval(`#${rowB}`, (r: Element) => r.textContent);
   await post("/e2e/bump");
   await page.waitForFunction(
@@ -86,18 +105,22 @@ try {
   await page.keyboard.press("Escape");
   check(!(await page.$eval("details:has(summary:text('Columns'))", (d: Element) => (d as HTMLDetailsElement).open)), "Escape closes the menu");
 
-  // 3. A request on a session: in flight while it runs, idle with its status after.
+  // 3. A request on a session: its mascot works while the request runs and is awake after it; the
+  // crew opens the detail, which stays open through the pushes.
+  check(!(await page.$eval("#sessions-detail", (d: Element) => (d as HTMLDetailsElement).open)), "the session detail starts collapsed");
   await post("/e2e/begin");
-  await page.waitForSelector("#sessions tr:has(.mono:text('3f2a9c1d')) .flying", { timeout: 5000 });
-  check(true, "a session shows in flight while its request runs");
+  await page.waitForSelector(`${crewA} .mascot.working[title^='3f2a9c1d']`, { timeout: 5000 });
+  check((await page.getAttribute(crewA, "aria-label"))!.startsWith("3 sessions, 2 working"), "a request in flight puts its mascot to work");
+  await page.click(crewA);
+  await page.waitForSelector("#sessions-detail[open] tr:has(.mono:text('3f2a9c1d')) .flying", { timeout: 5000 });
+  check(true, "the crew opens the detail with the session in flight");
   check(!(await page.content()).includes("3f2a9c1d-6e0b"), "no more than 8 characters of a session id reach the page");
-  if (shots) {
-    mkdirSync(shots, { recursive: true });
-    await (await page.$("#sessions"))!.screenshot({ path: join(shots, "sessions-mid-request.png") });
-  }
+  if (shots) await (await page.$("#sessions"))!.screenshot({ path: join(shots, "sessions-mid-request.png") });
   await post("/e2e/end");
-  await page.waitForSelector("#sessions tr:has(.mono:text('3f2a9c1d')) .status.ok", { timeout: 5000 });
-  check(true, "the session goes idle with its status");
+  await page.waitForSelector(`${crewA} .mascot.awake[title^='3f2a9c1d']`, { timeout: 5000 });
+  check(true, "the finished request leaves its mascot awake, not working");
+  await page.waitForSelector("#sessions-detail[open] tr:has(.mono:text('3f2a9c1d')) .status.ok", { timeout: 5000 });
+  check(true, "the detail stays open through the push and shows the status");
 
   // 4. The value under the pointer.
   const svg = (await page.$("#charts .chart svg"))!;
@@ -120,6 +143,23 @@ try {
   await phone.waitForSelector("#conn[data-state=live]", { timeout: 5000 });
   const width = await phone.evaluate(() => document.documentElement.scrollWidth);
   check(width <= 390, `the page fits 390 px (${width})`);
+  const small = await phone.evaluate(() => {
+    const out: string[] = [];
+    for (const el of document.querySelectorAll("body *")) {
+      const own = Array.from(el.childNodes).some((n) => n.nodeType === 3 && n.textContent!.trim());
+      const box = el.getBoundingClientRect();
+      if (own && box.width > 0 && parseFloat(getComputedStyle(el).fontSize) < 12) out.push(`${el.tagName}.${el.className}`);
+    }
+    // Chart text scales with its viewBox (320 wide): what counts is its size as drawn.
+    for (const t of document.querySelectorAll(".chart svg text")) {
+      const svg = t.closest("svg")!;
+      const px = (parseFloat(getComputedStyle(t).fontSize) * svg.getBoundingClientRect().width) / 320;
+      if (px > 0 && px < 12) out.push(`svg text ${px.toFixed(1)}px`);
+    }
+    return out;
+  });
+  check(small.length === 0, `no text under 12 px at 390 px${small.length ? ": " + [...new Set(small)].join(", ") : ""}`);
+  if (shots) await (await phone.$("#accounts"))!.screenshot({ path: join(shots, "mascots-390.png") });
 
   if (shots) {
     await page.screenshot({ path: join(shots, "after-1440x900.png"), fullPage: true });

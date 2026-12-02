@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"embed"
+	"encoding/json"
 	"fmt"
 	"html/template"
 	"io"
@@ -12,7 +13,6 @@ import (
 	"net/http"
 	"os"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -74,10 +74,11 @@ func modelName(state panelState) string {
 // German layouts, the only ones the dashboard shows dates and times in. The page's fmtTime follows
 // the same rules for what it formats in the browser.
 const (
-	layoutClock   = "15:04"
-	layoutSeconds = "15:04:05"
-	layoutDay     = "02.01."
-	layoutStamp   = "02.01.2006 15:04:05"
+	layoutClock    = "15:04"
+	layoutSeconds  = "15:04:05"
+	layoutDay      = "02.01."
+	layoutDateTime = "02.01.2006 15:04"
+	layoutStamp    = "02.01.2006 15:04:05"
 )
 
 func localTime(t time.Time, layout string) string { return t.Local().Format(layout) }
@@ -162,6 +163,9 @@ var webTmpl = template.Must(template.New("").Funcs(template.FuncMap{
 	"ms":       func(t time.Time) int64 { return t.UnixMilli() },
 	"ago":      ago,
 	"rowOf":    rowOf,
+	"plural":   plural,
+	"mascots":  mascotDefs,
+	"status":   statusText,
 	"y":        yOf,
 	"plot":     func() string { return fmt.Sprintf("%g %g %g %g", plotX0, plotX1, plotY0, plotY1) },
 	"colspan": func(shown map[string]bool) int {
@@ -289,15 +293,12 @@ func skeleton(s section) string {
 	return sk
 }
 
-// update returns the HTML the client lacks, top-level elements each with its id, and records it as
+// update returns the fragments the client lacks, each one element with its id, and records them as
 // sent: a section it never had, or whose skeleton changed (a column, an account, a chart or the
 // range came or went), goes whole; otherwise only its parts that changed.
-func (sf *sentFragments) update(sections []section) string {
-	var b strings.Builder
-	send := func(html string) {
-		b.WriteString(html)
-		b.WriteByte('\n')
-	}
+func (sf *sentFragments) update(sections []section) []string {
+	var out []string
+	send := func(html string) { out = append(out, html) }
 	for _, s := range sections {
 		sk := skeleton(s)
 		old, known := sf.html[s.ID]
@@ -316,128 +317,7 @@ func (sf *sentFragments) update(sections []section) string {
 			}
 		}
 	}
-	return b.String()
-}
-
-// --- sessions ----------------------------------------------------------------
-
-// sessionsView is the auth proxy's sessions as the page shows them: per account, the sessions on it
-// seen in the last hour, the requests without a session id, and the Codex proxy's sticky account.
-// FromFile: the proxy runs in another process, so only sessions.json is known, nothing in flight.
-type sessionsView struct {
-	FromFile bool
-	Groups   []sessionGroup
-	Loose    *sessionLine
-	Codex    *codexView
-}
-
-type sessionGroup struct {
-	Email string
-	Lines []sessionLine
-	More  int // sessions not listed
-}
-
-// Count says how many sessions the group holds, and how many of them it lists.
-func (g sessionGroup) Count() string {
-	n := len(g.Lines) + g.More
-	word := "sessions"
-	if n == 1 {
-		word = "session"
-	}
-	if g.More > 0 {
-		return fmt.Sprintf("%d of %d %s", len(g.Lines), n, word)
-	}
-	return fmt.Sprintf("%d %s", n, word)
-}
-
-// sessionLine is one session. Short is all the page ever carries of its id; "" for the requests
-// without one.
-type sessionLine struct {
-	Short    string
-	Seen     time.Time
-	InFlight int
-	Status   int
-}
-
-type codexView struct {
-	Email    string
-	InFlight int
-}
-
-// sessionsShown is the most sessions listed per account; the rest are counted.
-const sessionsShown = 10
-
-// StatusClass colours a status the way the gauges colour usage.
-func (l sessionLine) StatusClass() string {
-	switch {
-	case l.Status == 0:
-		return "dim"
-	case l.Status >= 500:
-		return "critical"
-	case l.Status >= 400:
-		return "warning"
-	}
-	return "ok"
-}
-
-func (m *monitor) sessionsView(state panelState, now time.Time) sessionsView {
-	var view sessionsView
-	book, traffic := m.sessions, m.watch.snapshot()
-	if m.proxyElsewhere.Load() {
-		book, traffic, view.FromFile = loadSessionBook(sessionsPath(), now), nil, true
-	}
-	if t, ok := traffic[""]; ok && (t.InFlight > 0 || now.Sub(t.At) < sessionIdleRepick) {
-		view.Loose = &sessionLine{Seen: t.At, InFlight: t.InFlight, Status: t.Status}
-	}
-	byAccount := map[string][]sessionLine{}
-	for id, e := range book.entriesSince(time.Time{}) {
-		t := traffic[id]
-		line := sessionLine{Short: shortID(id), Seen: e.Seen, InFlight: t.InFlight, Status: t.Status}
-		if t.At.After(line.Seen) {
-			line.Seen = t.At
-		}
-		if line.InFlight > 0 || now.Sub(line.Seen) < sessionIdleRepick {
-			byAccount[e.Account] = append(byAccount[e.Account], line)
-		}
-	}
-	group := func(email string, lines []sessionLine) {
-		// In flight first, then the most recently seen.
-		slices.SortFunc(lines, func(a, b sessionLine) int {
-			if a.InFlight > 0 != (b.InFlight > 0) {
-				if a.InFlight > 0 {
-					return -1
-				}
-				return 1
-			}
-			if c := b.Seen.Compare(a.Seen); c != 0 {
-				return c
-			}
-			return strings.Compare(a.Short, b.Short)
-		})
-		g := sessionGroup{Email: email, Lines: lines}
-		if len(lines) > sessionsShown {
-			g.Lines, g.More = lines[:sessionsShown], len(lines)-sessionsShown
-		}
-		view.Groups = append(view.Groups, g)
-	}
-	for _, a := range state.Accounts {
-		if lines, ok := byAccount[a.UUID]; ok {
-			group(a.Email, lines)
-			delete(byAccount, a.UUID)
-		}
-	}
-	var unknown []sessionLine
-	for _, lines := range byAccount {
-		unknown = append(unknown, lines...)
-	}
-	if len(unknown) > 0 {
-		group("an account no longer stored", unknown)
-	}
-	if p := runningCodexProxy.Load(); p != nil {
-		email, n := p.live()
-		view.Codex = &codexView{Email: email, InFlight: n}
-	}
-	return view
+	return out
 }
 
 // --- the server --------------------------------------------------------------
@@ -539,7 +419,7 @@ const (
 	webKeepOpen = 30 * time.Second
 )
 
-// webEvents streams the page's changes as "swap" events, each the HTML of the elements to replace
+// webEvents streams the page's changes as "swap" events, each a JSON list of the elements to replace
 // by id (sentFragments.update). The first one after a connect carries every section.
 func (m *monitor) webEvents(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
@@ -565,8 +445,11 @@ func (m *monitor) webEvents(w http.ResponseWriter, r *http.Request) {
 			log.Printf("vibemon: dashboard render: %v", err)
 			return
 		}
-		if html := sent.update(sections); html != "" {
-			writeEvent(w, "swap", html)
+		if fragments := sent.update(sections); len(fragments) > 0 {
+			// One JSON list per event: the page parses each fragment on its own, since a table row
+			// read in one go with a section after it would put the section in table context.
+			data, _ := json.Marshal(fragments)
+			writeEvent(w, "swap", string(data))
 		}
 		flusher.Flush()
 	}

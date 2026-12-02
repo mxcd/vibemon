@@ -43,7 +43,7 @@ func rangeOf(id string) chartRange {
 	return rangeOf(defaultRange)
 }
 
-// Plot area inside the SVG viewBox (0 0 320 100); the template draws the labels around it and the
+// Plot area inside the SVG viewBox (0 0 320 106); the template draws the labels around it and the
 // page reads it back from data-plot for the value under the pointer.
 const (
 	plotX0, plotX1 = 28.0, 312.0

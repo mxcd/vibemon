@@ -113,14 +113,15 @@ type codexProxy struct {
 // runningCodexProxy is the Codex proxy this process serves, nil while none listens.
 var runningCodexProxy atomic.Pointer[codexProxy]
 
-// live is the sticky account, "" before the first pick or after a bench, and the exchanges in flight.
-func (p *codexProxy) live() (email string, inFlight int) {
+// live is the sticky account, "" before the first pick or after a bench, the exchanges in flight and
+// when the last one ended.
+func (p *codexProxy) live() (email string, inFlight int, lastEnd time.Time) {
 	if e := p.sticky.Load(); e != nil {
 		email = *e
 	}
 	p.activity.Lock()
 	defer p.activity.Unlock()
-	return email, p.inFlight
+	return email, p.inFlight, p.lastEnd
 }
 
 // setCurrent makes c the sticky account. Caller holds mu.

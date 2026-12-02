@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -126,7 +127,7 @@ func TestWebRangeSaved(t *testing.T) {
 func TestWebRendersState(t *testing.T) {
 	m := webFixture(t)
 	body := get(t, m.webHandler(), "/")
-	for _, want := range []string{`class="email">a@x.io`, `<span class="rank" title="place in the order auto-switch and the auth proxy move in">2</span>b@x.io`, "<th>Fable</th>", `<span class="pct">97%</span>`, `class="gauge warning"`, "Codex · ChatGPT", "polled ",
+	for _, want := range []string{`class="email"><div class="acct">a@x.io`, `<span class="rank" title="place in the order auto-switch and the auth proxy move in">2</span>b@x.io`, "<th>Fable</th>", `<span class="pct">97%</span>`, `class="gauge warning"`, "Codex · ChatGPT", "polled ",
 		`title="sessions on the auth proxy in the last hour">2</td>`, `id="` + fragmentID("row", "a") + `"`, `resets in <time data-until="`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("page lacks %q", want)
@@ -212,47 +213,49 @@ func TestSentFragmentsUpdate(t *testing.T) {
 			{ID: "charts", HTML: `<section id="charts">` + chart + `</section>`, Parts: []fragment{{"c1", chart}}},
 		}
 	}
-	first := sf.update(page("two", `<div id="c1">x</div>`, "1", ""))
+	first := joined(sf.update(page("two", `<div id="c1">x</div>`, "1", "")))
 	for _, id := range []string{`id="stamp"`, `id="accounts"`, `id="charts"`} {
 		if !strings.Contains(first, id) {
 			t.Errorf("the first send must carry every section, lacks %s", id)
 		}
 	}
-	if got := sf.update(page("two", `<div id="c1">x</div>`, "1", "")); got != "" {
+	if got := joined(sf.update(page("two", `<div id="c1">x</div>`, "1", ""))); got != "" {
 		t.Errorf("nothing changed, sent %q", got)
 	}
 	// A countdown's text is the browser's to tick: a later render is not a change for it.
 	ticked := page("two", `<div id="c1">x</div>`, "1", "")
 	ticked[1].HTML = strings.Replace(ticked[1].HTML, ">5m<", ">4m<", 1)
 	ticked[1].Parts[0].HTML = strings.Replace(ticked[1].Parts[0].HTML, ">5m<", ">4m<", 1)
-	if got := sf.update(ticked); got != "" {
+	if got := joined(sf.update(ticked)); got != "" {
 		t.Errorf("a ticked countdown went out: %q", got)
 	}
-	if got := sf.update(page("TWO", `<div id="c1">x</div>`, "1", "")); got != "<tr id=\"r2\">TWO</tr>\n" {
+	if got := joined(sf.update(page("TWO", `<div id="c1">x</div>`, "1", ""))); got != "<tr id=\"r2\">TWO</tr>" {
 		t.Errorf("one row changed, sent %q", got)
 	}
-	if got := sf.update(page("TWO", `<div id="c1">x</div>`, "2", "")); got != "<span id=\"stamp\">2</span>\n" {
+	if got := joined(sf.update(page("TWO", `<div id="c1">x</div>`, "2", ""))); got != "<span id=\"stamp\">2</span>" {
 		t.Errorf("the stamp changed, sent %q", got)
 	}
-	if got := sf.update(page("TWO", `<div id="c1">x</div>`, "2", `<tr id="r3">new</tr>`)); !strings.HasPrefix(got, `<section id="accounts">`) {
+	if got := joined(sf.update(page("TWO", `<div id="c1">x</div>`, "2", `<tr id="r3">new</tr>`))); !strings.HasPrefix(got, `<section id="accounts">`) {
 		t.Errorf("a new row sends the section whole, sent %q", got)
 	}
 	changedOutside := page("TWO", `<div id="c1">x</div>`, "2", `<tr id="r3">new</tr>`)
 	changedOutside[2].HTML = `<section id="charts" data-range="7d"><div id="c1">x</div></section>`
-	if got := sf.update(changedOutside); !strings.HasPrefix(got, `<section id="charts" data-range="7d">`) {
+	if got := joined(sf.update(changedOutside)); !strings.HasPrefix(got, `<section id="charts" data-range="7d">`) {
 		t.Errorf("a change outside every part sends the section whole, sent %q", got)
 	}
 	both := page("THREE", `<div id="c1">x</div>`, "2", `<tr id="r3">newer</tr>`)
 	both[2] = changedOutside[2]
-	if got := sf.update(both); got != "<tr id=\"r2\">THREE</tr>\n<tr id=\"r3\">newer</tr>\n" {
+	if got := joined(sf.update(both)); got != "<tr id=\"r2\">THREE</tr>\n<tr id=\"r3\">newer</tr>" {
 		t.Errorf("two rows changed, sent %q", got)
 	}
 }
 
+func joined(fragments []string) string { return strings.Join(fragments, "\n") }
+
 // streamClient reads swap events off a running dashboard.
 type streamClient struct {
 	t      *testing.T
-	events chan string
+	events chan []string
 }
 
 func openStream(t *testing.T, srv *httptest.Server) *streamClient {
@@ -266,7 +269,7 @@ func openStream(t *testing.T, srv *httptest.Server) *streamClient {
 	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "text/event-stream" {
 		t.Fatalf("GET /events: %d %s", resp.StatusCode, resp.Header.Get("Content-Type"))
 	}
-	c := &streamClient{t: t, events: make(chan string, 16)}
+	c := &streamClient{t: t, events: make(chan []string, 16)}
 	go func() {
 		defer resp.Body.Close()
 		sc := bufio.NewScanner(resp.Body)
@@ -277,7 +280,11 @@ func openStream(t *testing.T, srv *httptest.Server) *streamClient {
 			case strings.HasPrefix(line, "data: "):
 				data = append(data, strings.TrimPrefix(line, "data: "))
 			case line == "" && data != nil:
-				c.events <- strings.Join(data, "\n")
+				var fragments []string
+				if err := json.Unmarshal([]byte(strings.Join(data, "\n")), &fragments); err != nil {
+					t.Errorf("a swap event is not a JSON list: %v", err)
+				}
+				c.events <- fragments
 				data = nil
 			}
 		}
@@ -291,7 +298,7 @@ func openStream(t *testing.T, srv *httptest.Server) *streamClient {
 	return c
 }
 
-func (c *streamClient) next() string {
+func (c *streamClient) next() []string {
 	c.t.Helper()
 	select {
 	case ev, ok := <-c.events:
@@ -302,14 +309,14 @@ func (c *streamClient) next() string {
 	case <-time.After(3 * time.Second):
 		c.t.Fatal("no event within 3s")
 	}
-	return ""
+	return nil
 }
 
-func topIDs(html string) []string {
+// topIDs is the element id of each fragment.
+func topIDs(fragments []string) []string {
 	var ids []string
-	for _, line := range strings.Split(html, "\n") {
-		// A fragment starts a line; the elements inside one are indented, or headings.
-		if m := regexp.MustCompile(`^<(?:section|div|span|tr) id="([^"]+)"`).FindStringSubmatch(line); m != nil {
+	for _, f := range fragments {
+		if m := regexp.MustCompile(`^<\w+ id="([^"]+)"`).FindStringSubmatch(f); m != nil {
 			ids = append(ids, m[1])
 		}
 	}
@@ -349,9 +356,10 @@ func TestWebEventsStream(t *testing.T) {
 	m.sessions.entries[id] = sessionEntry{Account: "a", Seen: time.Now()}
 	m.sessions.mu.Unlock()
 	m.watch.begin(id)
-	ev := s.next()
-	if got := topIDs(ev); len(got) != 1 || got[0] != "sessions" {
-		t.Fatalf("a request passing the proxy sends the sessions only, got %v", got)
+	frags := s.next()
+	ev := joined(frags)
+	if got := topIDs(frags); len(got) != 2 || got[0] != fragmentID("row", "a") || got[1] != "sessions" {
+		t.Fatalf("a request passing the proxy sends a's row (its crew) and the session detail only, got %v", got)
 	}
 	if !strings.Contains(ev, `<span class="mono">5e551017</span>`) || !strings.Contains(ev, "in flight") {
 		t.Errorf("the session must show by its short id, in flight:\n%s", ev)
@@ -361,12 +369,12 @@ func TestWebEventsStream(t *testing.T) {
 	}
 	m.watch.answered(id, http.StatusTooManyRequests)
 	m.watch.end(id)
-	ev = s.next()
-	if !strings.Contains(ev, `<span class="status warning">429</span>`) {
+	ev = joined(s.next())
+	if !strings.Contains(ev, `<span class="status warning" title="429 Too Many Requests">429</span>`) {
 		// The answer and the end may fold into one send or arrive in two.
-		ev = s.next()
+		ev = joined(s.next())
 	}
-	if !strings.Contains(ev, `<span class="status warning">429</span>`) || strings.Contains(ev, "in flight") {
+	if !strings.Contains(ev, `<span class="status warning" title="429 Too Many Requests">429</span>`) || strings.Contains(ev, "in flight") {
 		t.Errorf("after the answer the session is idle with its status:\n%s", ev)
 	}
 
@@ -379,7 +387,7 @@ func TestWebEventsStream(t *testing.T) {
 		t.Fatalf("POST /range: %v %v", err, resp)
 	}
 	resp.Body.Close()
-	if ev := s.next(); !strings.HasPrefix(ev, `<section id="charts" aria-labelledby="charts-title" data-range="6h"`) {
+	if ev := joined(s.next()); !strings.HasPrefix(ev, `<section id="charts" aria-labelledby="charts-title" data-range="6h"`) {
 		t.Errorf("the range change must send the charts section whole, got %.120q", ev)
 	}
 }
@@ -421,65 +429,6 @@ func TestWebEventsCoalesce(t *testing.T) {
 	defer webClients.Unlock()
 	if len(webClients.m) != 0 {
 		t.Error("a closed stream must unregister its client")
-	}
-}
-
-func TestSessionsView(t *testing.T) {
-	m := webFixture(t)
-	now := time.Now()
-	m.watch = newSessionWatch(nil)
-	m.sessions = &sessionBook{path: sessionsPath(), entries: map[string]sessionEntry{
-		"aaaaaaaa-1111": {Account: "a", Seen: now.Add(-5 * time.Minute)},
-		"bbbbbbbb-2222": {Account: "a", Seen: now.Add(-30 * time.Second)},
-		"cccccccc-3333": {Account: "b", Seen: now.Add(-2 * time.Hour)}, // idle past the hour
-		"dddddddd-4444": {Account: "gone", Seen: now.Add(-time.Minute)},
-	}}
-	m.watch.begin("aaaaaaaa-1111")
-	m.watch.begin("bbbbbbbb-2222")
-	m.watch.answered("bbbbbbbb-2222", 200)
-	m.watch.end("bbbbbbbb-2222")
-	m.watch.begin("")
-
-	v := m.sessionsView(m.state, time.Now())
-	if v.FromFile || len(v.Groups) != 2 || v.Groups[0].Email != "a@x.io" || v.Groups[1].Email != "an account no longer stored" {
-		t.Fatalf("groups: %+v", v.Groups)
-	}
-	a := v.Groups[0].Lines
-	if len(a) != 2 || a[0].Short != "aaaaaaaa" || a[0].InFlight != 1 || a[1].Short != "bbbbbbbb" || a[1].Status != 200 {
-		t.Errorf("a's sessions, in flight first: %+v", a)
-	}
-	if v.Loose == nil || v.Loose.InFlight != 1 {
-		t.Errorf("the request without a session id: %+v", v.Loose)
-	}
-
-	// A separate proxy: sessions.json is all there is, with nothing in flight.
-	m.sessions.mu.Lock()
-	m.sessions.saveLocked(now)
-	m.sessions.mu.Unlock()
-	m.proxyElsewhere.Store(true)
-	v = m.sessionsView(m.state, time.Now())
-	if !v.FromFile || v.Loose != nil || len(v.Groups) != 2 {
-		t.Fatalf("from the file: %+v", v)
-	}
-	for _, l := range v.Groups[0].Lines {
-		if l.InFlight != 0 || l.Status != 0 {
-			t.Errorf("the file knows nothing in flight: %+v", l)
-		}
-	}
-	body := get(t, m.webHandler(), "/")
-	if !strings.Contains(body, "from sessions.json") || strings.Contains(body, "aaaaaaaa-1111") {
-		t.Error("the file view must say where it comes from and show short ids only")
-	}
-}
-
-func TestSessionGroupCount(t *testing.T) {
-	for _, tc := range []struct {
-		lines, more int
-		want        string
-	}{{1, 0, "1 session"}, {3, 0, "3 sessions"}, {10, 4, "10 of 14 sessions"}} {
-		if got := (sessionGroup{Lines: make([]sessionLine, tc.lines), More: tc.more}).Count(); got != tc.want {
-			t.Errorf("%d+%d: %q, want %q", tc.lines, tc.more, got, tc.want)
-		}
 	}
 }
 
@@ -764,8 +713,8 @@ func TestChartsAreCached(t *testing.T) {
 }
 
 // webShowcase is the fixture the preview, the browser test and the screenshots render: two weeks of
-// history with a night the monitor was off, a reserve, sessions on the proxy, one of them in flight,
-// and the Codex proxy's sticky account.
+// history with a night the monitor was off, a reserve, sessions in every state on the proxy, and the
+// Codex proxy's sticky account with an exchange in flight.
 func webShowcase(t *testing.T) *monitor {
 	t.Helper()
 	m := webFixture(t)
@@ -809,24 +758,29 @@ func webShowcase(t *testing.T) *monitor {
 		}
 	}
 
+	// a: one session working, one awake, one idle, two resting; b: one idle after a 429.
 	m.watch = newSessionWatch(webWake)
 	m.sessions = &sessionBook{path: sessionsPath(), entries: map[string]sessionEntry{
+		"5d1e8a3b-7c2f-4e0a-9b6d-3a1c5e7f9b2d": {Account: "a", Seen: now.Add(-2 * time.Minute)},
 		"3f2a9c1d-6e0b-4c55-9d1a-7b8e2f4a6c10": {Account: "a", Seen: now.Add(-12 * time.Second)},
-		"77bc0e12-1f3d-4a9e-8b2c-5d6e7f8a9b0c": {Account: "a", Seen: now.Add(-4 * time.Minute)},
+		"77bc0e12-1f3d-4a9e-8b2c-5d6e7f8a9b0c": {Account: "a", Seen: now.Add(-20 * time.Minute)},
+		"9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d": {Account: "a", Seen: now.Add(-3 * time.Hour)},
+		"1e2d3c4b-5a69-4788-9a1b-2c3d4e5f6a7b": {Account: "a", Seen: now.Add(-5 * time.Hour)},
 		"c0ffee99-2a4b-4c6d-8e0f-1a2b3c4d5e6f": {Account: "b", Seen: now.Add(-25 * time.Minute)},
 	}}
-	m.watch.begin("77bc0e12-1f3d-4a9e-8b2c-5d6e7f8a9b0c")
-	m.watch.answered("77bc0e12-1f3d-4a9e-8b2c-5d6e7f8a9b0c", 200)
-	m.watch.end("77bc0e12-1f3d-4a9e-8b2c-5d6e7f8a9b0c")
-	m.watch.begin("c0ffee99-2a4b-4c6d-8e0f-1a2b3c4d5e6f")
-	m.watch.answered("c0ffee99-2a4b-4c6d-8e0f-1a2b3c4d5e6f", 429)
-	m.watch.end("c0ffee99-2a4b-4c6d-8e0f-1a2b3c4d5e6f")
-	m.watch.begin("")
-	m.watch.answered("", 200)
-	m.watch.end("")
+	for id, t := range map[string]*sessionTraffic{
+		"5d1e8a3b-7c2f-4e0a-9b6d-3a1c5e7f9b2d": {InFlight: 1, At: now.Add(-2 * time.Minute)},
+		"3f2a9c1d-6e0b-4c55-9d1a-7b8e2f4a6c10": {Status: 200, At: now.Add(-12 * time.Second)},
+		"77bc0e12-1f3d-4a9e-8b2c-5d6e7f8a9b0c": {Status: 200, At: now.Add(-20 * time.Minute)},
+		"c0ffee99-2a4b-4c6d-8e0f-1a2b3c4d5e6f": {Status: 429, At: now.Add(-25 * time.Minute)},
+		"":                                     {Status: 200, At: now.Add(-time.Minute)},
+	} {
+		m.watch.sessions[id] = t
+	}
 
 	codex := &codexProxy{now: time.Now}
 	codex.setCurrent(codexCreds{codexAccount: codexAccount{Key: "codex:c@x.io", Email: "c@x.io"}})
+	codex.claim(now) // one exchange in flight, never ended
 	runningCodexProxy.Store(codex)
 	t.Cleanup(func() { runningCodexProxy.Store(nil) })
 	return m

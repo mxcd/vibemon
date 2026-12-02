@@ -106,21 +106,21 @@ func TestCodexProxyLive(t *testing.T) {
 	p := &codexProxy{now: time.Now, benched: map[string]time.Time{}}
 	woken := 0
 	p.onActivity = func() { woken++ }
-	if email, n := p.live(); email != "" || n != 0 {
+	if email, n, _ := p.live(); email != "" || n != 0 {
 		t.Errorf("before any pick: %q %d", email, n)
 	}
 	p.setCurrent(codexCreds{codexAccount: codexAccount{Key: "codex:c@x.io", Email: "c@x.io"}})
 	_, end := p.claim(time.Now())
-	if email, n := p.live(); email != "c@x.io" || n != 1 {
+	if email, n, _ := p.live(); email != "c@x.io" || n != 1 {
 		t.Errorf("one exchange on c: %q %d", email, n)
 	}
 	end()
 	end()
-	if _, n := p.live(); n != 0 || woken != 2 {
-		t.Errorf("after the end: %d in flight, %d wakes, want 0 and 2", n, woken)
+	if _, n, last := p.live(); n != 0 || woken != 2 || last.IsZero() {
+		t.Errorf("after the end: %d in flight, %d wakes, last end %s; want 0, 2 and a time", n, woken, last)
 	}
 	p.benchLocked(codexAccount{Key: "codex:c@x.io", Email: "c@x.io"}, time.Now().Add(time.Hour), "test")
-	if email, _ := p.live(); email != "" {
+	if email, _, _ := p.live(); email != "" {
 		t.Errorf("a bench drops the sticky account, still %q", email)
 	}
 }

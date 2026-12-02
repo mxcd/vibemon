@@ -19,6 +19,8 @@
     --critical: #dc2626;
     --active: #eef6ff;
     --focus: #2563eb;
+    --mascot: #d97757;
+    --mascot-ink: #2a1611;
     --shadow: 0 1px 2px rgba(0,0,0,.05);
   }
   @media (prefers-color-scheme: dark) {
@@ -34,6 +36,8 @@
       --critical: #f87171;
       --active: #1b2633;
       --focus: #60a5fa;
+      --mascot: #e8906f;
+      --mascot-ink: #1a0f0b;
       --shadow: none;
     }
   }
@@ -47,7 +51,7 @@
     font-variant-numeric: tabular-nums;
   }
   .num { font-variant-numeric: tabular-nums; }
-  .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 13px; }
+  .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 14px; }
   :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 4px; }
 
   header { display: flex; align-items: center; gap: 8px 16px; flex-wrap: wrap; margin-bottom: 16px; }
@@ -62,17 +66,18 @@
   .conn[data-state=offline] { color: var(--critical); }
   .conn[data-state=offline] i { background: var(--critical); }
 
-  button, summary {
+  button, header summary {
     background: var(--surface); border: 1px solid var(--border); color: var(--text);
     font: inherit; font-size: 13px; font-weight: 500;
-    padding: 6px 12px; cursor: pointer; border-radius: 6px; list-style: none; user-select: none;
+    padding: 8px 14px; cursor: pointer; border-radius: 6px; list-style: none; user-select: none;
     box-shadow: var(--shadow);
   }
+  summary { list-style: none; cursor: pointer; }
   summary::-webkit-details-marker { display: none; }
-  button:hover, summary:hover, details[open] summary { border-color: var(--muted); }
+  button:hover, header summary:hover, header details[open] summary { border-color: var(--muted); }
   button.htmx-request { opacity: .5; cursor: progress; }
 
-  details { position: relative; }
+  header details { position: relative; }
   details .menu {
     position: absolute; right: 0; top: calc(100% + 6px); z-index: 3; min-width: 190px;
     background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 8px 6px;
@@ -89,7 +94,14 @@
   h2 { font-size: 12px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
   .head h2 { margin: 0; }
   section > h2 { margin-bottom: 12px; }
-  .head .note { font-size: 13px; color: var(--muted); }
+  .head .note { font-size: 14px; color: var(--muted); }
+  .disclosure > summary h2::before {
+    content: ""; display: inline-block; margin-right: 8px; vertical-align: 1px;
+    border-left: 5px solid currentColor; border-top: 4px solid transparent; border-bottom: 4px solid transparent;
+    transition: transform .15s;
+  }
+  .disclosure[open] > summary h2::before { transform: rotate(90deg); }
+  .disclosure:not([open]) > summary { margin-bottom: 0; }
 
   .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow); overflow: hidden; }
   .scroll { overflow-x: auto; }
@@ -107,7 +119,21 @@
   td.email { background: var(--surface); }
   tr.active td.email { background: var(--active); }
   td.email .rank { color: var(--muted); font-weight: 400; margin-right: 8px; }
-  td.email .tag { display: inline-block; margin-left: 8px; font-size: 11px; font-weight: 600; color: var(--ok); border: 1px solid currentColor; border-radius: 999px; padding: 0 7px; vertical-align: 1px; }
+  td.email .tag { display: inline-block; margin-left: 8px; font-size: 12px; line-height: 1.4; font-weight: 600; color: var(--ok); border: 1px solid currentColor; border-radius: 999px; padding: 1px 8px; vertical-align: 1px; }
+
+  /* the crew: one mascot per session on the account */
+  .crew { display: flex; align-items: center; gap: 8px; margin-top: 6px; min-height: 24px; font-size: 12px; font-weight: 500; color: var(--muted); text-decoration: none; }
+  a.crew:hover .count { color: var(--text); }
+  .crew .count b { color: var(--text); font-weight: 650; }
+  .mascots { display: flex; align-items: flex-end; gap: 2px; flex: none; }
+  .mascot { display: block; width: 20px; height: 22px; }
+  .mascot svg { display: block; width: 20px; height: 22px; overflow: visible; }
+  .mascot.idle svg { opacity: .45; }
+  .mascot.working svg { animation: hop .6s steps(1, end) infinite; }
+  .mascot.working:nth-child(2n) svg { animation-delay: -.3s; }
+  @keyframes hop { 50% { transform: translateY(-2px); } }
+  .crew .more { font-weight: 650; color: var(--text); margin-left: 4px; }
+  .crew .slot { width: 20px; height: 22px; border: 1px dashed var(--border); border-radius: 5px; }
   td.dim, .dim { color: var(--muted); }
   td.gauge { min-width: 190px; }
   .gauge .pct { font-size: 20px; font-weight: 650; line-height: 1.1; }
@@ -129,7 +155,8 @@
   .sessions .state { display: inline-flex; align-items: center; gap: 8px; }
   .sessions .state i { width: 7px; height: 7px; border-radius: 50%; background: var(--border); flex: none; }
   .sessions .flying i { background: var(--ok); animation: pulse 1.2s ease-in-out infinite; }
-  .sessions .flight { font-size: 11px; font-weight: 600; color: var(--ok); border: 1px solid currentColor; border-radius: 999px; padding: 0 7px; }
+  .sessions .flight { font-size: 12px; line-height: 1.4; font-weight: 600; color: var(--ok); border: 1px solid currentColor; border-radius: 999px; padding: 1px 8px; }
+  .sessions tr.idle td:first-child { color: var(--muted); }
   @keyframes pulse { 50% { opacity: .25; } }
   .sessions .status { font-weight: 600; }
   .ok { color: var(--ok); } .status.warning { color: var(--warning); } .status.critical { color: var(--critical); }
@@ -137,7 +164,7 @@
 
   /* charts */
   .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); box-shadow: var(--shadow); overflow: hidden; }
-  .seg button { border: 0; border-radius: 0; box-shadow: none; padding: 5px 11px; color: var(--muted); background: transparent; }
+  .seg button { border: 0; border-radius: 0; box-shadow: none; padding: 8px 12px; color: var(--muted); background: transparent; }
   .seg button + button { border-left: 1px solid var(--border); }
   .seg button:hover { color: var(--text); background: var(--bg); }
   .seg button[aria-pressed=true] { color: var(--text); background: var(--bg); font-weight: 650; }
@@ -157,7 +184,7 @@
   .chart .pct { font-size: 20px; font-weight: 650; margin-left: auto; }
   .warning .top .pct { color: var(--warning); }
   .critical .top .pct { color: var(--critical); }
-  svg { width: 100%; height: auto; display: block; overflow: visible; touch-action: pan-y; }
+  .chart svg { width: 100%; height: auto; display: block; overflow: visible; touch-action: pan-y; }
   svg .grid { stroke: var(--border); stroke-width: 1; }
   svg .warn { stroke: var(--warning); stroke-width: 1; stroke-dasharray: 4 4; opacity: .5; }
   svg .crit { stroke: var(--critical); stroke-width: 1; stroke-dasharray: 4 4; opacity: .5; }
@@ -170,12 +197,12 @@
   svg .cursor-dot { fill: var(--surface); stroke: var(--text); stroke-width: 1.5; }
   .warning svg polyline { stroke: var(--warning); } .warning svg .end { fill: var(--warning); }
   .critical svg polyline { stroke: var(--critical); } .critical svg .end { fill: var(--critical); }
-  svg text { fill: var(--muted); font: 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  svg text { fill: var(--muted); font: 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
   svg text.keep { font-weight: 600; }
   .tip {
     position: absolute; z-index: 2; pointer-events: none; transform: translate(-50%, -100%);
     background: var(--text); color: var(--surface); font-size: 12px; font-weight: 500; white-space: nowrap;
-    padding: 3px 8px; border-radius: 5px;
+    padding: 8px 12px; border-radius: 6px;
   }
   .tip[hidden] { display: none; }
 
@@ -195,6 +222,7 @@
 </style>
 </head>
 <body>
+  {{mascots}}
   <header>
     <h1>vibemon</h1>
     {{template "stamp" .}}
@@ -269,17 +297,21 @@
     }
     setInterval(tick, 1000);
 
-    // A swap event is the new HTML of elements already on the page, each replaced by id. Focus inside
-    // a replaced element moves to its namesake, and a chart under the pointer shows its value again.
-    function apply(html) {
-      const tpl = document.createElement('template');
-      tpl.innerHTML = html;
-      for (const el of Array.from(tpl.content.children)) {
-        const old = el.id && document.getElementById(el.id);
+    // A swap event is a list of elements already on the page, each parsed alone and replaced by id.
+    // Focus inside a replaced element moves to its namesake, an open disclosure stays open, and a
+    // chart under the pointer shows its value again.
+    function apply(fragments) {
+      for (const html of fragments) {
+        const tpl = document.createElement('template');
+        tpl.innerHTML = html;
+        const el = tpl.content.firstElementChild;
+        const old = el && el.id && document.getElementById(el.id);
         if (!old) continue;
         const focused = old.contains(document.activeElement) ? document.activeElement.id : '';
+        const open = Array.from(old.querySelectorAll('details[open][id]'), d => d.id);
         old.replaceWith(el);
         htmx.process(el);
+        for (const id of open) { const d = document.getElementById(id); if (d) d.open = true; }
         if (focused) document.getElementById(focused)?.focus({ preventScroll: true });
       }
       tick();
@@ -289,7 +321,7 @@
     function connect() {
       const es = new EventSource('/events');
       es.addEventListener('open', () => { live = true; delay = 1000; setConn('live', 'live'); });
-      es.addEventListener('swap', e => apply(e.data));
+      es.addEventListener('swap', e => apply(JSON.parse(e.data)));
       es.addEventListener('error', () => {
         es.close();
         live = false;
@@ -309,8 +341,18 @@
       }
     });
 
+    // A crew opens the session detail at its account's sessions, without touching the URL.
+    const still = matchMedia('(prefers-reduced-motion: reduce)');
     document.addEventListener('click', e => {
-      for (const d of document.querySelectorAll('details[open]')) if (!d.contains(e.target)) d.open = false;
+      for (const d of document.querySelectorAll('header details[open]')) if (!d.contains(e.target)) d.open = false;
+      const crew = e.target.closest('a.crew');
+      if (crew) {
+        e.preventDefault();
+        const detail = document.getElementById('sessions-detail');
+        detail.open = true;
+        const to = document.getElementById(crew.getAttribute('href').slice(1)) || detail;
+        to.scrollIntoView({ block: 'center', behavior: still.matches ? 'auto' : 'smooth' });
+      }
       const b = e.target.closest('.seg button');
       if (b) {
         for (const o of b.parentElement.children) o.setAttribute('aria-pressed', String(o === b));
@@ -319,7 +361,7 @@
     });
     document.addEventListener('keydown', e => {
       if (e.key !== 'Escape') return;
-      for (const d of document.querySelectorAll('details[open]')) { d.open = false; d.querySelector('summary').focus(); }
+      for (const d of document.querySelectorAll('header details[open]')) { d.open = false; d.querySelector('summary').focus(); }
     });
 
     // The value under the pointer: the nearest drawn sample, read back through the plot's geometry.
@@ -416,7 +458,7 @@
 
 {{define "row"}}{{$a := .A}}{{$u := .A.Usage}}{{$p := .P}}<tr id="{{.ID}}" class="{{if $a.Active}}active{{end}}">
     {{range $p.Columns}}{{if index $p.Shown .ID}}
-      {{if eq .ID "email"}}<td class="email">{{if $a.Rank}}<span class="rank" title="place in the order auto-switch and the auth proxy move in">{{$a.Rank}}</span>{{end}}{{$a.Email}}{{if $a.Active}}<span class="tag">active</span>{{end}}</td>
+      {{if eq .ID "email"}}<td class="email"><div class="acct">{{if $a.Rank}}<span class="rank" title="place in the order auto-switch and the auth proxy move in">{{$a.Rank}}</span>{{end}}{{$a.Email}}{{if $a.Active}}<span class="tag">active</span>{{end}}</div>{{template "crew" ($p.Sessions.Crew $a.UUID $a.Kind)}}</td>
       {{else if eq .ID "plan"}}<td class="dim">{{$a.Plan}}</td>
       {{else if eq .ID "org"}}<td class="dim">{{$a.OrgName}}</td>
       {{else if eq .ID "status"}}<td>
@@ -443,28 +485,34 @@
     {{end}}{{end}}
   </tr>{{end}}
 
+{{/* crew is one account's sessions as mascots; an account without any keeps an empty spot. */}}
+{{define "crew"}}{{if .Shown}}<a class="crew" href="#{{.Link}}" aria-label="{{.Label}}"><span class="mascots" aria-hidden="true">{{range .Shown}}<span class="mascot {{.State}}" title="{{.Title}}"><svg focusable="false"><use href="#m-{{.State}}"/></svg></span>{{end}}{{with .More}}<span class="more">+{{.}}</span>{{end}}</span><span class="count">{{if .Codex}}{{if .InFlight}}<b>{{.InFlight}}</b> in flight{{else}}sticky{{end}}{{else}}<b>{{.Drawn}}</b> {{plural .Drawn "session" "sessions"}}{{with .Working}}, {{.}} working{{end}}{{end}}</span></a>
+{{- else}}<span class="crew empty" title="{{.Label}}"><span class="slot" aria-hidden="true"></span><span class="count">{{if .Codex}}not in use{{else}}no sessions{{end}}</span></span>{{end}}{{end}}
+
 {{define "sessions"}}<section id="sessions" aria-labelledby="sessions-title">
-<div class="head"><h2 id="sessions-title">Sessions</h2><span class="note">{{if .Sessions.FromFile}}from sessions.json: the auth proxy runs in another process, so nothing in flight is known here{{else}}on the auth proxy, last hour{{end}}</span></div>
+<details id="sessions-detail" class="disclosure">
+<summary class="head"><h2 id="sessions-title">Session detail</h2><span class="note">{{if .Sessions.FromFile}}from sessions.json: the auth proxy runs in another process, so nothing in flight is known and last seen may lag 10 min{{else}}{{.Sessions.Live}} live on the auth proxy, last hour{{end}}</span></summary>
 {{$s := .Sessions}}
 {{if or $s.Groups $s.Loose $s.Codex}}<div class="card scroll">
 <table class="sessions">
   <thead><tr><th>Session</th><th>Last answer</th><th>Last seen</th></tr></thead>
   <tbody>
   {{range $s.Groups}}
-  <tr class="group"><td colspan="3"><span class="who">{{.Email}}</span><span class="count">{{.Count}}</span></td></tr>
+  <tr class="group" id="{{.ID}}"><td colspan="3"><span class="who">{{.Email}}</span><span class="count">{{.Count}}</span></td></tr>
   {{range .Lines}}{{template "sessionline" .}}{{end}}
   {{end}}
   {{with $s.Loose}}<tr class="group"><td colspan="3">Without a session id</td></tr>{{template "sessionline" .}}{{end}}
-  {{with $s.Codex}}<tr class="group"><td colspan="3">Codex proxy<span class="count">sticky account</span></td></tr>
+  {{with $s.Codex}}<tr class="group" id="sess-codex"><td colspan="3">Codex proxy<span class="count">sticky account</span></td></tr>
   <tr><td><span class="state{{if .InFlight}} flying{{end}}"><i></i>{{if .Email}}{{.Email}}{{else}}<span class="dim">none picked yet</span>{{end}}{{if .InFlight}}<span class="flight">{{.InFlight}} in flight</span>{{end}}</span></td><td class="dim">-</td><td class="dim">-</td></tr>{{end}}
   </tbody>
 </table>
-</div>{{else}}<div class="card"><div class="empty">{{if .Sessions.FromFile}}No session in sessions.json was seen in the last hour.{{else}}No session on the auth proxy in the last hour.{{end}}</div></div>{{end}}
+</div>{{else}}<div class="card"><div class="empty">{{if .Sessions.FromFile}}No session in sessions.json was seen in the last day.{{else}}No session on the auth proxy in the last day.{{end}}</div></div>{{end}}
+</details>
 </section>{{end}}
 
-{{define "sessionline"}}<tr>
+{{define "sessionline"}}<tr class="{{.State}}">
     <td><span class="state{{if .InFlight}} flying{{end}}"><i></i>{{if .Short}}<span class="mono">{{.Short}}</span>{{else}}<span class="dim">requests</span>{{end}}{{if .InFlight}}<span class="flight">{{if gt .InFlight 1}}{{.InFlight}} in flight{{else}}in flight{{end}}</span>{{end}}</span></td>
-    <td>{{if .Status}}<span class="status {{.StatusClass}}">{{.Status}}</span>{{else}}<span class="dim">-</span>{{end}}</td>
+    <td>{{if .Status}}<span class="status {{.StatusClass}}" title="{{status .Status}}">{{.Status}}</span>{{else}}<span class="dim">-</span>{{end}}</td>
     <td class="dim" title="{{stamp .Seen}}"><time data-ago="{{ms .Seen}}">{{ago .Seen}}</time></td>
   </tr>{{end}}
 
@@ -489,17 +537,17 @@
 
 {{define "chart"}}<div id="{{.ID}}" class="card chart {{.Class}}">
     <div class="top"><b>{{.Title}}</b>{{with .Pace.Label}}<span class="pace {{$.Pace.Class}}" title="1 is on schedule: spent evenly, the window reaches its budget at the reset. Below 1 the account runs ahead (faster than even), above 1 behind (quota would be left over).">{{.}}</span>{{end}}<span class="pct num">{{pct .Percent}}</span></div>
-    <svg viewBox="0 0 320 100" xmlns="http://www.w3.org/2000/svg" data-plot="{{plot}}" data-since="{{.Since}}" data-asof="{{.AsOf}}" role="img" aria-label="{{.Title}} over the range, now {{pct .Percent}}">
+    <svg viewBox="0 0 320 106" xmlns="http://www.w3.org/2000/svg" data-plot="{{plot}}" data-since="{{.Since}}" data-asof="{{.AsOf}}" role="img" aria-label="{{.Title}} over the range, now {{pct .Percent}}">
       {{if .Reserve}}<rect class="kept" x="28" y="6" width="284" height="{{.KeptHeight}}"/>{{end}}
       <line class="grid" x1="28" x2="312" y1="{{y 0}}" y2="{{y 0}}"/>
       <line class="grid" x1="28" x2="312" y1="{{y 50}}" y2="{{y 50}}"/>
       <line class="grid" x1="28" x2="312" y1="{{y 100}}" y2="{{y 100}}"/>
       {{if .Below 80}}<line class="warn" x1="28" x2="312" y1="{{y 80}}" y2="{{y 80}}"/>{{end}}
       {{if .Below 95}}<line class="crit" x1="28" x2="312" y1="{{y 95}}" y2="{{y 95}}"/>{{end}}
-      <text x="23" y="{{y 100}}" dy="3" text-anchor="end">100</text><text x="23" y="{{y 50}}" dy="3" text-anchor="end">50</text><text x="23" y="{{y 0}}" dy="3" text-anchor="end">0</text>
+      <text x="23" y="{{y 100}}" dy="4" text-anchor="end">100</text><text x="23" y="{{y 50}}" dy="4" text-anchor="end">50</text><text x="23" y="{{y 0}}" text-anchor="end">0</text>
       {{if .Reserve}}<line class="budget" x1="28" x2="312" y1="{{.BudgetY}}" y2="{{.BudgetY}}"/><text class="keep" x="309" y="{{.KeepLabelY}}" text-anchor="end">keep {{pct .Reserve}}</text>{{end}}
       {{with .Schedule}}<line class="sched" x1="{{.X1}}" y1="{{.Y1}}" x2="{{.X2}}" y2="{{.Y2}}"/>{{end}}
-      {{range .Ticks}}<line class="grid" x1="{{.X}}" x2="{{.X}}" y1="86" y2="90"/><text x="{{.X}}" y="99" text-anchor="middle">{{.Label}}</text>{{end}}
+      {{range .Ticks}}<line class="grid" x1="{{.X}}" x2="{{.X}}" y1="86" y2="90"/><text x="{{.X}}" y="103" text-anchor="middle">{{.Label}}</text>{{end}}
       {{range .Lines}}<polyline points="{{.}}"/>{{end}}
       <circle class="end" cx="{{.EndX}}" cy="{{.EndY}}" r="3"/>
     </svg>
