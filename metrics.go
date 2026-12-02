@@ -23,11 +23,15 @@ type metrics struct {
 // metricKinds is every metric the server exposes, with its type and help line. A name not listed
 // here cannot be recorded.
 var metricKinds = map[string][2]string{
-	"vibemon_build_info":           {"gauge", "The running build, by version."},
-	"vibemon_proxy_requests_total": {"counter", "Requests on the public listener, by harness and status."},
-	"vibemon_proxy_refused_total":  {"counter", "Requests refused by admission, by harness and reason."},
-	"vibemon_refresh_total":        {"counter", "Login refreshes by the server, by harness and outcome (ok, rejected, failed)."},
-	"vibemon_account_moves_total":  {"counter", "Runs moved to another account, by harness and reason (limit, login, removed)."},
+	"vibemon_build_info":                  {"gauge", "The running build, by version."},
+	"vibemon_proxy_requests_total":        {"counter", "Requests on the public listener, by harness and status."},
+	"vibemon_proxy_refused_total":         {"counter", "Requests refused by admission, by harness and reason."},
+	"vibemon_refresh_total":               {"counter", "Login refreshes by the server, by harness and outcome (ok, rejected, failed)."},
+	"vibemon_account_moves_total":         {"counter", "Runs moved to another account, by harness and reason (limit, login, removed)."},
+	"vibemon_usage_tokens_total":          {"counter", "Tokens metered, by harness, account, model (of the price table, else other) and kind."},
+	"vibemon_usage_cost_usd_total":        {"counter", "Cost metered in US dollars at list prices, by harness, account, model and billing."},
+	"vibemon_usage_unpriced_tokens_total": {"counter", "Tokens of models the price table has no price for, by harness."},
+	"vibemon_usage_unreadable_total":      {"counter", "Metered answers whose usage could not be read, by harness."},
 }
 
 func newMetrics() *metrics {
@@ -65,6 +69,9 @@ func (m *metrics) record(name string, delta float64, set bool, labels []string) 
 		m.values[name][key] += delta
 	}
 }
+
+// add adds n to a counter.
+func (m *metrics) add(name string, n float64, labels ...string) { m.record(name, n, false, labels) }
 
 // inc adds one to a counter; labels are name/value pairs.
 func (m *metrics) inc(name string, labels ...string) { m.record(name, 1, false, labels) }

@@ -4,9 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -256,31 +258,29 @@ func (s *server) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
+	family := ""
+	if kind == kindClaude {
+		family = modelFamily(requestModel(body)) // codex's body is zstd: nothing is read from it
+	}
 	refused := map[string]bool{}
-	a, err := s.pick(tok.Worker, kind, refused)
+	a, err := s.pick(tok.Worker, kind, family, refused)
 	if err != nil {
 		return nil, err
 	}
 	var resp *http.Response
 	note, stale, forced, resent := "", "", false, false
-	// moveOn benches a and picks the run's next account; false when there is none. A why of "" keeps
-	// the bench in this process (a refresh backing off) and counts no move.
+	// moveOn benches a and picks the run's next account; false when there is none. A why of "" benches
+	// nothing (a refresh backing off): the account is refused for this request only, so a fresh login
+	// filed meanwhile, or the poll's refresh, is used by the next request at once.
 	moveOn := func(until time.Time, reason, why string) bool {
-		if why == "" {
-			s.mu.Lock()
-			if until.After(s.benchedHere[a.UUID]) {
-				s.benchedHere[a.UUID] = until
-			}
-			s.mu.Unlock()
-			s.dropRankings()
-		} else {
+		if why != "" {
 			s.bench(a, until, reason)
 			s.metrics.inc("vibemon_account_moves_total", "harness", kind, "reason", why)
 		}
 		note += fmt.Sprintf("; %s: %s", a.Email, reason)
 		// The next account gets its own refresh on a 401: forced is per account.
 		refused[a.UUID], stale, forced, resent = true, "", false, false
-		next, err := s.pick(tok.Worker, kind, refused)
+		next, err := s.pick(tok.Worker, kind, family, refused)
 		if err != nil {
 			note += "; " + err.Error()
 			return false
@@ -369,7 +369,67 @@ attempts:
 		note = " (" + strings.TrimPrefix(note, "; ") + ")"
 	}
 	log.Printf("vibemon serve: %s %s %d worker=%s account=%s%s", req.Method, logPath(req), resp.StatusCode, tok.Worker, a.Email, note)
+	s.standingFromHeaders(a, resp)
+	if metered(req) && resp.StatusCode/100 == 2 {
+		answered, worker := a, tok.Worker
+		done := func(u usage, ok bool) { s.recordUsage(worker, kind, answered, u, ok) }
+		if enc := resp.Header.Get("Content-Encoding"); enc != "" && enc != "identity" {
+			done(usage{}, false) // an encoding the meter cannot read
+		} else {
+			resp.Body = newMeter(kind, resp.Header.Get("Content-Type"), resp.Body, done)
+		}
+	}
 	return resp, nil
+}
+
+// metered: the model calls whose answers are billed. count_tokens bills nothing.
+func metered(req *http.Request) bool {
+	switch req.Method + " " + req.URL.Path {
+	case "POST /v1/messages", "POST /backend-api/codex/responses", "POST /backend-api/codex/responses/compact":
+		return true
+	}
+	return false
+}
+
+// standingFromHeaders: a setup-token alone has no usage poll (403), so its windows are read from the
+// answers' own headers (fact 7), as fractions times 100, and written through cacheUsage at most once
+// a minute per account, where the ranking reads them.
+func (s *server) standingFromHeaders(a *Account, resp *http.Response) {
+	if a.APIKey != "" || a.OAuth.AccessToken != "" || a.HeadlessToken == "" {
+		return
+	}
+	h := resp.Header
+	gauge := func(label, window string) (Gauge, bool) {
+		v := h.Get("Anthropic-Ratelimit-Unified-" + window + "-Utilization")
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil {
+			return Gauge{Label: label, Severity: "normal"}, false
+		}
+		g := Gauge{Label: label, Percent: math.Round(f*1000) / 10, Severity: "normal"}
+		if g.Percent >= 100 {
+			g.Severity = "critical"
+		}
+		if reset, err := strconv.ParseInt(h.Get("Anthropic-Ratelimit-Unified-"+window+"-Reset"), 10, 64); err == nil && reset > 0 {
+			t := time.Unix(reset, 0)
+			g.ResetsAt = &t
+		}
+		return g, true
+	}
+	session, okS := gauge("Session", "5h") // the 5 hour names are an assumption (C11)
+	weekly, okW := gauge("Weekly", "7d")
+	if !okS && !okW {
+		return
+	}
+	now := s.now()
+	s.mu.Lock()
+	if now.Sub(s.standingAt[a.UUID]) < time.Minute {
+		s.mu.Unlock()
+		return
+	}
+	s.standingAt[a.UUID] = now
+	s.mu.Unlock()
+	cacheUsage(map[string]Usage{a.UUID: {Session: session, Weekly: weekly, FetchedAt: now}})
+	s.dropRankings()
 }
 
 // freshOAuth returns a login's token, refreshed when it is stale (the token the caller saw expiring

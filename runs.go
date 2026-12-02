@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,18 +25,41 @@ import (
 const runIdle = 30 * time.Minute
 
 type run struct {
-	KeyID      string    `json:"keyId"`
-	EndpointID string    `json:"endpointId,omitempty"` // set at the first request; usage goes by it (6.3)
-	Expires    int64     `json:"expires"`
-	Account    string    `json:"account,omitempty"`
-	FirstAt    time.Time `json:"firstAt"`
-	LastAt     time.Time `json:"lastAt"`
+	KeyID      string       `json:"keyId"`
+	EndpointID string       `json:"endpointId,omitempty"` // set at the first request; usage goes by it (6.3)
+	Expires    int64        `json:"expires"`
+	Account    string       `json:"account,omitempty"`
+	FirstAt    time.Time    `json:"firstAt"`
+	LastAt     time.Time    `json:"lastAt"`
+	Usage      []usageTotal `json:"usage,omitempty"`
 	inflight   int
 }
 
+// usageTotal is a run's total for one model and billing since its first request, per kind of plan
+// 6.3 (input, output, cache-read, cache-write): what is reported to holo, never increments.
+type usageTotal struct {
+	Model        string           `json:"model"`
+	Billing      string           `json:"billing"` // list: a subscription answered; billed: an API key
+	Unpriced     bool             `json:"unpriced,omitempty"`
+	Tokens       map[string]int64 `json:"tokens"`
+	CostMicroUSD map[string]int64 `json:"costMicroUsd"`
+}
+
+func (u usageTotal) clone() usageTotal {
+	u.Tokens, u.CostMicroUSD = maps.Clone(u.Tokens), maps.Clone(u.CostMicroUSD)
+	return u
+}
+
+// monthSpend is what a key account spent in one UTC month, by the meter's prices.
+type monthSpend struct {
+	Month    string `json:"month"` // 2006-01
+	MicroUSD int64  `json:"microUsd"`
+}
+
 type runsFile struct {
-	Runs  map[string]*run     `json:"runs"`
-	Ended map[string][]string `json:"ended,omitempty"` // holo's endpointId -> workers it ended (6.2)
+	Runs  map[string]*run       `json:"runs"`
+	Ended map[string][]string   `json:"ended,omitempty"` // holo's endpointId -> workers it ended (6.2)
+	Spend map[string]monthSpend `json:"spend,omitempty"` // by vault key of a key account
 }
 
 func runsPath() string { return filepath.Join(stateDir(), "runs.json") }
@@ -85,8 +110,8 @@ func (e *noAccountError) Error() string {
 // pick returns the account that answers worker now, never one in refused (plan 8.2): the run's own
 // account while the ranking still offers it, else the first in the order below its bound of live
 // runs, else the one with the fewest. The run's account is recorded as the one picked.
-func (s *server) pick(worker, kind string, refused map[string]bool) (*Account, error) {
-	view, err := s.ranking(kind)
+func (s *server) pick(worker, kind, family string, refused map[string]bool) (*Account, error) {
+	view, err := s.ranking(kind, family)
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +130,8 @@ func (s *server) pick(worker, kind string, refused map[string]bool) (*Account, e
 	var order []*Account
 	for _, c := range view.runnable {
 		a := c.Account
-		if refused[a.UUID] || now.Before(s.benchedHere[a.UUID]) || sort != nil && (a.APIKey != "") != *sort {
+		if refused[a.UUID] || now.Before(s.benchedHere[a.UUID]) || sort != nil && (a.APIKey != "") != *sort ||
+			s.overBudgetLocked(a, now) {
 			continue
 		}
 		if a.UUID == r.Account {
@@ -136,6 +162,14 @@ func (s *server) pick(worker, kind string, refused map[string]bool) (*Account, e
 		return choose(best)
 	}
 	until, _ := earliestReturn(view.skipped)
+	for _, c := range view.runnable {
+		if s.overBudgetLocked(c.Account, now) {
+			y, m, _ := now.UTC().Date()
+			if next := time.Date(y, m+1, 1, 0, 0, 0, 0, time.UTC); until.IsZero() || next.Before(until) {
+				until = next
+			}
+		}
+	}
 	for k, t := range s.benchedHere {
 		if refused[k] || !now.Before(t) {
 			continue
@@ -155,9 +189,13 @@ type rankView struct {
 	runnable, skipped []candidate
 }
 
-func (s *server) ranking(kind string) (rankView, error) {
+// ranking is the server's ranking for kind, judged for the model family a request asks for (as the
+// desktop proxy judges since 88a15ae): an account full on one model's window still serves the others.
+// "" judges every per-model window.
+func (s *server) ranking(kind, family string) (rankView, error) {
+	key := kind + "/" + family
 	s.mu.Lock()
-	view, ok := s.rankings[kind]
+	view, ok := s.rankings[key]
 	s.mu.Unlock()
 	if ok && s.now().Sub(view.at) < proxyTokenTTL {
 		return view, nil
@@ -171,9 +209,9 @@ func (s *server) ranking(kind string) (rankView, error) {
 		p.Order = []string{autoSlot} // V13: an order that names no Claude account reads as auto
 	}
 	view = rankView{at: s.now(), v: v}
-	view.runnable, view.skipped, _ = rank(v, p, &st, pickOptions{Dir: "/", Kind: kind, Ceiling: 100, Server: true})
+	view.runnable, view.skipped, _ = rank(v, p, &st, pickOptions{Dir: "/", Kind: kind, Model: family, Ceiling: 100, Server: true})
 	s.mu.Lock()
-	s.rankings[kind] = view
+	s.rankings[key] = view
 	s.mu.Unlock()
 	return view, nil
 }
@@ -202,6 +240,9 @@ func (s *server) loadRuns() error {
 	for w, r := range f.Runs {
 		s.runs[w] = r
 	}
+	for k, sp := range f.Spend {
+		s.spend[k] = sp
+	}
 	for e, workers := range f.Ended {
 		s.ended[e] = map[string]bool{}
 		for _, w := range workers {
@@ -218,9 +259,13 @@ func (s *server) saveRuns() error {
 		s.mu.Unlock()
 		return nil
 	}
-	f := runsFile{Runs: map[string]*run{}, Ended: map[string][]string{}}
+	f := runsFile{Runs: map[string]*run{}, Ended: map[string][]string{}, Spend: maps.Clone(s.spend)}
 	for w, r := range s.runs {
 		c := *r
+		c.Usage = nil
+		for _, u := range r.Usage {
+			c.Usage = append(c.Usage, u.clone())
+		}
 		f.Runs[w] = &c
 	}
 	for e, set := range s.ended {
@@ -244,4 +289,84 @@ func (s *server) saveRuns() error {
 		s.mu.Unlock()
 	}
 	return err
+}
+
+func month(t time.Time) string { return t.UTC().Format("2006-01") }
+
+// overBudgetLocked: a key account whose spend this UTC month reached its ceiling (V8), until the
+// first of the next month. Requests in flight can overshoot it by what they cost.
+func (s *server) overBudgetLocked(a *Account, now time.Time) bool {
+	if a.APIKey == "" || a.BudgetUSD <= 0 {
+		return false
+	}
+	sp := s.spend[a.UUID]
+	return sp.Month == month(now) && float64(sp.MicroUSD) >= a.BudgetUSD*1e6
+}
+
+// recordUsage adds one metered answer of worker's run, answered by a, to the run's totals, a key
+// account's spend and the counters. A model without a price is counted at its vendor's highest
+// prices and marked unpriced, so a budget closes early rather than never.
+func (s *server) recordUsage(worker, kind string, a *Account, u usage, ok bool) {
+	if !ok {
+		s.metrics.inc("vibemon_usage_unreadable_total", "harness", kind)
+		return
+	}
+	p, row, unpriced := s.cfg.prices.priceOf(kind, u.Model)
+	tokens, cost := u.tokens(), costMicroUSD(p, u)
+	billing := "list"
+	if a.APIKey != "" {
+		billing = "billed"
+	}
+	var total int64
+	for _, c := range cost {
+		total += c
+	}
+	label := row
+	if label == "" {
+		label = "other" // a model the table does not name is no label value of its own
+	}
+	now := s.now()
+	s.mu.Lock()
+	if r := s.runs[worker]; r != nil {
+		i := slices.IndexFunc(r.Usage, func(t usageTotal) bool { return t.Model == u.Model && t.Billing == billing })
+		if i < 0 {
+			r.Usage = append(r.Usage, usageTotal{Model: u.Model, Billing: billing, Tokens: map[string]int64{}, CostMicroUSD: map[string]int64{}})
+			i = len(r.Usage) - 1
+		}
+		t := &r.Usage[i]
+		for k, n := range tokens {
+			t.Tokens[k] += n
+			t.CostMicroUSD[k] += cost[k]
+		}
+		t.Unpriced = t.Unpriced || unpriced
+	}
+	if a.APIKey != "" {
+		sp := s.spend[a.UUID]
+		if sp.Month != month(now) {
+			sp = monthSpend{Month: month(now)}
+		}
+		sp.MicroUSD += total
+		s.spend[a.UUID] = sp
+	}
+	firstUnpriced := unpriced && !s.unpricedSeen[kind+"/"+u.Model]
+	if firstUnpriced {
+		s.unpricedSeen[kind+"/"+u.Model] = true
+	}
+	s.dirty = true
+	s.mu.Unlock()
+
+	for k, n := range tokens {
+		s.metrics.add("vibemon_usage_tokens_total", float64(n), "harness", kind, "account", a.Email, "model", label, "kind", k)
+	}
+	s.metrics.add("vibemon_usage_cost_usd_total", float64(total)/1e6, "harness", kind, "account", a.Email, "model", label, "billing", billing)
+	if unpriced {
+		var n int64
+		for _, t := range tokens {
+			n += t
+		}
+		s.metrics.add("vibemon_usage_unpriced_tokens_total", float64(n), "harness", kind)
+	}
+	if firstUnpriced {
+		log.Printf("vibemon serve: %s has no price in the table (asOf %s): counted at the highest %s prices, unpriced", u.Model, s.cfg.prices.AsOf, kind)
+	}
 }

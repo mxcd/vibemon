@@ -56,6 +56,7 @@ type serverConfig struct {
 	secrets    map[string][]byte // key id -> token secret
 	harness    map[string]string // key id -> kindClaude or kindCodex
 	endpointOf map[string]string // key id -> holo's endpointId, "" without a holo block
+	prices     *priceTable       // the embedded prices.json, or pricesFile
 }
 
 // serverConfigPath is --config, else VIBEMON_CONFIG, else $VIBEMON_STATE/server.json.
@@ -148,6 +149,9 @@ func loadServerConfig(path string) (*serverConfig, error) {
 		return nil, fail("usageKeepDays", "below 1")
 	case len(cfg.Endpoints) == 0:
 		return nil, fail("endpoints", "none: serve admits nobody without one")
+	}
+	if cfg.prices, err = loadPriceFile(cfg.PricesFile); err != nil {
+		return nil, fail("pricesFile", "%v", err)
 	}
 	if w := os.Getenv("VIBEMON_WEB"); !webOK(w) {
 		return nil, fmt.Errorf("VIBEMON_WEB=%s is not a loopback address: the dashboard lists every account; use a port forward to reach it, or off", w)
@@ -264,13 +268,17 @@ type server struct {
 	benchedHere map[string]time.Time       // by vault key: benched by this process
 	// refreshBackoff: accounts whose last refresh failed (not rejected), asked again after it.
 	refreshBackoff backoffs
+	spend          map[string]monthSpend // by vault key of a key account
+	unpricedSeen   map[string]bool       // models logged as unpriced since the start
+	standingAt     map[string]time.Time  // by vault key: when headers last wrote its windows
 }
 
 type runTokenKey struct{}
 
 func newServer(cfg *serverConfig) *server {
 	s := &server{cfg: cfg, metrics: newMetrics(), now: time.Now, upstream: defaultUpstream, next: http.DefaultTransport,
-		runs: map[string]*run{}, ended: map[string]map[string]bool{}, rankings: map[string]rankView{}, benchedHere: map[string]time.Time{}}
+		runs: map[string]*run{}, ended: map[string]map[string]bool{}, rankings: map[string]rankView{}, benchedHere: map[string]time.Time{},
+		spend: map[string]monthSpend{}, unpricedSeen: map[string]bool{}, standingAt: map[string]time.Time{}}
 	s.backend = s.proxyHandler()
 	refreshMetrics.Store(s.metrics)
 	return s
