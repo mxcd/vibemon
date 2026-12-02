@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // keyAdmission admits the keys of users: "vmk_ada" (an admin, every account), "vmk_bob" (b@x.io
@@ -173,5 +174,44 @@ func TestForgetUsableAsksAgain(t *testing.T) {
 	sendWithKey(s, "vmk_bob", "s1")
 	if reads.Load() != 2 {
 		t.Fatalf("after ForgetUsable: read %d times", reads.Load())
+	}
+}
+
+// Review round 2, I: a lookup that began before ForgetUsable is not cached, so the request after the
+// change asks again; and a run that went idle counts against the key's bound when it comes back.
+func TestUsableLookupsOfAnOlderGenerationAreNotCached(t *testing.T) {
+	s, _ := proxyServe(t, claudeLogins("a@x.io", "b@x.io"), ordered(nil, "a@x.io", "b@x.io"), nil)
+	var reads atomic.Int32
+	s.keys = keyAdmission(&reads, map[string]bool{"u-b@x.io": true})
+	usable := s.keys.Usable
+	s.keys.Usable = func(ctx context.Context, userID string) (map[string]bool, error) {
+		accounts, err := usable(ctx, userID)
+		(&Serve{server: s}).ForgetUsable() // a share changes while this lookup runs
+		return accounts, err
+	}
+	sendWithKey(s, "vmk_bob", "s1")
+	sendWithKey(s, "vmk_bob", "s1")
+	if reads.Load() != 2 {
+		t.Fatalf("a lookup older than the change was cached: %d reads", reads.Load())
+	}
+}
+
+func TestServeKeysBoundCountsARunComingBack(t *testing.T) {
+	s, _ := proxyServe(t, claudeLogins("a@x.io"), ordered(nil, "a@x.io"), nil)
+	var reads atomic.Int32
+	s.keys = keyAdmission(&reads, nil)
+	sendWithKey(s, "vmk_ada", "old")
+	s.mu.Lock()
+	for _, r := range s.runs {
+		r.LastAt = time.Now().Add(-2 * runIdle) // gone idle
+	}
+	s.mu.Unlock()
+	for i := range keyRunsMaximum {
+		if w := sendWithKey(s, "vmk_ada", fmt.Sprintf("new-%d", i)); w.Code != 200 {
+			t.Fatalf("session %d: %d", i, w.Code)
+		}
+	}
+	if w := sendWithKey(s, "vmk_ada", "old"); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("an idle run coming back above the bound: %d", w.Code)
 	}
 }

@@ -53,6 +53,7 @@ func (s *Serve) ForgetUsable() {
 	s.server.mu.Lock()
 	defer s.server.mu.Unlock()
 	clear(s.server.usable)
+	s.server.usableGeneration++
 }
 
 // presentedCredential is what a request authenticates with: a bearer, else x-api-key.
@@ -117,16 +118,20 @@ func (s *server) enterAs(tok runToken, userID, keyID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r := s.runs[tok.Worker]
-	if r == nil {
+	// A new run, and one that comes back after it went idle, count against the key's bound (review
+	// round 2, I); a live one goes on.
+	if r == nil || !s.liveLocked(tok.Worker, r, now) {
 		live := 0
 		for worker, other := range s.runs {
-			if other.APIKeyID == keyID && s.liveLocked(worker, other, now) {
+			if worker != tok.Worker && other.APIKeyID == keyID && s.liveLocked(worker, other, now) {
 				live++
 			}
 		}
 		if live >= keyRunsMaximum {
 			return false
 		}
+	}
+	if r == nil {
 		r = &run{UserID: userID, APIKeyID: keyID, FirstAt: now}
 		s.runs[tok.Worker] = r
 	}
@@ -156,6 +161,7 @@ func (s *server) placeable(ctx context.Context, worker string) (func(key string)
 		userID = r.UserID
 	}
 	cached, ok := s.usable[userID]
+	generation := s.usableGeneration
 	s.mu.Unlock()
 	if userID == "" || s.keys == nil {
 		return nil, nil
@@ -167,7 +173,11 @@ func (s *server) placeable(ctx context.Context, worker string) (func(key string)
 		}
 		cached = usableAccounts{every: accounts == nil, accounts: accounts, until: s.now().Add(usableFor)}
 		s.mu.Lock()
-		s.usable[userID] = cached
+		// A lookup that began before a ForgetUsable is used for this request and never cached: the next
+		// request asks again (review round 2, I).
+		if s.usableGeneration == generation {
+			s.usable[userID] = cached
+		}
 		s.mu.Unlock()
 	}
 	if cached.every {

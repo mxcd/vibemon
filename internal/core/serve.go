@@ -298,8 +298,9 @@ type server struct {
 	// ready is the app's readiness (its database); nil without the app.
 	ready func(context.Context) error
 	// keys admits users' API keys (servekeys.go); nil without the app.
-	keys   *KeyAdmission
-	usable map[string]usableAccounts // by user id, under mu
+	keys             *KeyAdmission
+	usable           map[string]usableAccounts // by user id, under mu
+	usableGeneration int64                     // grows with every ForgetUsable, under mu
 }
 
 type runTokenKey struct{}

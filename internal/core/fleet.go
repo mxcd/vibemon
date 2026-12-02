@@ -173,21 +173,23 @@ func turnLockPath(key string) string {
 	return filepath.Join(stateDir(), "locks", "turn-"+hex.EncodeToString(sum[:8]))
 }
 
-// markTurn holds the account's turn lock shared while a child runs on it; a failure to take it
-// marks nothing and runs the turn anyway, as before the mark existed.
-func markTurn(key string) (release func()) {
+// markTurn takes the account's turn lock shared for a child about to run on it, and fails closed:
+// without the mark a handover could move the login under the child (review round 2, F). The child
+// gets the lock's file as an extra descriptor, so the lock lives as long as the child, also when the
+// wrapper is killed first; release closes the wrapper's copy.
+func markTurn(key string) (lock *os.File, release func(), err error) {
 	if err := os.MkdirAll(filepath.Join(stateDir(), "locks"), 0o700); err != nil {
-		return func() {}
+		return nil, nil, fmt.Errorf("the turn lock: %w", err)
 	}
 	f, err := os.OpenFile(turnLockPath(key), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return func() {}
+		return nil, nil, fmt.Errorf("the turn lock: %w", err)
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
 		f.Close()
-		return func() {}
+		return nil, nil, fmt.Errorf("the turn lock: %w", err)
 	}
-	return func() { f.Close() }
+	return f, func() { f.Close() }, nil
 }
 
 // noTurnRuns takes the account's turn lock exclusive without waiting: an error names the turn that

@@ -291,8 +291,13 @@ func runInteractive(v Vault, p prefs, o execOptions) int {
 	cmd.Dir = o.Dir
 	cmd.Env = c.Account.childEnv()
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	release := markTurn(c.Account.UUID)
-	err, _ := runChild(cmd)
+	lock, release, err := markTurn(c.Account.UUID)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "vibemon:", err)
+		return 1
+	}
+	cmd.ExtraFiles = []*os.File{lock}
+	err, _ = runChild(cmd)
 	release()
 	recordTurn(c.Account, o.Model, "interactive", nil, o.Dir)
 	return exitCodeOf(err)
@@ -379,7 +384,12 @@ func runHeadless(v Vault, p prefs, o execOptions) int {
 		var out, errb bytes.Buffer
 		cmd.Stdout = &out
 		cmd.Stderr = io.MultiWriter(&errb, os.Stderr)
-		release := markTurn(c.Account.UUID)
+		lock, release, err := markTurn(c.Account.UUID)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "vibemon:", err)
+			return 1
+		}
+		cmd.ExtraFiles = []*os.File{lock}
 		runErr, interrupted := runChild(cmd)
 		release()
 		lastOut, lastErr = out.String(), errb.String()
