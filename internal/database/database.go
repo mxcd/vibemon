@@ -70,19 +70,20 @@ func openPostgres(ctx context.Context, url string) (*Database, error) {
 	return &Database{dialect: Postgres, db: stdlib.OpenDBFromPool(pool), pool: pool, feed: NewChangeFeed()}, nil
 }
 
-// openSQLite opens the file with one connection: every statement of serve's few writers is
-// serialized, so no transaction ever meets SQLITE_BUSY, and a repository that reached past the
-// engine's transaction would deadlock in its tests instead of interleaving in production.
+// openSQLite opens the file in WAL mode with every transaction BEGIN IMMEDIATE: a transaction takes
+// the write lock when it starts, so two never deadlock upgrading a read to a write, and a statement
+// that reached past the engine's transaction to write fails after the busy timeout instead of
+// waiting for ever.
 func openSQLite(ctx context.Context, path string) (*Database, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("database: %w", err)
 	}
-	dsn := "file:" + path + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_time_format=sqlite"
+	dsn := "file:" + path + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_time_format=sqlite&_txlock=immediate"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("database: open SQLite: %w", err)
 	}
-	db.SetMaxOpenConns(1)
+	db.SetMaxOpenConns(4)
 	if err := db.PingContext(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("database: open SQLite %s: %w", path, err)
