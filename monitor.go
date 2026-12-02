@@ -291,7 +291,7 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 		book, recent = loadSessionBook(sessionsPath(), time.Now()), activePollInterval+sessionSeenWrite // Seen on disk lags
 	}
 	serving := book.counts(time.Now().Add(-recent))
-	sessions := book.counts(time.Now().Add(-sessionIdleRepick))
+	sessions := book.counts(time.Now().Add(-sessionLoadWindow))
 
 	accounts := make([]panelAccount, 0, len(v))
 	for _, a := range v.sorted() {

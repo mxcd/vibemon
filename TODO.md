@@ -122,3 +122,20 @@ own proxy could not take the port.
 
 Fix: count the dwell from the later of `m.lastAutoSwitch` and the record's `Since` when the record is
 not by hand.
+
+## Idea: a moved session returns to its first account
+
+From the change "sessions never move for balance" (02.12.2026).
+
+A session moves only when its account cannot run (a limit, a bench, the reserve's budget, a dead
+login) and then stays on the account it moved to. Its thinking from before the move is bound to the
+first account's organization, so on the new account Claude answers without that reasoning, and it
+would read it again back on the first one.
+
+The idea: remember the account a session started on, and move it back once that account can run
+again.
+
+Trade-off: the reasoning written after the move is bound to the new account, so going back loses
+that part instead, and a session limited on its first account would move twice per limit, each move
+costing the prompt cache too. It pays off only for sessions that ran long on their first account and
+briefly on the second. Kept simple for now: a moved session stays.

@@ -31,26 +31,21 @@ func TestAssignSession(t *testing.T) {
 		name string
 		pool []candidate
 		live map[string]int
-		old  string
 		want string
 	}{
-		{"nothing runnable", nil, nil, "", ""},
-		{"equal accounts: the first", pool(1, 1), nil, "", "a"},
-		{"equal accounts: the one with fewer sessions", pool(1, 1), map[string]int{"a": 1}, "", "b"},
-		{"within the margin counts as equal", pool(1.2, 1), map[string]int{"a": 2, "b": 1}, "", "b"},
-		{"outside it does not", pool(1.3, 1), map[string]int{"a": 5}, "", "a"},
-		{"the run stops at the first account outside the margin", pool(1.2, 0.9, 1.0), map[string]int{"a": 1, "b": 1}, "", "a"},
-		{"an account named ahead of the slot is taken in list order", pool(-0.5, 2, 2), map[string]int{"a": 3}, "", "a"},
-		{"so is an explicit list without the slot", pool(-1, -1), map[string]int{"a": 9}, "", "a"},
-		{"an account named after the slot gets no share of the spread", pool(1, 1, -1), map[string]int{"a": 1, "b": 1}, "", "a"},
-		{"it is reached only when nothing before it runs", pool(-1), nil, "", "a"},
-		{"an idle session keeps its account within the margin", pool(1.2, 1), map[string]int{"b": 4}, "b", "b"},
-		{"and leaves it past the margin", pool(1.3, 1), nil, "b", "a"},
-		{"an idle session on an account named after the slot goes back to the slot", pool(1, -1), nil, "b", "a"},
-		{"an old account no longer runnable is no claim", pool(1, 1), map[string]int{"a": 1}, "z", "b"},
+		{"nothing runnable", nil, nil, ""},
+		{"equal accounts: the first", pool(1, 1), nil, "a"},
+		{"equal accounts: the one with fewer sessions", pool(1, 1), map[string]int{"a": 1}, "b"},
+		{"within the margin counts as equal", pool(1.2, 1), map[string]int{"a": 2, "b": 1}, "b"},
+		{"outside it does not", pool(1.3, 1), map[string]int{"a": 5}, "a"},
+		{"the run stops at the first account outside the margin", pool(1.2, 0.9, 1.0), map[string]int{"a": 1, "b": 1}, "a"},
+		{"an account named ahead of the slot is taken in list order", pool(-0.5, 2, 2), map[string]int{"a": 3}, "a"},
+		{"so is an explicit list without the slot", pool(-1, -1), map[string]int{"a": 9}, "a"},
+		{"an account named after the slot gets no share of the spread", pool(1, 1, -1), map[string]int{"a": 1, "b": 1}, "a"},
+		{"it is reached only when nothing before it runs", pool(-1), nil, "a"},
 	}
 	for _, tc := range cases {
-		if got := assignSession(tc.pool, tc.live, tc.old); got != tc.want {
+		if got := assignSession(tc.pool, tc.live); got != tc.want {
 			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
 		}
 	}
@@ -313,9 +308,10 @@ func TestSessionMovesAtTheReserve(t *testing.T) {
 	}
 }
 
-// A session silent for an hour has lost its prompt cache: its next request is placed afresh, still
-// with the margin in favour of its account. Before that it stays.
-func TestSessionIdleRepick(t *testing.T) {
+// A session keeps its account however long it was silent and however far behind another account's
+// schedule is: its thinking belongs to the organization that wrote it. Only an account that cannot
+// run moves it, and it stays where it moved to, even once the old account is back.
+func TestSessionStaysPutWhateverItsSilence(t *testing.T) {
 	r := sessionProxy(t)
 	base, book, seen := r.base, r.book, r.seen
 	half := time.Now().Add(84 * time.Hour)
@@ -328,21 +324,25 @@ func TestSessionIdleRepick(t *testing.T) {
 		book.entries["s1"] = e
 		book.mu.Unlock()
 	}
-	setUsage(t, map[string]Usage{"uuid-b": weekly(20, &half)}) // b's pace 1.6
-	silent(59 * time.Minute)
-	postSession(t, base, "s1")
-	silent(61 * time.Minute)
-	postSession(t, base, "s1")
-	if want := "OLD-ACCESS:s1 OLD-ACCESS:s1 B-ACCESS:s1"; strings.Join(seen(), " ") != want {
-		t.Errorf("upstream saw %v, want %s", seen(), want)
+	setUsage(t, map[string]Usage{"uuid-b": weekly(2, &half)}) // b's pace 1.96, twice a's
+	for _, d := range []time.Duration{59 * time.Minute, 61 * time.Minute, 3 * time.Hour, 3 * 24 * time.Hour} {
+		silent(d)
+		postSession(t, base, "s1")
+	}
+	if want := "OLD-ACCESS:s1 OLD-ACCESS:s1 OLD-ACCESS:s1 OLD-ACCESS:s1 OLD-ACCESS:s1"; strings.Join(seen(), " ") != want {
+		t.Errorf("upstream saw %v, want a throughout", seen())
 	}
 
-	// Within the margin an idle session keeps its account.
-	setUsage(t, map[string]Usage{"uuid-c": weekly(10, &half)}) // c 1.8 against b's 1.6
-	silent(2 * time.Hour)
+	// Three days silent and its account benched meanwhile: placed anew, and kept there once a is back.
+	silent(3 * 24 * time.Hour)
+	benchAccount("uuid-a", time.Now().Add(time.Hour), "weekly limit")
 	postSession(t, base, "s1")
-	if got := seen()[3]; got != "B-ACCESS:s1" {
-		t.Errorf("after a second idle hour: %s, want b kept", got)
+	if _, err := updateFleet(func(st *fleetState) { delete(st.Bench, "uuid-a") }); err != nil {
+		t.Fatal(err)
+	}
+	postSession(t, base, "s1")
+	if got := strings.Join(seen()[5:], " "); got != "B-ACCESS:s1 B-ACCESS:s1" {
+		t.Errorf("after the bench: %s, want b, and b again once a is back", got)
 	}
 }
 
@@ -424,7 +424,7 @@ func TestSessionRefreshesOnlyAParkedToken(t *testing.T) {
 }
 
 // Assignments survive a restart with the time each session was last seen, written when an
-// assignment changes and at most every sessionSeenWrite otherwise, and go once not seen for a day.
+// assignment changes and at most every sessionSeenWrite otherwise, and go once not seen for 30 days.
 func TestSessionBookPersists(t *testing.T) {
 	sandbox(t)
 	now := time.Now()
@@ -449,16 +449,19 @@ func TestSessionBookPersists(t *testing.T) {
 	if again.entries["s2"].Account != "b" || again.entries["s3"].Account == "" {
 		t.Errorf("assignments lost: %+v", again.entries)
 	}
-	if later := loadSessionBook(sessionsPath(), now.Add(25*time.Hour)); len(later.entries) != 0 {
-		t.Errorf("a day later nothing is left: %+v", later.entries)
+	if kept := loadSessionBook(sessionsPath(), now.Add(29*24*time.Hour)); len(kept.entries) != 3 {
+		t.Errorf("29 days later every session is remembered: %+v", kept.entries)
 	}
-	// A session not seen for a day goes with the next write.
+	if later := loadSessionBook(sessionsPath(), now.Add(31*24*time.Hour)); len(later.entries) != 0 {
+		t.Errorf("31 days later nothing is left: %+v", later.entries)
+	}
+	// A session not seen for 30 days goes with the next write.
 	book.mu.Lock()
-	book.entries["s1"] = sessionEntry{Account: "a", Seen: now.Add(-25 * time.Hour)}
+	book.entries["s1"] = sessionEntry{Account: "a", Seen: now.Add(-31 * 24 * time.Hour)}
 	book.mu.Unlock()
 	book.place("s4", run, nil, now.Add(2*time.Minute))
 	if _, ok := loadSessionBook(sessionsPath(), now.Add(3*time.Minute)).entries["s1"]; ok {
-		t.Error("s1 must be dropped after a day unseen")
+		t.Error("s1 must be dropped after 30 days unseen")
 	}
 }
 
@@ -1010,5 +1013,53 @@ func TestSessionRefreshesNothingForALoginTheVaultDoesNotHold(t *testing.T) {
 	}
 	if got := strings.Join(r.seen(), " "); got != "B-ACCESS:s1" {
 		t.Errorf("upstream saw %s", got)
+	}
+}
+
+// The upgrade: sessions.json as 110f3ac wrote it (id to account and last seen) loads as it is, and
+// each session runs on its account again, however long ago it was seen within the 30 days.
+func TestSessionBookLoadsTheFormerFormat(t *testing.T) {
+	r := sessionProxy(t)
+	seen := func(ago time.Duration) string { return time.Now().Add(-ago).UTC().Format(time.RFC3339Nano) }
+	written := `{"s-recent":{"account":"uuid-b","seen":"` + seen(5*time.Minute) + `"},` +
+		`"s-old":{"account":"uuid-c","seen":"` + seen(23*time.Hour) + `"}}`
+	if err := os.WriteFile(sessionsPath(), []byte(written), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	book := loadSessionBook(sessionsPath(), time.Now())
+	if len(book.entries) != 2 || book.entries["s-recent"].Account != "uuid-b" || book.entries["s-old"].Account != "uuid-c" ||
+		time.Since(book.entries["s-old"].Seen) < 23*time.Hour {
+		t.Fatalf("loaded %+v", book.entries)
+	}
+	r.book.mu.Lock()
+	r.book.entries = book.entries
+	r.book.mu.Unlock()
+	postSession(t, r.base, "s-old")
+	postSession(t, r.base, "s-recent")
+	if got := strings.Join(r.seen(), " "); got != "C-ACCESS:s-old B-ACCESS:s-recent" {
+		t.Errorf("upstream saw %s", got)
+	}
+}
+
+// Past sessionBookCap the least recently seen sessions go, so a client inventing ids cannot grow the
+// book without bound.
+func TestSessionBookIsCapped(t *testing.T) {
+	sandbox(t)
+	now := time.Now()
+	book := loadSessionBook(sessionsPath(), now)
+	for i := range sessionBookCap + 5 {
+		book.entries[fmt.Sprintf("s%05d", i)] = sessionEntry{Account: "a", Seen: now.Add(time.Duration(i) * time.Second)}
+	}
+	book.mu.Lock()
+	book.saveLocked(now)
+	book.mu.Unlock()
+	again := loadSessionBook(sessionsPath(), now)
+	if len(again.entries) != sessionBookCap {
+		t.Fatalf("%d entries, want %d", len(again.entries), sessionBookCap)
+	}
+	for i := range 5 {
+		if _, ok := again.entries[fmt.Sprintf("s%05d", i)]; ok {
+			t.Errorf("s%05d, among the least recently seen, must go", i)
+		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,20 +15,26 @@ import (
 )
 
 // Session affinity on the auth proxy: every request of a Claude Code session names the session, and
-// the proxy keeps each session on one account for as long as it can, so a switch of the active login
-// no longer costs every running session its prompt cache at once. The active account's token still
-// comes from the keychain only (rule 3); any other account's comes from the vault.
+// the proxy keeps each session on one account for as long as that account can run. A session is
+// never moved for balance or after a silence: thinking blocks are bound to the organization that
+// produced them, every account is one, and on another account the API drops them without an error,
+// so a moved session loses its reasoning, not only its prompt cache. The active account's token
+// still comes from the keychain only (rule 3); any other account's comes from the vault.
 
 // sessionHeader is on every /v1/messages request of Claude Code 2.1.334, as seen against a capture
 // server; the body's metadata.user_id carries the same id.
 const sessionHeader = "X-Claude-Code-Session-Id"
 
 const (
-	// sessionIdleRepick: a session silent this long has lost its prompt cache (the extended TTL is
-	// one hour), so its next request may go to another account for balance.
-	sessionIdleRepick = 60 * time.Minute
-	// sessionForget is how long an assignment is kept for a session that is not seen again.
-	sessionForget = 24 * time.Hour
+	// sessionLoadWindow is how recently a session must have been seen to count as load on its
+	// account: what new sessions are spread by, and what the panel counts.
+	sessionLoadWindow = 60 * time.Minute
+	// sessionForget is how long an assignment is kept for a session that is not seen again, so one
+	// resumed days later lands on its account again.
+	sessionForget = 30 * 24 * time.Hour
+	// sessionBookCap bounds the book against a client that invents session ids: about 130 bytes and
+	// a few microseconds of each write per entry, where a busy month is a few thousand.
+	sessionBookCap = 10000
 	// sessionSeenWrite is the most a session's last request may be ahead of what is on disk: a
 	// request writes the book only when an assignment changes or Seen is this much ahead.
 	sessionSeenWrite = 10 * time.Minute
@@ -88,17 +95,17 @@ func loadSessionBook(path string, now time.Time) *sessionBook {
 }
 
 // place returns the account session id runs on, out of runnable (the switch pick's ranking without
-// an account in use) less exclude, and records it. A session keeps its account while that account
-// stays runnable and the session comes back within sessionIdleRepick; otherwise it is assigned
-// afresh (assignSession), after an idle gap with the margin in favour of the account it had. ""
-// when nothing is left to place it on; its entry then stays as it is.
+// an account in use) less exclude, and records it. A session keeps its account for as long as that
+// account is runnable, however long it was silent. Only one that cannot run (a limit, a bench, its
+// reserve's budget, a dead login) moves the session, which then stays on the account it moved to:
+// the reasoning written since belongs there. "" when nothing is left to place it on; its entry then
+// stays as it is.
 func (b *sessionBook) place(id string, runnable []candidate, exclude []string, now time.Time) string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	pool := slices.DeleteFunc(slices.Clone(runnable), func(c candidate) bool { return slices.Contains(exclude, c.Account.UUID) })
 	e, known := b.entries[id]
-	inPool := known && slices.ContainsFunc(pool, func(c candidate) bool { return c.Account.UUID == e.Account })
-	if inPool && now.Sub(e.Seen) < sessionIdleRepick {
+	if known && slices.ContainsFunc(pool, func(c candidate) bool { return c.Account.UUID == e.Account }) {
 		e.Seen = now
 		b.entries[id] = e
 		if now.Sub(e.written) >= sessionSeenWrite {
@@ -106,11 +113,7 @@ func (b *sessionBook) place(id string, runnable []candidate, exclude []string, n
 		}
 		return e.Account
 	}
-	old := ""
-	if inPool {
-		old = e.Account
-	}
-	key := assignSession(pool, b.countsLocked(now.Add(-sessionIdleRepick), id), old)
+	key := assignSession(pool, b.countsLocked(now.Add(-sessionLoadWindow), id))
 	if key == "" {
 		return ""
 	}
@@ -141,8 +144,9 @@ func (b *sessionBook) countsLocked(since time.Time, except string) map[string]in
 	return n
 }
 
-// saveLocked drops the sessions not seen for sessionForget and writes the rest. A failed write
-// costs the assignments of a restart, nothing else.
+// saveLocked drops the sessions not seen for sessionForget, and beyond sessionBookCap the least
+// recently seen, and writes the rest. A failed write costs the assignments of a restart, nothing
+// else.
 func (b *sessionBook) saveLocked(now time.Time) {
 	for id, e := range b.entries {
 		if now.Sub(e.Seen) >= sessionForget {
@@ -151,6 +155,13 @@ func (b *sessionBook) saveLocked(now time.Time) {
 		}
 		e.written = e.Seen
 		b.entries[id] = e
+	}
+	if over := len(b.entries) - sessionBookCap; over > 0 {
+		ids := slices.Collect(maps.Keys(b.entries))
+		slices.SortFunc(ids, func(x, y string) int { return b.entries[x].Seen.Compare(b.entries[y].Seen) })
+		for _, id := range ids[:over] {
+			delete(b.entries, id)
+		}
 	}
 	raw, err := json.Marshal(b.entries)
 	if err == nil {
@@ -168,19 +179,15 @@ func (b *sessionBook) saveLocked(now time.Time) {
 // named in the list is taken strictly in list order: one named ahead of the auto slot comes first,
 // one named after it only when nothing before it can run. The spread is among the slot's own
 // accounts (Pooled): of the leading run whose pace is within switchMargin of the first one's, the
-// one with the fewest live sessions wins, then rank order, so parallel sessions spread before the
-// usage numbers have moved. old, the account an idle session ran on, stays while it is one of the
-// slot's and the first account's pace does not beat its own by more than switchMargin.
-func assignSession(pool []candidate, live map[string]int, old string) string {
+// one with the fewest live sessions (seen within sessionLoadWindow) wins, then rank order, so
+// parallel sessions spread before the usage numbers have moved.
+func assignSession(pool []candidate, live map[string]int) string {
 	if len(pool) == 0 {
 		return ""
 	}
 	first := pool[0]
 	if !first.Pooled {
 		return first.Account.UUID
-	}
-	if i := slices.IndexFunc(pool, func(c candidate) bool { return c.Account.UUID == old }); i >= 0 && pool[i].Pooled && first.Pace <= pool[i].Pace*switchMargin {
-		return old
 	}
 	pick := first.Account.UUID
 	for _, c := range pool[1:] {
