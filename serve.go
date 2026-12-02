@@ -1,0 +1,443 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+// vibemon serve: the hosted service a factory's sessions reach with a run token instead of a login
+// (docs/plan/impl/server-mode.md). One public listener for both harnesses, one ops listener for
+// health and metrics, admission by run token in the order of plan 8.1.
+
+// --- configuration -------------------------------------------------------------
+
+type holoConfig struct {
+	URL        string `json:"url"`
+	EndpointID string `json:"endpointId"`
+	KeyFile    string `json:"keyFile"`
+	key        string // the endpoint's API key, read from KeyFile at start
+}
+
+type endpointConfig struct {
+	KeyID      string      `json:"keyId"`
+	Harness    string      `json:"harness"`
+	SecretFile string      `json:"secretFile"`
+	Holo       *holoConfig `json:"holo,omitempty"`
+}
+
+type serverConfig struct {
+	Listen         string           `json:"listen"`
+	Ops            string           `json:"ops"`
+	RunsPerAccount int              `json:"runsPerAccount"`
+	RunInflight    int              `json:"runInflight"`
+	MaxInflight    int              `json:"maxInflight"`
+	DrainSeconds   int              `json:"drainSeconds"`
+	UsageKeepDays  int              `json:"usageKeepDays"`
+	PricesFile     string           `json:"pricesFile"`
+	Endpoints      []endpointConfig `json:"endpoints"`
+
+	secrets map[string][]byte // key id -> token secret
+	harness map[string]string // key id -> kindClaude or kindCodex
+}
+
+// serverConfigPath is --config, else VIBEMON_CONFIG, else $VIBEMON_STATE/server.json.
+func serverConfigPath(flag string) string {
+	if flag != "" {
+		return flag
+	}
+	if p := os.Getenv("VIBEMON_CONFIG"); p != "" {
+		return p
+	}
+	return filepath.Join(stateDir(), "server.json")
+}
+
+var uuidRE = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+const minSecretBytes = 32
+
+// readSecretFile reads a secret or key the way every one is read: a file readable by others is
+// refused, surrounding white space trimmed (a trailing newline in a header makes Go's transport
+// refuse the request), an empty value refused.
+func readSecretFile(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if info.Mode().Perm()&0o004 != 0 {
+		return "", fmt.Errorf("%s is readable by others (mode %v)", path, info.Mode().Perm())
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	s := strings.TrimSpace(string(raw))
+	if s == "" {
+		return "", fmt.Errorf("%s is empty", path)
+	}
+	return s, nil
+}
+
+// grantsURL is the endpoint's grants route (plan 6.2); URL is holo's base URL without a path.
+func (h *holoConfig) grantsURL() string {
+	return h.URL + "/api/v1/vibemon-endpoints/" + h.EndpointID + "/grants"
+}
+
+// webOK says whether VIBEMON_WEB keeps the dashboard on loopback (or off): it lists every account.
+func webOK(addr string) bool {
+	if addr == "" || addr == "off" {
+		return true
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return host == "localhost" || ip != nil && ip.IsLoopback()
+}
+
+// loadServerConfig reads server.json and everything it points at, once at start. Every error names
+// the field it is about.
+func loadServerConfig(path string) (*serverConfig, error) {
+	cfg := &serverConfig{Listen: ":6661", Ops: ":6663", RunsPerAccount: 3, RunInflight: 16, MaxInflight: 64,
+		DrainSeconds: 100, UsageKeepDays: 30}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("server configuration: %w", err)
+	}
+	defer f.Close()
+	dec := json.NewDecoder(f)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(cfg); err != nil {
+		return nil, fmt.Errorf("server configuration %s: %w", path, err)
+	}
+	fail := func(field, format string, a ...any) error {
+		return fmt.Errorf("server configuration %s: %s: %s", path, field, fmt.Sprintf(format, a...))
+	}
+	switch {
+	case cfg.Listen == "":
+		return nil, fail("listen", "empty")
+	case cfg.Ops == "":
+		return nil, fail("ops", "empty")
+	case cfg.RunsPerAccount < 0:
+		return nil, fail("runsPerAccount", "negative")
+	case cfg.RunInflight < 1:
+		return nil, fail("runInflight", "below 1")
+	case cfg.MaxInflight < 1:
+		return nil, fail("maxInflight", "below 1")
+	case cfg.DrainSeconds < 0:
+		return nil, fail("drainSeconds", "negative")
+	case cfg.UsageKeepDays < 1:
+		return nil, fail("usageKeepDays", "below 1")
+	case len(cfg.Endpoints) == 0:
+		return nil, fail("endpoints", "none: serve admits nobody without one")
+	}
+	if w := os.Getenv("VIBEMON_WEB"); !webOK(w) {
+		return nil, fmt.Errorf("VIBEMON_WEB=%s is not a loopback address: the dashboard lists every account; use a port forward to reach it, or off", w)
+	}
+	cfg.secrets, cfg.harness = map[string][]byte{}, map[string]string{}
+	holos := map[string]*holoConfig{} // endpointId -> the first entry's block
+	holoHarness := map[string]string{}
+	for i := range cfg.Endpoints {
+		e := &cfg.Endpoints[i]
+		field := fmt.Sprintf("endpoints[%d]", i)
+		if !keyIDRE.MatchString(e.KeyID) {
+			return nil, fail(field+".keyId", "%q: 1 to 64 of A-Z a-z 0-9 _ -", e.KeyID)
+		}
+		if _, dup := cfg.secrets[e.KeyID]; dup {
+			return nil, fail(field+".keyId", "%q is configured twice", e.KeyID)
+		}
+		if e.Harness != kindClaude && e.Harness != kindCodex {
+			return nil, fail(field+".harness", "%q: claude or codex", e.Harness)
+		}
+		if e.SecretFile == "" {
+			return nil, fail(field+".secretFile", "required")
+		}
+		secret, err := readSecretFile(e.SecretFile)
+		if err != nil {
+			return nil, fail(field+".secretFile", "%v", err)
+		}
+		if len(secret) < minSecretBytes {
+			return nil, fail(field+".secretFile", "the secret has %d bytes, at least %d are needed", len(secret), minSecretBytes)
+		}
+		cfg.secrets[e.KeyID], cfg.harness[e.KeyID] = []byte(secret), e.Harness
+		h := e.Holo
+		if h == nil {
+			continue
+		}
+		if h.URL == "" || h.EndpointID == "" || h.KeyFile == "" {
+			return nil, fail(field+".holo", "url, endpointId and keyFile are all required")
+		}
+		if !uuidRE.MatchString(h.EndpointID) {
+			return nil, fail(field+".holo.endpointId", "%q is no UUID", h.EndpointID)
+		}
+		u, err := url.Parse(h.URL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil ||
+			u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" || (u.Path != "" && u.Path != "/") {
+			return nil, fail(field+".holo.url", "%q: holo's base URL without a path, for example https://holo.example.org (vibemon appends /api/v1/... itself)", h.URL)
+		}
+		h.URL = u.Scheme + "://" + u.Host
+		if h.key, err = readSecretFile(h.KeyFile); err != nil {
+			return nil, fail(field+".holo.keyFile", "%v", err)
+		}
+		if first, ok := holos[h.EndpointID]; ok {
+			if first.URL != h.URL || first.KeyFile != h.KeyFile || holoHarness[h.EndpointID] != e.Harness {
+				return nil, fail(field+".holo", "endpoint %s is configured twice with another url, keyFile or harness", h.EndpointID)
+			}
+			continue
+		}
+		holos[h.EndpointID], holoHarness[h.EndpointID] = h, e.Harness
+	}
+	return cfg, nil
+}
+
+// --- admission -------------------------------------------------------------------
+
+// allowed is every method and path a harness's token opens, matched exactly on the escaped path; the
+// query passes as sent.
+var allowed = map[string]map[string]bool{
+	kindClaude: {"POST /v1/messages": true, "POST /v1/messages/count_tokens": true},
+	kindCodex: {"POST /backend-api/codex/responses": true, "POST /backend-api/codex/responses/compact": true,
+		"GET /backend-api/codex/models": true},
+}
+
+// refusals: the status, the error type Claude Code reads, and the message of each reason of plan 8.1.
+var refusals = map[string]struct {
+	status        int
+	claudeType    string
+	message       string
+	retryAfterSec int
+}{
+	"busy":        {http.StatusServiceUnavailable, "overloaded_error", "the server is busy", 1},
+	"missing":     {http.StatusUnauthorized, "authentication_error", "no run token", 0},
+	"malformed":   {http.StatusUnauthorized, "authentication_error", "run token malformed", 0},
+	"unknown-key": {http.StatusUnauthorized, "authentication_error", "run token of an unknown key", 0},
+	"mac":         {http.StatusUnauthorized, "authentication_error", "run token does not verify", 0},
+	"expired":     {http.StatusUnauthorized, "authentication_error", "run token expired", 0},
+	"ended":       {http.StatusUnauthorized, "authentication_error", "run token of an ended run", 0},
+	"harness":     {http.StatusUnauthorized, "authentication_error", "run token of the other harness", 0},
+	"websocket":   {http.StatusUpgradeRequired, "invalid_request_error", "use HTTP", 0},
+	"path":        {http.StatusNotFound, "not_found_error", "path not served", 0},
+	"body":        {http.StatusRequestEntityTooLarge, "request_too_large", "request body above 32 MiB", 0},
+	"no-account":  {http.StatusServiceUnavailable, "overloaded_error", "no account can answer", 60},
+}
+
+type server struct {
+	cfg     *serverConfig
+	metrics *metrics
+	now     func() time.Time
+	// backend answers an admitted request; until the accounts come (package 4) nobody can answer.
+	backend  http.Handler
+	inflight atomic.Int64
+}
+
+type runTokenKey struct{}
+
+func newServer(cfg *serverConfig) *server {
+	s := &server{cfg: cfg, metrics: newMetrics(), now: time.Now}
+	s.backend = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok := r.Context().Value(runTokenKey{}).(runToken)
+		s.refuse(w, r, harnessOf(r.URL.EscapedPath()), "no-account", &tok)
+	})
+	return s
+}
+
+// harnessOf: a path under /backend-api/codex/ is codex's, every other is Claude Code's.
+func harnessOf(escapedPath string) string {
+	if strings.HasPrefix(escapedPath, "/backend-api/codex/") {
+		return kindCodex
+	}
+	return kindClaude
+}
+
+// statusWriter remembers the status for the request counter; Unwrap keeps Flush reachable for a
+// stream (http.ResponseController).
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (s *server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
+	path := r.URL.EscapedPath()
+	harness := harnessOf(path)
+	w := &statusWriter{ResponseWriter: rw, status: http.StatusOK}
+	defer func() {
+		s.metrics.inc("vibemon_proxy_requests_total", "harness", harness, "code", strconv.Itoa(w.status))
+	}()
+	if (r.Method == http.MethodHead || r.Method == http.MethodGet) && path == "/api/hello" {
+		w.WriteHeader(http.StatusOK) // it carries no credential, and nothing goes upstream (fact 9)
+		return
+	}
+	defer s.inflight.Add(-1)
+	if s.inflight.Add(1) > int64(s.cfg.MaxInflight) {
+		s.refuse(w, r, harness, "busy", nil)
+		return
+	}
+	tok, reason := parseRunToken(r.Header, s.cfg.secrets, s.now())
+	if reason != "" {
+		s.refuse(w, r, harness, reason, nil)
+		return
+	}
+	switch {
+	case s.cfg.harness[tok.KeyID] != harness:
+		reason = "harness"
+	case harness == kindCodex && r.Header.Get("Upgrade") != "":
+		reason = "websocket" // before the allow list: only a 426 makes codex use HTTP for the session
+	case !allowed[harness][r.Method+" "+path]:
+		reason = "path"
+	case r.ContentLength > retryBodyMax:
+		reason = "body"
+	}
+	if reason != "" {
+		s.refuse(w, r, harness, reason, &tok)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, retryBodyMax)
+	s.backend.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), runTokenKey{}, tok)))
+}
+
+// logPath is a request's path for a log line: escaped, because Go decodes %0A into a newline in
+// URL.Path and the token holder runs code a model wrote; without its query; at most 200 bytes.
+func logPath(r *http.Request) string {
+	p := r.URL.EscapedPath()
+	if len(p) > 200 {
+		p = p[:200]
+	}
+	return p
+}
+
+// refuse answers a refusal in the shape of the harness's upstream, so the client prints the
+// message, and counts it. Only a request with a valid token (tok) is logged: nothing a stranger
+// sends reaches the log (V12).
+func (s *server) refuse(w http.ResponseWriter, r *http.Request, harness, reason string, tok *runToken) {
+	ref := refusals[reason]
+	s.metrics.inc("vibemon_proxy_refused_total", "harness", harness, "reason", reason)
+	if tok != nil {
+		log.Printf("vibemon serve: %s %s %d worker=%s refused=%s", r.Method, logPath(r), ref.status, tok.Worker, reason)
+	}
+	if ref.retryAfterSec > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(ref.retryAfterSec))
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(ref.status)
+	var body any
+	if harness == kindCodex {
+		body = map[string]any{"error": map[string]string{"message": "vibemon: " + ref.message, "code": reason}}
+	} else {
+		body = map[string]any{"type": "error", "error": map[string]string{"type": ref.claudeType, "message": "vibemon: " + ref.message}}
+	}
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+// --- running -----------------------------------------------------------------------
+
+func (s *server) opsHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
+	mux.Handle("GET /metrics", s.metrics)
+	return mux
+}
+
+// run serves both listeners until ctx ends, then drains: the public listener stops accepting and
+// requests in flight (streams of minutes) get drainSeconds to finish before they are cut.
+func (s *server) run(ctx context.Context, public, ops net.Listener) error {
+	// No read or write timeout: answers stream for minutes.
+	pub := &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
+	opsSrv := &http.Server{Handler: s.opsHandler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
+	errs := make(chan error, 2)
+	go func() { errs <- pub.Serve(public) }()
+	go func() { errs <- opsSrv.Serve(ops) }()
+	var err error
+	select {
+	case <-ctx.Done():
+	case err = <-errs:
+	}
+	drain, cancel := context.WithTimeout(context.Background(), time.Duration(s.cfg.DrainSeconds)*time.Second)
+	defer cancel()
+	if pub.Shutdown(drain) != nil {
+		pub.Close()
+	}
+	opsSrv.Close()
+	if errors.Is(err, http.ErrServerClosed) {
+		err = nil
+	}
+	return err
+}
+
+// serveLock holds serve.lock for the life of the process: one server per state directory, because
+// each login has exactly one refresher.
+func serveLock() (release func(), err error) {
+	if err := os.MkdirAll(stateDir(), 0o700); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(stateDir(), "serve.lock")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("another vibemon serve runs on %s (%s is held)", stateDir(), path)
+		}
+		return nil, err
+	}
+	return func() { f.Close() }, nil
+}
+
+func cmdServe(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	config := fs.String("config", "", "server configuration (default: VIBEMON_CONFIG, else $VIBEMON_STATE/server.json)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return errors.New("usage: vibemon serve [--config <file>]")
+	}
+	cfg, err := loadServerConfig(serverConfigPath(*config))
+	if err != nil {
+		return err
+	}
+	release, err := serveLock()
+	if err != nil {
+		return err
+	}
+	defer release()
+	public, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return err
+	}
+	ops, err := net.Listen("tcp", cfg.Ops)
+	if err != nil {
+		public.Close()
+		return err
+	}
+	log.Printf("vibemon serve %s: public listener %s, ops %s, %d endpoint(s)", version, public.Addr(), ops.Addr(), len(cfg.Endpoints))
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	err = newServer(cfg).run(ctx, public, ops)
+	log.Printf("vibemon serve: stopped")
+	return err
+}
