@@ -1,7 +1,11 @@
 # Plan: server mode (`vibemon serve`)
 
+> **FINISHED on 02.12.2026 under holo's D30** (round 1 had a blocker; the open round 2 had none;
+> its findings are fixed, section 23). Open: the asks to holo (section 22). A short check of these
+> fixes follows.
+
 Branch `plan/server-mode`, written 01.12.2026 against d589294 (v0.4.0 plus ten commits); revised
-02.12.2026 after review round 1 (section 23).
+02.12.2026 after review rounds 1 and 2 (section 23).
 Why: govengers/holo decided on 01.12.2026 (D34) that every harness session of its factory runs in
 a container that holds no login, only the proxy URL of a vibemon server and a token for its run.
 holo's side of the contract is Part A of `holo-factory.md` on its branch `plan/holo-factory`
@@ -106,6 +110,8 @@ frontend build; the dashboard's template is not touched.
 | 20 | An answer of api.anthropic.com carries `anthropic-organization-id`; one of api.openai.com carries `openai-organization` and `openai-project` | documented (the vendors' API references); stripped in any case (section 15) |
 | 21 | The Responses API reports `usage.input_tokens`, `usage.input_tokens_details.cached_tokens` and `usage.output_tokens` in the event `response.completed` | documented (OpenAI API reference); on chatgpt.com: assumption, C3 |
 | 22 | `kubectl port-forward` reaches a listener bound to the pod's loopback | documented (Kubernetes); checked in C9 |
+| 26 | Anthropic dates a snapshot id with `-YYYYMMDD` (`claude-sonnet-4-5-20250929`, `claude-opus-4-5-20251101`); its current models carry no date (`claude-opus-5-5`). OpenAI dates one with `-YYYY-MM-DD`, and a Responses answer names the snapshot it served (`"model": "gpt-4.1-2025-04-14"`) | documented (Anthropic's model list; OpenAI's API reference); what an answer names on each upstream: assumption, C1, C3, C7 |
+| 27 | holo's own base URL convention carries the API path: `--base-url` / `HOLO_BASE_URL` is "the API's URL with its base path /api/v1" | verified, holo's `cmd/holo/cli.go` line 35 and `cmd/holo/main.go` line 6 on `main` (6d6941e) |
 
 ## 5. Decisions
 
@@ -126,7 +132,7 @@ Taken by the planner where nothing was decided. Each can be vetoed.
 | V11 | Logs and metrics name accounts by email (a key by its name). Neither is reachable from the public listener. | The operator must see which account was benched or needs a login. |
 | V12 | Requests refused without a valid token are counted, not logged. | The public port gets scanner traffic; nothing a stranger sends reaches the log. |
 | V13 | The account order of the server is `prefs.json` (`order`, `codexOrder`), set with the new verb `vibemon order`. An empty Claude order reads as `["auto"]` in server mode. | The order refers to vault entries, so it lies beside the vault; the image has no shell to edit a file with. `auto` drains the soonest reset first; a key account the list does not name goes after every subscription account, in both kinds (9.2). |
-| V14 | Cost is computed by vibemon from a price table (embedded `prices.json`, replaceable by `pricesFile`). A model without a price counts tokens with cost 0 and raises a counter. | A7.16 wants the cost from vibemon. No answer of a provider carries an amount. |
+| V14 | Cost is computed by vibemon from a price table (embedded `prices.json`, replaceable by `pricesFile`). A model without a price is counted at the highest price of its vendor's table, flagged `unpriced` and raises a counter (10). | A7.16 wants the cost from vibemon. No answer of a provider carries an amount. An upper bound closes a budget early rather than never, and holo's cost is never 0. |
 | V15 | The image is distroless static, non-root, with nothing but the binary. Accounts go in through `kubectl exec -i` on stdin. | No shell, no `claude`, no `codex` in a container that holds every login. |
 | V16 | Ships as v0.5.0, the next minor after v0.4.0. If the owner tags the ten commits on main first, it is the minor after that. | The repository tags by hand; the server is a feature, nothing breaks. |
 
@@ -166,7 +172,8 @@ Where it arrives: `Authorization: Bearer <token>` when that value starts with `v
 ### 6.2 Ended runs: `vibemonGrants`
 
 `GET <holo>/api/v1/vibemon-endpoints/<endpointId>/grants` with `Authorization: Bearer <the
-endpoint's API key>`, every 10 s per endpoint; `endpointId` is the `holo.endpointId` of the
+endpoint's API key>`, every 10 s per endpoint; `<holo>` is `holo.url`, holo's base URL without a
+path (7.1), and vibemon appends the route itself; `endpointId` is the `holo.endpointId` of the
 endpoint's entry (7.1). The path names the endpoint because holo's parity gate runs every read as
 one admin, and a read resolved from the caller alone could not be run (A7.16). Answer:
 `{"workers": ["<workerId>", ...]}`, the endpoint's workers that stopped while their tokens have not
@@ -198,8 +205,11 @@ one whose entry holds the token's key id.
 
 `POST <holo>/api/v1/vibemon/usage`, every 60 s when a total moved. holo resolves the endpoint from
 the caller and refuses an entry of another endpoint's worker (phase 2 C7.6 `ReportUsage`), so a
-run's entries go with the key of its own endpoint: the `holo` block of the entry that holds the
-run's key id. One batch per `endpointId`, so the runs of both key ids of a rotation share one:
+run's entries go with the key of its own endpoint: the `holo` block of the run's `endpointId`,
+which the run stores at its first request (7.2), because its key id can leave `server.json` in a
+rotation before its totals are acknowledged (13.3). One batch per `endpointId`, so the runs of both
+key ids of a rotation share one. The route exists from holo's release 2b; release 2a serves the
+grants only (A7.16):
 
 ```json
 {"entries": [
@@ -215,7 +225,7 @@ run's key id. One batch per `endpointId`, so the runs of both key ids of a rotat
 | `billing` | `list` when a subscription account answered (login or setup-token), `billed` when an API key did. Per entry, because a run can move from one to the other (ask P4) |
 | `tokens`, `costMicroUsd` | totals of the worker for that model, kind and billing since its first request, never increments (F10). A report sent twice changes nothing |
 | batch | per endpoint: every model, kind and billing of each of its workers whose total moved since its last acknowledged report; at most 500 entries per call, more go in further calls |
-| answer | 200 with `{"refused": [{"workerId": "...", "reason": "..."}]}`: a refused worker is not sent again (ask P5). Any other status: the same totals go again in 60 s |
+| answer | 200 with `{"refused": [{"workerId": "...", "reason": "..."}]}`: a refused worker is not sent again (ask P5). 404: holo before its release 2b, which has no usage route; one log line per change ("holo has no usage route: before its release 2b"), `outcome="refused"`, and the call's runs count as acknowledged, so nothing piles up (a run whose totals move later is sent again). 400: holo refused the call's form, which fails the whole batch (phase 2 C8 `VibemonUsageEntry`); one log line with holo's error code and field, the call's runs are sent one run per call in the next pass, and a run whose own call answers 400 counts as refused, since a retry cannot change a 400. Any other status: the same totals go again in 60 s |
 | last report | a worker that is ended or expired and has no request in flight is reported once more when its totals moved |
 
 How long a run's record is kept:
@@ -226,7 +236,8 @@ How long a run's record is kept:
 | ended or expired, nothing in flight, holo acknowledged the totals or refused the worker (a refusal counts as acknowledged: nothing is sent again) | deleted 10 minutes after its last request |
 | ended or expired, holo did not acknowledge (unreachable, or an answer other than 200) | kept and sent every 60 s for `usageKeepDays` (default 30) after its last request, then deleted with one log line that names the worker and its totals, and `vibemon_usage_dropped_runs_total` grows |
 | holo never ends the run | its token expires (`maxRunSeconds` plus one hour); from then on it is "expired" in the rows above. Nothing is lost: totals were pushed every 60 s while it ran |
-| endpoint without a `holo` block | "acknowledged" holds at once; the metrics are the only reader |
+| endpoint without a `holo` block (the run's `endpointId` is empty) | "acknowledged" holds at once; the metrics are the only reader |
+| the run's `endpointId` has no entry in `server.json` after a restart (the endpoint was removed) | deleted with the log line and the counter of the row "did not acknowledge" |
 
 ## 7. Configuration and files
 
@@ -276,15 +287,19 @@ ConfigMap.
 | `endpoints[].harness` | required | `claude` or `codex`: which paths its tokens open. holo's banner writes `claude` for a `claude-code` endpoint and `codex` for a `codex` one (phase 2 C10). An `opencode` endpoint has no entry here until check C6 settles what it needs; holo refuses to create one while `opencode` is not in its `SupportedHarnesses()` (phase 2 C5, C9.7), and ask H1 (section 22) keeps its banner from printing one |
 | `endpoints[].secretFile` | required | the token secret; a file readable by others (mode `o+r`) is refused at start |
 | `endpoints[].holo` | absent | `url`, `endpointId` (a UUID) and `keyFile`, all three required; two entries with one `holo` block during a rotation carry the same three, and the same `harness`. Without it no grants are read and no usage is pushed |
+| `endpoints[].holo.url` | required | holo's base URL without a path: scheme `http` or `https` and the host, for example `https://holo.example.org`. vibemon appends `/api/v1/vibemon-endpoints/{endpointId}/grants` and `/api/v1/vibemon/usage` itself. A path other than an empty one or `/`, a query, a fragment or user info is refused at start: holo's own convention puts `/api/v1` into `HOLO_BASE_URL` (fact 27), and a copied `.../api/v1` would make every call a 404 |
+| `endpoints[].holo.keyFile` | required | the endpoint's API key, read as `secretFile` is: surrounding white space trimmed (a trailing newline in `Authorization` makes Go's transport refuse the request before it is sent, which would read as "holo unreachable"), an empty value or a file with mode `o+r` refused at start |
 
 The entry is what holo's "Add endpoint" banner prints, with the paths left to the admin (phase 2
 C10): `{"keyId": "<key id>", "harness": "claude", "secretFile": "...", "holo": {"url": "<holo's
-URL>", "endpointId": "<endpoint id>", "keyFile": "..."}}`.
+URL>", "endpointId": "<endpoint id>", "keyFile": "..."}}`. Ask H2 (section 22) makes holo say
+that its URL there is the base URL without a path.
 
 `serve` exits with a message that names the field when the file is missing or wrong, when a
 `holo` block lacks `endpointId` or it is no UUID, when two entries with one `endpointId` differ in
-`url`, `keyFile` or `harness`, when a secret is shorter than 32 bytes, when `VIBEMON_WEB` is not loopback or `off`, and when another `serve`
-holds `serve.lock` in the same state directory.
+`url`, `keyFile` or `harness`, when a secret is shorter than 32 bytes, when a `holo.url` has a path
+or is not `http`/`https`, when a key file is empty or readable by others, when `VIBEMON_WEB` is not
+loopback or `off`, and when another `serve` holds `serve.lock` in the same state directory.
 
 ### 7.2 Files, all on one volume
 
@@ -309,10 +324,11 @@ The state directory is created 0700 (`updateFleet`, `lockVault` do that today). 
 {
   "runs": {
     "0d4f6c1e-8a53-4c0b-9a57-5f1d2a7be001": {
-      "keyId": "9f2c4e7a1b3d5f60", "expires": 1796158257, "account": "<vault key>",
+      "keyId": "9f2c4e7a1b3d5f60", "endpointId": "<endpointId>", "expires": 1796158257,
+      "account": "<vault key>",
       "firstAt": "2026-12-01T20:40:00Z", "lastAt": "2026-12-01T20:41:07Z",
       "seq": 12, "acked": 11, "refused": false,
-      "usage": [{"model": "claude-haiku-5-5", "billing": "list",
+      "usage": [{"model": "claude-haiku-5-5", "billing": "list", "unpriced": false,
                  "tokens": {"input": 4, "output": 8, "cache-read": 34856, "cache-write": 0},
                  "costMicroUsd": {"input": 4, "output": 40, "cache-read": 3486, "cache-write": 0}}]
     }
@@ -322,8 +338,10 @@ The state directory is created 0700 (`updateFleet`, `lockVault` do that today). 
 }
 ```
 
-The numbers are examples. `ended` is keyed by holo's `endpointId` (6.2); a run finds its endpoint
-through its `keyId`. The table lives in memory under one mutex and is the truth while the process runs. One goroutine
+The numbers are examples. `ended` is keyed by holo's `endpointId` (6.2). A run stores its
+`endpointId` at its first request (empty without a `holo` block) and its usage is sent by it (6.3):
+its `keyId` can leave `server.json` after a rotation while its totals are not yet acknowledged.
+`unpriced` marks a usage total whose model the table had no price for (10). The table lives in memory under one mutex and is the truth while the process runs. One goroutine
 writes the file when it changed, at most once a second, and once more at shutdown.
 `ponytail:` a crash (not a SIGTERM) loses up to one second of finished requests' counts and of new
 assignments; a lost assignment is picked again by the same rule. Upgrade path: an append-only
@@ -376,8 +394,10 @@ S5 saw `POST /v1/messages` and `/api/hello` only (a one-line session), and vibem
 `cache_touch`, `evaluate_safeguards`, `/v1/models`, `/v1/files`). Whether a long session sends any
 of them here is an assumption: check C8 reads `vibemon_proxy_refused_total{reason="path"}` and the
 log after a real session. A refusal at row 11 carries a valid token, so it is the run's own
-traffic and is logged (method, path without its query, worker id); a refusal at rows 2 to 8 is
-counted only (V12). A path C8 adds whose answer carries `usage` is metered too (section 10).
+traffic and is logged (method, `r.URL.EscapedPath()` cut at 200 bytes, worker id); a refusal at
+rows 2 to 8 is counted only (V12). The escaped path, because Go decodes `%0A` into a newline in
+`r.URL.Path`, and the token holder runs code a model wrote: a decoded path could write a forged
+line into the log C8 reads. A path C8 adds whose answer carries `usage` is metered too (section 10).
 
 Error bodies have the upstream's shape so that each client prints the message:
 `{"type":"error","error":{"type":"authentication_error","message":"vibemon: run token expired"}}`
@@ -399,8 +419,14 @@ by every bench:
    `Ceiling: 100` is `switchPick`'s: an account is drained to its limit, a refused request moves on.
 2. Accounts over their spend ceiling (V8, 10), benched by this process, or already refused for
    this request are dropped. For a codex run that has an account, so are accounts of the other
-   sort (a ChatGPT login against an OpenAI key): its conversation carries encrypted reasoning
-   items of the organisation that answered, and whether the other one accepts them is open (C7).
+   sort (a ChatGPT login against an OpenAI key). The reason in full: codex resends the
+   conversation's encrypted reasoning items every turn, and whether an account other than the one
+   that produced them accepts them is open for every move, between two ChatGPT logins as much as
+   between a login and a key (vibemon's `CLAUDE.md` lists it unverified for the desktop proxy's
+   moves between logins). The rule makes no move safe. It keeps the moves the desktop Codex proxy
+   already makes (between logins) and adds no new kind of move before C7 has tried it. C7 tries
+   both; if a move between two logins is refused too, a codex run moves on no limit at all and
+   the upstream 429 goes back (V10).
 3. The run's own account, when it is still in the list, answers. This is the stickiness: the
    run keeps its prompt cache (fact 6), and a run never moves because a better account came back.
 4. Else the first account in the order with fewer than `runsPerAccount` live runs. An API-key
@@ -442,8 +468,10 @@ flowchart TD
 - A credential upstream rejects benches its account for a day, with a reason that names the fix:
   `login rejected: vibemon capture --stdin` (after one forced refresh failed or was rejected),
   `token rejected: replace with vibemon add-token` (the prefix `addHeadlessToken` already lifts),
-  `key rejected: replace with vibemon add-key`, and for a ChatGPT login the reason `codexProxy`
-  uses today.
+  `key rejected: replace with vibemon add-key`, and for a ChatGPT login
+  `login rejected: vibemon codex add --auth-stdin <email>` (not the `vibemon codex add <email>` of
+  `codexProxy`, whose browser flow cannot run in the image; the prefix `login rejected` stays, so
+  the lift of 12 still matches).
 - Each pass adds one account to the request's refused set, so there are at most as many passes as
   accounts. A body that could not be kept is not sent again (`sendAgain`).
 - Requests of several runs refused together each bench the same account (`benchAccount` only
@@ -497,7 +525,8 @@ One ranking, `rank`, with one new option (`Server`). What each kind brings to it
 | ChatGPT login | polled every tick (`wham/usage`), as today | benched, a window at 100 %, not logged in |
 | API key | none | benched (the provider refused it), over its `budgetUsd` for the UTC month |
 
-The spend ceiling: the meter adds every priced request of a key account to `spend[<key>]` for the
+The spend ceiling: the meter adds every request of a key account (an unpriced one at its vendor's
+highest prices, 10) to `spend[<key>]` for the
 current UTC month. `pick` drops an account whose month has reached `budgetUsd` until the first of
 the next month. Requests in flight can overshoot it by what they cost; that is the ceiling of this
 check, and the provider's own limit is the hard one.
@@ -556,9 +585,13 @@ server's, and the server is its only refresher.
   again;
 - a server that is down for 28 days loses its Claude logins (fact 12).
 
-Shutdown, after the drain of 7.1: `serve` takes `monitor.mu` (a poll in flight finishes, no new
-one starts), then `vaultLock(true)` (a refresh in flight on the request path finishes and saves),
-and exits holding both. What remains is a crash or a SIGKILL between the token endpoint's answer
+Shutdown: on SIGTERM, before the drain of 7.1, `serve` calls `monitor.stop()`. It sets a flag
+that `loop` checks before each tick and `pollOnce` before each account, so no tick starts during
+the drain and a tick in progress ends after its current account (one call, at most 20 s), while
+the drain runs alongside. A tick that started at second 99 of the drain would otherwise hold
+`monitor.mu` past `terminationGracePeriodSeconds` and be killed in the middle of a refresh. After
+the drain `serve` takes `monitor.mu` (free by then), then `vaultLock(true)` (a refresh in flight on
+the request path finishes and saves), and exits holding both. What remains is a crash or a SIGKILL between the token endpoint's answer
 and the rename of the vault: the old refresh token is spent and the new one never stored, and the
 login must be logged in again (section 20).
 
@@ -589,24 +622,41 @@ body ends or is closed.
   breaks off after `message_start` records the counts of `message_start` with an output of 0. The count is a lower bound (assumption in S5, settled by
   `TestMeterStreamCutAfterStart` for the parser and by C10 for what the upstream bills).
 - A body the meter cannot read (a content encoding, a body above its bound) records nothing and
-  raises `vibemon_usage_unreadable_total`. `Accept-Encoding` is removed on the way up, so Go's
+  raises `vibemon_usage_unreadable_total`. So does an answer whose model is empty (an OpenAI stream
+  without `response.model`, a JSON answer without `model`) or longer than 200 characters: holo
+  validates every entry's `model` (`required,max=200`, phase 2 C8) and refuses the whole call for
+  one bad entry (6.3). `Accept-Encoding` is removed on the way up, so Go's
   transport asks for gzip and decodes it itself (fact 5).
 - codex sends its request body zstd-compressed, so nothing is read from a request; the model
   comes from the answer.
 
-Cost: `prices.json` maps a model id to US dollars per million tokens for `input`, `output`,
-`cacheRead`, `cacheWrite5m`, `cacheWrite1h`. A model matches its exact id, else its id without a
-trailing `-YYYYMMDD` (a dated id), else it is unpriced. No match by prefix: a row `claude-opus-4`
-would price `claude-opus-4-5`, a row `gpt-5` would price `gpt-5.5`, other models at other prices
-and with no counter to show it. One US dollar per million tokens is one micro-dollar per
-token, so a request's cost per kind is tokens times price, rounded to whole micro-dollars and
-added to the run's totals. The implementer fills the embedded table from the two vendors' price
-pages on the day of the work package and writes that day into the file (`"asOf"`); no price is
-written from memory. A model without a row: tokens counted, cost 0, one log line per model per
-start, `vibemon_usage_unpriced_tokens_total` grows. A key account with `budgetUsd` that answered an
-unpriced model counts as over its budget in `pick` until the table has the model (one log line;
-`spend[<key>].unpriced` in `runs.json` names the model, and a start whose table prices it clears it):
-its spend can no longer be counted, and a budget that cannot be counted does not bound anything.
+Cost: `prices.json` has one table per vendor, `{"asOf": "...", "anthropic": {...}, "openai":
+{...}}`, each mapping a model id to US dollars per million tokens for `input`, `output`,
+`cacheRead`, `cacheWrite5m`, `cacheWrite1h`. The vendor is the upstream that answered: Anthropic
+for every Claude account, OpenAI for a ChatGPT login and an OpenAI key. A model matches its exact
+id in its vendor's table, else its id with one trailing date suffix stripped (fact 26), else it is
+unpriced:
+
+| Vendor | Suffix stripped (Go `regexp`, anchored at the end) | Example |
+|--------|-----------------------------------------------------|---------|
+| Anthropic | `-[0-9]{8}$` | `claude-sonnet-4-5-20250929` is priced by the row `claude-sonnet-4-5` |
+| OpenAI | `-[0-9]{4}-[0-9]{2}-[0-9]{2}$` | `gpt-5-2025-08-07` by `gpt-5`, `gpt-4.1-2025-04-14` by `gpt-4.1` |
+
+Each vendor's pattern applies to its own ids only. No match by prefix: a row `claude-opus-4` would
+price `claude-opus-4-5`, a row `gpt-5` would price `gpt-5.5`, other models at other prices and with
+no counter to show it. One US dollar per million tokens is one micro-dollar per token, so a
+request's cost per kind is tokens times price, rounded to whole micro-dollars and added to the
+run's totals. The implementer fills the embedded tables from the two vendors' price pages on the
+day of the work package and writes that day into the file (`"asOf"`); no price is written from
+memory.
+
+An unpriced model is counted at the highest price of its vendor's table, per column (the largest
+`input` of all rows for its input, the largest `output` for its output, and so on). Its usage
+total carries `"unpriced": true` in `runs.json`, one log line per model per start names it, and
+`vibemon_usage_unpriced_tokens_total` grows. Its cost goes into the run's totals and a key
+account's `spend` like any other, so a budget closes early rather than never, and holo's cost is
+an upper bound, never 0. A key account is not shut because a model is new. The flag stays in
+vibemon: holo's `VibemonUsageEntry` has no field for it, and its cost is an upper bound either way.
 
 For a subscription the cost is what the tokens would have cost at API list prices (`list`). For
 an API key it is the same computation, marked `billed`: the key is charged per token at those
@@ -623,8 +673,8 @@ target):
 | `runtoken.go` | `signRunToken`, `parseRunToken`, the refusal reasons, `cmdRunToken` |
 | `runs.go` | the run table and its mutex, `pick` (8.2), live counts, spend per key account, load and save of `runs.json` |
 | `serveproxy.go` | the `RoundTripper` of 8.3: credential per account, `freshOAuth`, URL, `Host` and headers per attempt, limit and 401 handling, the answer's header strip, usage standing from headers; the var `openaiAPI` (api.openai.com), beside `anthropicAPI` and `chatgptAPI` that exist |
-| `meter.go` | the four parsers of section 10, `priceOf`, `costMicroUSD`, the embedded `prices.json` |
-| `holo.go` | `readGrants` (one pass over the endpoints, `GET <url>/api/v1/vibemon-endpoints/<endpointId>/grants`), `reportUsage` (one pass, a batch per `endpointId`), the two loops, retention |
+| `meter.go` | the four parsers of section 10, `priceOf` (exact, the vendor's date suffix, else the vendor's highest prices and `unpriced`), `costMicroUSD`, the embedded `prices.json` |
+| `holo.go` | `readGrants` (one pass over the endpoints, `GET <url>/api/v1/vibemon-endpoints/<endpointId>/grants`, `<url>` holo's base URL without a path), `reportUsage` (one pass, a batch per `endpointId`; the 404 and 400 of 6.3), the two loops, retention |
 | `metrics.go` | the registry, counters and gauges, the text exposition |
 | `prices.json` | the embedded price table |
 
@@ -643,16 +693,17 @@ func parseRunToken(header http.Header, secrets map[string][]byte, now time.Time)
 
 // runs.go
 type run struct {
-	KeyID    string         `json:"keyId"`
-	Expires  int64          `json:"expires"`
-	Account  string         `json:"account"`
-	FirstAt  time.Time      `json:"firstAt"`
-	LastAt   time.Time      `json:"lastAt"`
-	Seq      int64          `json:"seq"`
-	Acked    int64          `json:"acked"`
-	Refused  bool           `json:"refused,omitempty"`
-	Usage    []usageTotal   `json:"usage,omitempty"`
-	inflight int
+	KeyID      string       `json:"keyId"`
+	EndpointID string       `json:"endpointId,omitempty"` // set at the first request; usage goes by it (6.3)
+	Expires    int64        `json:"expires"`
+	Account    string       `json:"account"`
+	FirstAt    time.Time    `json:"firstAt"`
+	LastAt     time.Time    `json:"lastAt"`
+	Seq        int64        `json:"seq"`
+	Acked      int64        `json:"acked"`
+	Refused    bool         `json:"refused,omitempty"`
+	Usage      []usageTotal `json:"usage,omitempty"` // usageTotal carries Unpriced bool `json:"unpriced,omitempty"` (10)
+	inflight   int
 }
 // pick returns the account that answers worker now, never one in refused (8.2).
 func (s *server) pick(worker, kind string, refused map[string]bool) (*Account, error)
@@ -695,9 +746,9 @@ Changed files:
 | `accounts.go` | `Account.APIKey` (`json:"apiKey,omitempty"`), `Account.BudgetUSD` (`json:"budgetUsd,omitempty"`); `planLabel` answers `API key` for one; `(*Account).unsendable() string` (9.1); `refreshParked` splits into `refreshLogin(v, a)` (always refreshes) and itself (`if !a.OAuth.expiresSoon() { return nil }; return refreshLogin(v, a)`); `capture` splits into itself and `captureFrom(raw []byte)`, both ending in one `fileLogin(o OAuth, userID string, oauthAccount json.RawMessage)`; `addKey(v, kind, name, key string, budget float64)`; `captureFrom` lifts a bench whose reason starts with `login rejected`, as `addHeadlessToken` lifts `token rejected` | unchanged: `capture`, `refreshParked` and every caller behave as before |
 | `api.go` | `usageURL` and `profileURL` become vars, as `tokenURL` is, so that a test can point them at a local server | the values are the same |
 | `fleet.go` | `pickOptions.Server bool`; in `rank`, with `Server` the key accounts the configured list does not name move behind the others (9.2); after `excluded`: `case a.APIKey != "" && !o.Server` (reason above) and `case o.Server` (reason `a.unsendable()`, else the bench and usage checks); those checks move into a closure both `case o.Server` and `default` call; `vaultLock`, `errVaultBusy` | every existing call passes `Server: false` and takes the same branches; `lockVault` is unchanged |
-| `monitor.go` | `monitor.server bool`: `pollOnce` then takes the vault with `vaultLock(true)` and skips the tick with a notice when that fails, takes no account as active (no `activeUUID`), skips `autoRotate`, ranks with `Server: true`, refreshes a stale ChatGPT token before its poll (the home's lock under `vault.lock`, the lock order below), shows the cached usage of a token-only account and no error for a key account; `(*monitor).logNotices()` takes the closure out of `headless_linux.go` | a monitor with `server` false is today's |
+| `monitor.go` | `(*monitor).stop()`: a flag that `loop` checks before each tick and `pollOnce` before each account (9.3, shutdown); `monitor.server bool`: `pollOnce` then takes the vault with `vaultLock(true)` and skips the tick with a notice when that fails, takes no account as active (no `activeUUID`), skips `autoRotate`, ranks with `Server: true`, refreshes a stale ChatGPT token before its poll (the home's lock under `vault.lock`, the lock order below), shows the cached usage of a token-only account and no error for a key account; `(*monitor).logNotices()` takes the closure out of `headless_linux.go` | a monitor with `server` false is today's |
 | `headless_linux.go` | calls `m.logNotices()` | the same log lines |
-| `codex.go` | `adoptCodexAuth(raw []byte, asked string) (home string, err error)`: writes stdin into a temporary home, asks `fetchCodexUsage` who it is, then renames it into place (`placeCodexHome`) or, for an account that has a home, replaces its `auth.json` under `.vibemon-refresh.lock` with `writeFileAtomic`, and releases that lock before it files the account under `lockVault` (never the home's lock then the vault's: the poll takes them the other way round); filing lifts a bench whose reason starts with `login rejected` (the reason `codexProxy` gives today) | `codexLogin` and the browser path are untouched |
+| `codex.go` | `adoptCodexAuth(raw []byte, asked string) (home string, err error)`: writes stdin into a temporary home, asks `fetchCodexUsage` who it is, then renames it into place (`placeCodexHome`) or, for an account that has a home, replaces its `auth.json` under `.vibemon-refresh.lock` with `writeFileAtomic`, and releases that lock before it files the account under `lockVault` (never the home's lock then the vault's: the poll takes them the other way round); filing lifts a bench whose reason starts with `login rejected` (the prefix of the reason `codexProxy` gives today and of the server's, 8.3) | `codexLogin` and the browser path are untouched |
 | `main.go` | the verbs of section 12, `usageText`, `var version = "dev"` | no existing verb changes |
 | `justfile` | `build` passes `-ldflags "-X main.version=..."`; `check` fails when `gofmt -l .` prints a file (today it prints and passes); `image` builds the container | `check` is stricter, nothing else moves |
 | `sandbox_test.go` | `runsPath()` and `serverConfigPath("")` join `TestEveryPathResolvesInsideTheSandbox`, `VIBEMON_CONFIG` joins `sandboxEnv`; `TestMain` points `usageURL`, `profileURL`, `codexUsageURL`, `codexTokenURL`, `anthropicAPI`, `chatgptAPI` and `openaiAPI` at a dead local address, as it does for `tokenURL`, and `TestNoTestReachesARealEndpoint` asserts all of them | a test that wants one of them brings its own server, as today |
@@ -846,7 +897,10 @@ assumption; check C9 sends both through the ingress and reaches the dashboard by
 An upgrade is a new image tag in git: ArgoCD stops the pod and starts the next (about 10 to 20 s
 without the proxy; waiting sessions retry). A rotation of a token secret is three steps: add the
 new key id and secret to the Secret and to `server.json` and let the pod restart; switch holo to
-it (ask P2); remove the old pair a day later.
+it (ask P2); remove the old pair once the longest `maxRunSeconds` of the roles that use the
+endpoint, plus one hour, has passed since "Activate" (at most 25 h: holo's `MaximumMaxRunSeconds`
+86400 plus `WorkerKeyGrace`, phase 2 C5). A token signed just before "Activate" lives that long,
+and A7.16 keeps it valid while the server holds the old secret.
 
 ### 13.4 A single server with Docker
 
@@ -897,11 +951,14 @@ A reverse proxy on the host terminates TLS and forwards to `127.0.0.1:6661`. `/e
 
 - Alerts worth having (the README lists them as rules): `vibemon_account_needs_login == 1`;
   no usable account of a harness; `vibemon_holo_grants_age_seconds > 120`;
-  `vibemon_holo_calls_total{outcome="refused"}` growing (a configuration error, 6.2);
+  `vibemon_holo_calls_total{outcome="refused"}` growing (a configuration error, 6.2; while holo is
+  before its release 2b the usage calls count here too, and the alert is right: no usage reaches
+  it, 6.3);
   `vibemon_usage_unreported_runs` growing for an hour; `vibemon_usage_unpriced_tokens_total`
   growing.
 - Logs go to stderr, one line per request whose token was valid (admitted, or refused at rows 9
-  to 14 of 8.1): method, path without its query, status, worker id, account, the refusal's reason
+  to 14 of 8.1): method, the escaped path without its query (`r.URL.EscapedPath()`, at most 200
+  bytes: 8.1), status, worker id, account, the refusal's reason
   or what a move did. Never in a log: a token of any kind, an `Authorization` or `x-api-key`
   value, a request or answer body, a query string, anything of a request refused at rows 2 to 8.
   An upstream's limit message becomes a bench reason as today (`truncate` to 90).
@@ -975,11 +1032,11 @@ test that keeps the default sends a fixture credential nowhere; every upstream, 
 | File | Tests |
 |------|-------|
 | `runtoken_test.go` | `TestRunTokenRoundTrip`; `TestRunTokenRefusals` (table: no header, four parts, wrong version, a worker id that is not a UUID, an unknown key id, a MAC of another secret, one flipped character, an expiry in the past, a valid MAC over an expired token answers `expired` and a forged expired one answers `mac`); `TestRunTokenReadFromEitherHeader`; `TestRunTokenSharedVector` (the vector of 6.1, the same as holo's phase 2 C5: `signRunToken` gives the token byte for byte, and `parseRunToken` with a clock before `1796158257` accepts it) |
-| `serve_test.go` | `TestServeAdmissionOrder` (each row of 8.1 with the status, the body's shape and the counter's reason; codex's `run-busy` body has type and code `rate_limit_exceeded`); `TestServeAllowList` (profile, usage, `/v1/models`, a path with `..`, a wrong method: 404, nothing reached upstream); `TestServeCodexUpgradeIs426` (`GET /backend-api/codex/responses` with `Upgrade: websocket` answers 426, not 404); `TestServeHelloAnswersLocally`; `TestServeHarnessOfTheToken`; `TestServeRefusesASecondInstance`; `TestServeConfigErrors` (a short secret, a world-readable secret file, a dashboard address off loopback, a duplicate key id, a `holo` block without `endpointId` or with one that is no UUID, two entries of one `endpointId` with another `keyFile`); `TestServeConfigPath` (`--config`, else `VIBEMON_CONFIG`, else the state directory); `TestServeDrainsOnShutdown` (a stream in flight finishes, `runs.json` is written, the process exits holding `vault.lock`); `TestServeLogsCarryNoSecret` (a refusal at row 11 logs its method and path, one at rows 2 to 8 logs nothing); `TestServeNeverReadsClaudeCodeCredentials` (a store that fails the test on `ccService` under a round trip, a limit move and a poll) |
-| `runs_test.go` | `TestPickIsStickyPerRun`; `TestPickFillsAnAccountThenTheNext` (bound 3: runs 1 to 3 on the first, 4 on the second); `TestPickDoublesUpWhenAllAreFull`; `TestPickKeepsARunWhenABetterAccountReturns`; `TestPickSkipsBenchedSpentAndUnsendable`; `TestPickKeyAccountsLastInAuto` (a token-only `zed@example.com` without a reset and `key:anthropic-1` under `["auto"]`: the token account first; an empty Codex order with `codex:key:alpha` and `codex:max@example.com`: the login first; a key the order names keeps its place); `TestPickCodexRunKeepsItsSort` (a codex run on a login does not move to a key, and back); `TestPickBudget` (over the month's ceiling: skipped until the first of the next month; a new month clears it; an unpriced model answered: skipped until a table that prices it is loaded); `TestRunsSurviveARestart` (assignment, totals, ended list); `TestLiveRunsForgetIdleOnes` |
-| `serveproxy_test.go` | `TestServeSendsWithTheRunsAccount` (two runs, two accounts, each upstream request carries its own token, and the stub receives its own host as `Host`, not the client's); `TestServeNeverForwardsTheRunToken`; `TestServeHeadersPerAccountKind` (the table of 8.3); `TestServeOpenAIKeyRewritesThePath`; `TestServeLimitMovesOnlyTheRunsOfThatAccount`; `TestServeLimitSendsAgainUntilAnAccountAnswers`; `TestServeLastAccountRefusedPassesThe429`; `TestServeNoAccountIs503`; `TestServeThrottlePassesThrough`; `TestServeRefreshesAnExpiringLogin`; `TestServe401RefreshesOnceAndSendsAgain`; `TestServeDeadLoginIsBenchedAndTheRunMoves`; `TestFreshOAuthUsesWhatChangedUnderTheLock` (the twin of `TestRefreshCodexAuthUsesWhatChangedUnderTheLock`: two callers, one request at the token endpoint); `TestFreshOAuthDoesNotWaitForANearExpiry` (the lock held by the test: a token near expiry goes out as it is, an expired one waits); `TestFreshOAuthRefusesWithoutTheLock` (`vault.lock` unopenable: an error, no request at the token endpoint); `TestServeStripsAccountHeaders`; `TestServeStreamsIncrementally` (as `TestProxyStreamsIncrementally`, through the meter); `TestStandingFromHeaders` (a utilisation of `0.05` is stored as 5) |
-| `meter_test.go` | `TestMeterAnthropicStream` and `TestMeterAnthropicJSON` (the recorded shapes of S5 d, with and without the `iterations` array; `cache-write` from the last `message_delta`); `TestMeterStreamCutAfterStart`; `TestMeterOpenAIStream`, `TestMeterOpenAIJSON`; `TestMeterCompactIsMetered`; `TestMeterLeavesTheBodyUntouched` (byte-identical); `TestMeterSkipsWhatItCannotRead`; `TestCost` (5 minute and 1 hour writes priced apart, a dated id matches its row, `claude-opus-4-5` does not match a row `claude-opus-4`, an unpriced model) |
-| `holo_test.go` | `TestGrantsAtHolosPath` (a stub of holo serves only `/api/v1/vibemon-endpoints/<id>/grants` with the endpoint's key: it answers the list, then fails; the listed worker is refused with `ended`, and after the failure still refused); `TestGrantsReplaceTheList`; `TestGrantsFailureKeepsTheLastList`; `TestGrantsConfigErrorIsTold` (a 404 counts `refused`, logs once, keeps admitting; a 503 counts `failed`); `TestGrantsOneListPerEndpoint` (two key ids of one `endpointId`: a worker listed ends tokens of either); `TestEndedRunIsRefusedAfterARestart`; `TestUsageGoesWithTheRunsEndpoint` (runs of a Claude and a Codex endpoint: two calls, each with its own key, each holding only its runs); `TestUsageReportsTotalsOnce` (a second pass with no change sends nothing); `TestUsageRetriesUntilAcknowledged`; `TestUsageRefusedWorkerIsNotSentAgain`; `TestUsageBatchesOf500`; `TestRetention` (the rows of 6.3, a refused run deleted as an acknowledged one) |
+| `serve_test.go` | `TestServeAdmissionOrder` (each row of 8.1 with the status, the body's shape and the counter's reason; package 3 asserts rows 1 to 7, 9 to 12, and 14 with its stub; package 4 adds row 8 with an ended list the test sets and row 13, whose codex body has type and code `rate_limit_exceeded`: both need `runs.go`); `TestServeAllowList` (profile, usage, `/v1/models`, a path with `..`, a wrong method: 404, nothing reached upstream); `TestServeCodexUpgradeIs426` (`GET /backend-api/codex/responses` with `Upgrade: websocket` answers 426, not 404); `TestServeHelloAnswersLocally`; `TestServeHarnessOfTheToken`; `TestServeRefusesASecondInstance`; `TestServeConfigErrors` (a short secret, a world-readable secret file, a dashboard address off loopback, a duplicate key id, a `holo` block without `endpointId` or with one that is no UUID, two entries of one `endpointId` with another `keyFile`, a `holo.url` of `https://h/api/v1` or `https://h/x` or `ftp://h`, an empty key file, a key file with mode `o+r`; accepted: `https://h` and `https://h/` build the same request path `/api/v1/vibemon-endpoints/<id>/grants`, and a key file ending in a newline sends the key without it); `TestServeConfigPath` (`--config`, else `VIBEMON_CONFIG`, else the state directory); `TestServeDrainsOnShutdown` (a stream in flight finishes, `runs.json` is written, the process exits holding `vault.lock`; a poll over three accounts that is in progress at SIGTERM stops after its current account, and no tick starts during the drain); `TestServeLogsCarryNoSecret` (a refusal at row 11 logs its method and escaped path, `/v1/x%0Ay` stays one line with `%0A` in it and a path of 300 bytes is cut at 200; one at rows 2 to 8 logs nothing); `TestServeNeverReadsClaudeCodeCredentials` (a store that fails the test on `ccService` under a round trip, a limit move and a poll) |
+| `runs_test.go` | `TestPickIsStickyPerRun`; `TestPickFillsAnAccountThenTheNext` (bound 3: runs 1 to 3 on the first, 4 on the second); `TestPickDoublesUpWhenAllAreFull`; `TestPickKeepsARunWhenABetterAccountReturns`; `TestPickSkipsBenchedSpentAndUnsendable`; `TestPickKeyAccountsLastInAuto` (a token-only `zed@example.com` without a reset and `key:anthropic-1` under `["auto"]`: the token account first; an empty Codex order with `codex:key:alpha` and `codex:max@example.com`: the login first; a key the order names keeps its place); `TestPickCodexRunKeepsItsSort` (a codex run on a login does not move to a key, and back); `TestPickBudget` (over the month's ceiling: skipped until the first of the next month; a new month clears it; an unpriced model answered is counted at its vendor's highest prices, so the ceiling is reached early and the account stays usable below it); `TestRunsSurviveARestart` (assignment, totals, ended list, the run's `endpointId`: a run whose key id was removed from `server.json` before the restart is still sent with its endpoint's key); `TestLiveRunsForgetIdleOnes` |
+| `serveproxy_test.go` | `TestServeSendsWithTheRunsAccount` (two runs, two accounts, each upstream request carries its own token, and the stub receives its own host as `Host`, not the client's); `TestServeNeverForwardsTheRunToken`; `TestServeHeadersPerAccountKind` (the table of 8.3); `TestServeOpenAIKeyRewritesThePath`; `TestServeLimitMovesOnlyTheRunsOfThatAccount`; `TestServeLimitSendsAgainUntilAnAccountAnswers`; `TestServeLastAccountRefusedPassesThe429`; `TestServeNoAccountIs503`; `TestServeThrottlePassesThrough`; `TestServeRefreshesAnExpiringLogin`; `TestServe401RefreshesOnceAndSendsAgain`; `TestServeDeadLoginIsBenchedAndTheRunMoves` (a dead ChatGPT login is benched with `login rejected: vibemon codex add --auth-stdin <email>`); `TestFreshOAuthUsesWhatChangedUnderTheLock` (the twin of `TestRefreshCodexAuthUsesWhatChangedUnderTheLock`: two callers, one request at the token endpoint); `TestFreshOAuthDoesNotWaitForANearExpiry` (the lock held by the test: a token near expiry goes out as it is, an expired one waits); `TestFreshOAuthRefusesWithoutTheLock` (`vault.lock` unopenable: an error, no request at the token endpoint); `TestServeStripsAccountHeaders`; `TestServeStreamsIncrementally` (as `TestProxyStreamsIncrementally`, through the meter); `TestStandingFromHeaders` (a utilisation of `0.05` is stored as 5) |
+| `meter_test.go` | `TestMeterAnthropicStream` and `TestMeterAnthropicJSON` (the recorded shapes of S5 d, with and without the `iterations` array; `cache-write` from the last `message_delta`); `TestMeterStreamCutAfterStart`; `TestMeterOpenAIStream`, `TestMeterOpenAIJSON`; `TestMeterCompactIsMetered`; `TestMeterLeavesTheBodyUntouched` (byte-identical); `TestMeterSkipsWhatItCannotRead` (also an answer with an empty model, and one with a model of 201 characters: nothing recorded, `vibemon_usage_unreadable_total` grows); `TestCost` (5 minute and 1 hour writes priced apart, and a table of ids against a fixture table with rows `claude-sonnet-4-5`, `claude-opus-4`, `gpt-5`, `gpt-4.1`: `claude-sonnet-4-5-20250929` priced by `claude-sonnet-4-5`; `gpt-5-2025-08-07` by `gpt-5`; `gpt-4.1-2025-04-14` by `gpt-4.1`; unpriced, at the vendor's highest prices with `unpriced` set: `claude-opus-4-5` (no prefix match), `gpt-5.5`, `gpt-5-20250807` (Anthropic's form on an OpenAI id), `claude-sonnet-4-5-2025-09-29` (OpenAI's form on an Anthropic id), `claude-sonnet-4-5-20250929-20250929` (one suffix only)) |
+| `holo_test.go` | `TestGrantsAtHolosPath` (a stub of holo serves only `/api/v1/vibemon-endpoints/<id>/grants` with the endpoint's key: it answers the list, then fails; the listed worker is refused with `ended`, and after the failure still refused); `TestGrantsReplaceTheList`; `TestGrantsFailureKeepsTheLastList`; `TestGrantsConfigErrorIsTold` (a 404 counts `refused`, logs once, keeps admitting; a 503 counts `failed`); `TestGrantsOneListPerEndpoint` (two key ids of one `endpointId`: a worker listed ends tokens of either); `TestEndedRunIsRefusedAfterARestart`; `TestUsageGoesWithTheRunsEndpoint` (runs of a Claude and a Codex endpoint: two calls, each with its own key, each holding only its runs); `TestUsageReportsTotalsOnce` (a second pass with no change sends nothing); `TestUsageRetriesUntilAcknowledged` (a 503 is sent again; a 404 is logged once, counted `refused` and acknowledged, so the next pass sends nothing); `TestUsageBadRequestIsolatesTheRun` (a stub that answers 400 to any call holding one worker: the next pass sends one call per run, the other runs are acknowledged, that one counts as refused and is not sent again); `TestUsageRefusedWorkerIsNotSentAgain`; `TestUsageBatchesOf500`; `TestRetention` (the rows of 6.3, a refused run deleted as an acknowledged one) |
 | `metrics_test.go` | `TestMetricsExposition` (parses as the text format, no label value is a worker id or a token) |
 | `sandbox_test.go` | `TestNoTestReachesARealEndpoint` (new: every URL var of section 11 points at the dead address under `TestMain`) |
 | `accounts_test.go`, `fleet_test.go`, `codex_test.go`, `monitor_test.go` | `TestVaultRoundTripKeepsClaudeEntriesUnchanged` extended (no `apiKey`, no `budgetUsd` in a Claude entry); `TestAddKey` (prefix rules, name rules, replacing lifts the bench); `TestCaptureFromStdin` (profile from a local server; an expiring token is refreshed first; a `login rejected` bench is lifted); `TestRankServerOption` (a key account is skipped without `Server`, usable with it; a token-only and a login-only account both usable); `TestAdoptCodexAuth` (new home, existing home, a login that is not the email asked for, the `../../.codex` name, a `login rejected` bench lifted, the home's lock free when the vault's is taken); `TestMonitorServerModeHasNoActiveAccount`; `TestOrderVerb` |
@@ -1012,8 +1069,8 @@ call sites, so every check a package enables has its counter to read.
 |---|--------------|---------|-------------------|
 | 1 | `ci: check on every push, a strict gofmt, vibemon version` | `.github/workflows/ci.yml` (job `check`), `justfile` (`check`, `build` with the version), `var version`, the verb `version` | |
 | 2 | `feat(accounts): API keys, logins from stdin, the order verb` | `accounts.go` (fields, `unsendable`, `refreshLogin`, `captureFrom`, `fileLogin`, `addKey`, the lifted bench), `fleet.go` (`Server`, key accounts last), `codex.go` (`adoptCodexAuth`), `main.go` (`add-key`, `capture --stdin`, `codex add --auth-stdin`, `order`), their tests | |
-| 3 | `feat(serve): the listener and admission by run token` | `runtoken.go` (with `TestRunTokenSharedVector`), `serve.go` (configuration with `endpointId` and `serverConfigPath`, listeners, timeouts, drain, `serve.lock`, admission, health), `run-token`, `metrics.go` (the registry, the exposition, `vibemon_proxy_requests_total` and `vibemon_proxy_refused_total`), `sandbox_test.go`; behind admission a handler that answers 503 `no-account` | |
-| 4 | `feat(serve): an account per run, limits move a run, the server refreshes its logins` | `runs.go`, `serveproxy.go`, `fleet.go` (`vaultLock`), `monitor.go` (`server`, `logNotices`), `headless_linux.go`, `/readyz`, the counters of their call sites (`vibemon_refresh_total`, `vibemon_account_moves_total`) | C1, C2, C3 (upstream half), C7, C8, C12, C13 |
+| 3 | `feat(serve): the listener and admission by run token` | `runtoken.go` (with `TestRunTokenSharedVector`), `serve.go` (configuration with `endpointId` and `serverConfigPath`, listeners, timeouts, drain, `serve.lock`, admission, health), `run-token`, `metrics.go` (the registry, the exposition, `vibemon_proxy_requests_total` and `vibemon_proxy_refused_total`), `sandbox_test.go`; behind admission a handler that answers 503 `no-account`; `TestServeAdmissionOrder` for rows 1 to 7, 9 to 12 and 14 | |
+| 4 | `feat(serve): an account per run, limits move a run, the server refreshes its logins` | `runs.go`, `serveproxy.go`, `fleet.go` (`vaultLock`), `monitor.go` (`server`, `logNotices`), `headless_linux.go`, `/readyz`, the counters of their call sites (`vibemon_refresh_total`, `vibemon_account_moves_total`), rows 8 and 13 of `TestServeAdmissionOrder` | C1, C2, C3 (upstream half), C7, C8, C12, C13 |
 | 5 | `feat(serve): usage and cost per run` | `meter.go`, `prices.json`, totals and spend in `runs.go`, the budget in `pick`, standing from headers, the usage counters | C3 (usage fields), C10, C11, C15 |
 | 6 | `feat(serve): ended runs from holo, usage to holo` | `holo.go` (holo's paths, `TestGrantsAtHolosPath`), retention, `vibemon_holo_calls_total` | against a stub at holo's paths until its phase 2 exists |
 | 7 | `feat(serve): gauges` | the gauges of 13.5 (`vibemon_build_info`, `vibemon_proxy_inflight`, `vibemon_runs`, `vibemon_account_usable`, `vibemon_account_needs_login`, `vibemon_account_window_percent`, `vibemon_usage_unreported_runs`, `vibemon_holo_grants_age_seconds`), `TestMetricsExposition` | |
@@ -1060,7 +1117,7 @@ secrets*.go, keychain_darwin.go, gui.go, icon.go, frontend/, web/               
 | The allow list is too narrow for a long session | Refusals with a valid token are logged with method and path, and counted (8.1, 13.5); C8 before the tag |
 | A crash or SIGKILL between the token endpoint's answer and the vault's rename loses a login | The refresh token is spent and the new one not stored; a SIGTERM waits for the refresh (9.3). The account is benched with `login rejected` on its next refresh and is logged in again |
 | holo's grants answer 401, 403 or 404 (a wrong `endpointId` or key) | Ended tokens stay valid to their expiry as in an outage, but the log names it, `outcome="refused"` counts it and an alert fires (6.2) |
-| The price table goes stale or misses a model | Tokens are always right; an unpriced model is counted and logged; `pricesFile` replaces the table without a release |
+| The price table goes stale or misses a model | Tokens are always right; an unpriced model is counted at its vendor's highest price, flagged and logged, so a cost is an upper bound and a budget closes early; `pricesFile` replaces the table without a release |
 | A crash loses a second of counts | Named in 7.2; a SIGTERM loses nothing |
 | The poll blocks a refresh on the request path | Named in 9.3 |
 | `gofmt` now fails `just check` | Intended; the tree is clean at d589294 (verified) |
@@ -1071,13 +1128,13 @@ secrets*.go, keychain_darwin.go, gui.go, icon.go, frontend/, web/               
 
 | # | Assumption | Check | Enabled by |
 |---|------------|-------|-----------|
-| C1 | A setup-token put on a login-free Claude Code's request is answered, with or without `oauth-2025-04-20` | `add-token`, a `run-token`, then S5's case a1 against `serve`; if refused, once more with the beta appended | package 4 |
+| C1 | A setup-token put on a login-free Claude Code's request is answered, with or without `oauth-2025-04-20` | `add-token`, a `run-token`, then S5's case a1 against `serve`; if refused, once more with the beta appended; read the `model` of the answer and confirm the table prices it (fact 26) | package 4 |
 | C2 | `claude auth login` in a throwaway `CLAUDE_CONFIG_DIR` on Linux gives a `.credentials.json` that `capture --stdin` files, and the server refreshes it past one expiry | the procedure of 13.1, then a request after the token's `expiresAt` has passed; `vibemon_refresh_total{outcome="ok"}` grew and the request was answered | package 4 |
-| C3 | chatgpt.com answers a login-free codex through a pooled account, interactive too, and its stream carries `response.usage` | `codex add --auth-stdin`, then S5's command e against `serve`; read the run's totals | packages 4 and 5 |
+| C3 | chatgpt.com answers a login-free codex through a pooled account, interactive too, and its stream carries `response.usage` | `codex add --auth-stdin`, then S5's command e against `serve`; read the run's totals; read the `model` of the answer and confirm the table prices it (no `unpriced` in `runs.json`) | packages 4 and 5 |
 | C4 | The rotation against a real usage limit: bench, next account, the resend answered | cannot be forced. Settled by the first real limit on the server: `vibemon_account_moves_total{reason="limit"}` grows and no session saw a 429; or by a week of the owner's own use of the desktop proxy | open after the tag |
 | C5 | On an account with extra usage on, a proxied request is paid from the plan (S5 c) | the account's usage page before and after the first factory run: `claude_code` moved, the spend did not | open; holo's first run |
 | C6 | OpenCode through the server | on a subscription it is expected to fail (S5 b.1: a request not shaped like Claude Code's was refused). On an API-key account: one OpenCode session against `serve`, reading the refused paths | holo's phase 2 (D32) |
-| C7 | An Anthropic key answers Claude Code's request with `x-api-key` and the same usage fields; an OpenAI key answers codex's requests at `api.openai.com/v1/responses`, `/v1/responses/compact` and `/v1/models` in shapes codex reads; and whether a codex run may move between a ChatGPT login and a key (encrypted reasoning items of the other organisation) | one key each, S5's cases a1 and e against `serve`, a compaction, codex's model list; then one run moved by hand from a login to a key. Until it holds, a codex run moves only between accounts of one sort (8.2) | package 4 |
+| C7 | An Anthropic key answers Claude Code's request with `x-api-key` and the same usage fields; an OpenAI key answers codex's requests at `api.openai.com/v1/responses`, `/v1/responses/compact` and `/v1/models` in shapes codex reads; and whether a codex run may move to another account at all, which carries its encrypted reasoning items to an account that did not produce them: from a ChatGPT login to a key, and between two ChatGPT logins | one key each, S5's cases a1 and e against `serve`, a compaction, codex's model list; the `model` of each answer priced by the table (fact 26); then one codex run moved by hand from a login to a key, and one moved by hand between two ChatGPT logins. Until it holds, a codex run moves only between accounts of one sort (8.2). If the move between logins is refused, a codex run moves on no limit at all and the 429 goes back (V10); if only the move to a key is refused, the one-sort rule stays | package 4 |
 | C8 | A long session needs no path beyond the allow list: tools, a subagent, a compaction, `count_tokens`, interactive mode, a session that waits for a person (`cache_touch`, fact 25) | one real session of each harness; the refused-path counter stays 0, or the log names the paths and the list grows (a model call among them is metered) | package 4 |
 | C9 | Traefik passes a ten-minute stream and a 30 MiB body; the dashboard is reached by port forward | the deployment of 13.3 on a cluster | package 8 |
 | C10 | What Claude Code does when a stream is cut by a restart, and that the meter's count for it is a lower bound | restart `serve` during a long answer; read the session and the run's totals | package 5 |
@@ -1118,21 +1175,25 @@ Not an ask, a contradiction to note: the task text of this plan describes "holo 
 takes its usage in one call". Part A (A4, F10, A7.16) has vibemon dial holo for both, and this
 plan follows Part A (V4).
 
-### 22.2 Asks to holo's phase 2 (`holo-factory-phase-2.md`)
+### 22.2 Asks to holo (phase 2 `holo-factory-phase-2.md`, and Part A for H2)
 
 Its asks V1 to V5 (C19) are folded: V1 in 6.2, V2 in 7.1, V3 in P3 above, V4 in 6.1, V5 in 16
 (`TestRunTokenSharedVector`, `TestGrantsAtHolosPath`). The gaps review round 1 found after them
 (VS2) are closed on this side to match its C5, C7.6 and C8 as they stand: usage goes with the key
-of the run's own endpoint (6.3), the ended list is kept per `endpointId` (6.2, 7.2). One change
-remains on holo's side:
+of the run's own endpoint (6.3), the ended list is kept per `endpointId` (6.2, 7.2). Two changes
+remain on holo's side, both open. H2 is the lead's decision on review round 2's V2-1; the lead
+folds it on holo's side. The "Text now" is quoted from `plan/holo-factory` at 2d84bb9:
 
 | # | Where | Text now | Asked text | Why |
 |---|-------|----------|------------|-----|
 | H1 | C10, the row "Endpoints tab (`Endpoints.vue`)", the parenthesis "`claude` for `claude-code`, `codex` for `codex`: the vibemon plan's 7.1" | "`claude` for `claude-code`, `codex` for `codex`: the vibemon plan's 7.1" | "`claude` for `claude-code`, `codex` for `codex`: the vibemon plan's 7.1; for an `opencode` endpoint the banner prints no entry and says that the vibemon server has no harness for OpenCode before its check C6, and P2-W15, which adds `opencode` to `SupportedHarnesses()`, asks the vibemon plan for its entry" | review round 1 of the vibemon plan, VS2.3: `vibemon_endpoints.harness` allows `opencode`, `serve` refuses any harness but `claude` and `codex`, and the banner had no mapping for it |
+| H2 | phase 2 C9.2, the table row of `--base-url`, `--api-key` (root flags), last cell | "the API and the host's key (the one `createHost` answered)" | "the API's URL with its base path `/api/v1`, and the host's key (the one `createHost` answered). The vibemon server's `holo.url` is the other form: holo's base URL without a path (C10)" | review round 2 of the vibemon plan, V2-1: holo's `HOLO_BASE_URL` carries `/api/v1` (`cmd/holo/cli.go` line 35), and an admin who copies that form into `holo.url` gets a 404 on every grants read and usage push |
+| H2 | phase 2 C10, the row "Endpoints tab (`Endpoints.vue`)", inside the banner's entry | `"url": "<holo's URL>"` | `"url": "<holo's base URL without a path>"`, and at the end of the parenthesis that holds "the vibemon plan's 7.1" (after H1's text): "; the `url` is the page's origin (`window.location.origin`, for example `https://holo.example.org`), never with `/api/v1`: the vibemon server appends `/api/v1/vibemon-endpoints/{endpointId}/grants` and `/api/v1/vibemon/usage` itself and refuses at start a `url` with a path" | the same; the banner is where the admin copies the value from |
+| H2 | Part A A7.16, the row "a token that ends with its run", the sentence "The vibemon server knows each endpoint's id from its configuration, beside the endpoint's key file;" | "The vibemon server knows each endpoint's id from its configuration, beside the endpoint's key file;" | "The vibemon server knows each endpoint's id from its configuration, beside the endpoint's key file and holo's base URL (`holo.url`: scheme and host without a path, for example `https://holo.example.org`; unlike `HOLO_BASE_URL` it carries no `/api/v1`: vibemon appends `/api/v1/vibemon-endpoints/{id}/grants` and `/api/v1/vibemon/usage` itself and refuses at start a `holo.url` that has a path);" | the same; Part A is the contract both plans follow |
 
 ## 23. Review record
 
-One self-review pass, 01.12.2026, then review round 1 (below). Findings of the self-review, all
+One self-review pass, 01.12.2026, then review rounds 1 and 2 (below). Findings of the self-review, all
 folded in:
 
 - A monthly budget stored as a usage gauge would have put a key account into the `auto` slot by
@@ -1178,9 +1239,41 @@ VS1 is fixed another way.
 | VS10 | minor | `lockVault` fails open; a refresh could die at shutdown | 9.3 and 11 (`vaultLock`, `errVaultBusy`; shutdown takes `monitor.mu` then `vault.lock`), 20 (the crash window); `TestFreshOAuthRefusesWithoutTheLock`, `TestServeDrainsOnShutdown` |
 | VS11 | minor | a new login kept its day's bench | 12, 11 (`captureFrom`, `adoptCodexAuth` lift `login rejected`); `TestCaptureFromStdin`, `TestAdoptCodexAuth` |
 | VS12 | minor | header utilisation is a fraction | 9.2 (times 100); `TestStandingFromHeaders` |
-| VS13 | minor | price by prefix misprices; unpriced model escapes a budget | 10 (exact, else without `-YYYYMMDD`, else unpriced; a budgeted key that answered an unpriced model is over budget); `TestCost`, `TestPickBudget` |
+| VS13 | minor | price by prefix misprices; unpriced model escapes a budget | 10 (exact, else without `-YYYYMMDD`, else unpriced; a budgeted key that answered an unpriced model is over budget; both replaced in round 2, VS13-N); `TestCost`, `TestPickBudget` |
 | VS14 | minor | cache-write taken from `message_start` | 10 (total from the last `message_delta`, the 1 hour part from `message_start`), fact 4; `TestMeterAnthropicStream` |
 | VS15 | minor | refused runs kept for 30 days | 6.3 (a refusal counts as acknowledged); `TestRetention` |
 | VS16 | minor | a test could reach a real model upstream | 11 and 16 (`anthropicAPI`, `chatgptAPI`, `openaiAPI` read by the default `server.upstream`, pointed at a dead address by `TestMain`); `TestNoTestReachesARealEndpoint` |
 | VS17 | minor | codex's `run-busy` read as a usage limit | 8.1 row 13 (`rate_limit_exceeded`), C12 |
 | VS18 | minor | an OpenAI key answers `/models` in another shape; a move across organisations | 8.3, C7 (`/models`, `/responses/compact`, a move by hand), 8.2 (a codex run keeps its sort until C7); `TestPickCodexRunKeepsItsSort` |
+
+### Review round 2 (02.12.2026, `reviews/server-mode-round-2.md`): rejected, 0 blockers, 2 majors, 10 minors
+
+A fix check of round 1 (all 18 resolved, two fixes with a new defect) and an open round. Every
+finding was checked before the fix. Read on `fsus-dev` on 02.12.2026: `monitor.go` (`loop`,
+`pollOnce` iterates the accounts under `monitor.mu` and `vault.lock`), `codexproxy.go` line 202 and
+`exec.go` line 409 (the bench reason `login rejected: vibemon codex add <email>`), vibemon's
+`CLAUDE.md` (the encrypted reasoning items are unverified for every move between accounts), holo's
+`cmd/holo/cli.go` line 35 and `cmd/holo/main.go` line 6 (fact 27), holo's phase 2 at 2d84bb9
+(`VibemonUsageEntry` with `model` `required,max=200`, `MaximumMaxRunSeconds = 86400`,
+`WorkerKeyGrace = time.Hour`, the banner of C10, the `--base-url` row of C9.2) and Part A A7.16
+(grants from release 2a, usage from 2b). Anthropic's dated id form is documented (fact 26). All 12
+hold; none is rebutted. VS13-N, V2-1 and V2-7 are fixed as the lead decided, the others as the
+reviewer proposed, V2-3's 400 with a split per run instead of dropping the whole call.
+
+| # | Severity | Finding | Fixed where |
+|---|----------|---------|-------------|
+| VS13-N | major | OpenAI's `-YYYY-MM-DD` ids went unpriced, and an unpriced model shut a budgeted key | 10 (a table per vendor; Anthropic strips `-[0-9]{8}$`, OpenAI `-[0-9]{4}-[0-9]{2}-[0-9]{2}$`; an unpriced model at its vendor's highest prices, flagged `unpriced`; the over-budget rule and `spend[<key>].unpriced` are gone), V14, fact 26, 7.2 (`unpriced` in a usage total), 11 (`priceOf`, `run`), 20, C1, C3, C7; `TestCost` (a table of ids), `TestPickBudget` |
+| VS10-N | minor | a poll could start during the drain and be killed in a refresh | 9.3 (`monitor.stop()` before the drain; `loop` checks it per tick, `pollOnce` per account), 11 (`monitor.go`); `TestServeDrainsOnShutdown` |
+| V2-1 | major | `holo.url` unsaid; holo's convention puts `/api/v1` in a base URL | 7.1 (`holo.url` is holo's base URL without a path; a path, query, fragment, user info or another scheme refused at start), 6.2, 11 (`holo.go`), fact 27; `TestServeConfigErrors`; ask H2 (22.2) for phase 2 C9.2 and C10 and Part A A7.16 |
+| V2-2 | minor | every usage push 404s before holo's release 2b and piles up | 6.3 (a 404 is logged once, counted `refused` and acknowledged; the route is 2b's), 13.5 (the alert during 2a); `TestUsageRetriesUntilAcknowledged` |
+| V2-3 | minor | one entry holo cannot validate fails the call for ever | 10 (an empty model or one above 200 characters records nothing), 6.3 (a 400 is logged with holo's code and field; the call's runs go one per call, and a run whose own call answers 400 counts as refused); `TestMeterSkipsWhatItCannotRead`, `TestUsageBadRequestIsolatesTheRun` |
+| V2-4 | minor | a run found its endpoint through a key id a rotation removes | 7.2 and 11 (`run.EndpointID` stored at the first request), 6.3 (usage by it; a removed endpoint is dropped with a log line); `TestRunsSurviveARestart` |
+| V2-5 | minor | "a day later" cut tokens that live 25 h | 13.3 (the old pair goes once the longest `maxRunSeconds` plus one hour has passed since "Activate", at most 25 h) |
+| V2-6 | minor | `keyFile` not trimmed; a newline read as an outage | 7.1 (`keyFile` read as `secretFile`: trimmed, empty or `o+r` refused at start); `TestServeConfigErrors` |
+| V2-7 | minor | the one-sort reason was incomplete: a move between two ChatGPT logins is as unverified | 8.2 step 2 (the rule kept, the reason stated in full: it makes no move safe, it adds no new kind of move before C7), C7 (a move by hand from a login to a key and one between two logins, and what follows from each) |
+| V2-8 | minor | package 3's admission test needed packages 4 and 6 | 16 and 18 (package 3 asserts rows 1 to 7, 9 to 12 and 14; package 4 rows 8 and 13) |
+| V2-9 | minor | a ChatGPT login's bench reason named a browser flow the image cannot run | 8.3 (`login rejected: vibemon codex add --auth-stdin <email>`), 11 (`codex.go`); `TestServeDeadLoginIsBenchedAndTheRunMoves` |
+| V2-10 | minor | a decoded path could write lines into the log | 8.1 and 13.5 (`r.URL.EscapedPath()`, at most 200 bytes); `TestServeLogsCarryNoSecret` |
+
+The side note of round 2 (`spend[<key>].unpriced` missing from the `runs.json` example) is void:
+the field is gone with VS13-N.
