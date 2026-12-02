@@ -56,6 +56,7 @@ type serverConfig struct {
 	secrets    map[string][]byte // key id -> token secret
 	harness    map[string]string // key id -> kindClaude or kindCodex
 	endpointOf map[string]string // key id -> holo's endpointId, "" without a holo block
+	holos      []*holoConfig     // one per holo endpointId, in the order of the file
 	prices     *priceTable       // the embedded prices.json, or pricesFile
 }
 
@@ -209,6 +210,7 @@ func loadServerConfig(path string) (*serverConfig, error) {
 			continue
 		}
 		holos[h.EndpointID], holoHarness[h.EndpointID] = h, e.Harness
+		cfg.holos = append(cfg.holos, h)
 	}
 	return cfg, nil
 }
@@ -271,6 +273,9 @@ type server struct {
 	spend          map[string]monthSpend // by vault key of a key account
 	unpricedSeen   map[string]bool       // models logged as unpriced since the start
 	standingAt     map[string]time.Time  // by vault key: when headers last wrote its windows
+	grantsOK       map[string]bool       // by endpointId: the last grants read answered 200
+	isolate        map[string]bool       // workers whose batch holo answered 400: sent alone next pass
+	holoOutcome    map[string]string     // by call and endpointId: the last outcome logged
 }
 
 type runTokenKey struct{}
@@ -278,7 +283,8 @@ type runTokenKey struct{}
 func newServer(cfg *serverConfig) *server {
 	s := &server{cfg: cfg, metrics: newMetrics(), now: time.Now, upstream: defaultUpstream, next: http.DefaultTransport,
 		runs: map[string]*run{}, ended: map[string]map[string]bool{}, rankings: map[string]rankView{}, benchedHere: map[string]time.Time{},
-		spend: map[string]monthSpend{}, unpricedSeen: map[string]bool{}, standingAt: map[string]time.Time{}}
+		spend: map[string]monthSpend{}, unpricedSeen: map[string]bool{}, standingAt: map[string]time.Time{},
+		grantsOK: map[string]bool{}, isolate: map[string]bool{}, holoOutcome: map[string]string{}}
 	s.backend = s.proxyHandler()
 	refreshMetrics.Store(s.metrics)
 	return s
@@ -581,6 +587,7 @@ func cmdServe(args []string) error {
 	cut, cutNow := context.WithCancel(context.Background())
 	defer stop()
 	defer cutNow()
+	go s.holoLoops(ctx)
 	go func() {
 		<-sigs
 		stop()

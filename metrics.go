@@ -32,6 +32,8 @@ var metricKinds = map[string][2]string{
 	"vibemon_usage_cost_usd_total":        {"counter", "Cost metered in US dollars at list prices, by harness, account, model and billing."},
 	"vibemon_usage_unpriced_tokens_total": {"counter", "Tokens of models the price table has no price for, by harness."},
 	"vibemon_usage_unreadable_total":      {"counter", "Metered answers whose usage could not be read, by harness."},
+	"vibemon_usage_dropped_runs_total":    {"counter", "Run records deleted with totals holo never acknowledged."},
+	"vibemon_holo_calls_total":            {"counter", "Calls to holo, by call (grants, usage) and outcome (ok, failed, refused)."},
 }
 
 func newMetrics() *metrics {

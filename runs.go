@@ -31,6 +31,9 @@ type run struct {
 	Account    string       `json:"account,omitempty"`
 	FirstAt    time.Time    `json:"firstAt"`
 	LastAt     time.Time    `json:"lastAt"`
+	Seq        int64        `json:"seq"`               // grows with every change of the totals
+	Acked      int64        `json:"acked"`             // the seq holo acknowledged (6.3)
+	Refused    bool         `json:"refused,omitempty"` // holo refused the worker: nothing is sent again
 	Usage      []usageTotal `json:"usage,omitempty"`
 	inflight   int
 }
@@ -339,6 +342,7 @@ func (s *server) recordUsage(worker, kind string, a *Account, u usage, ok bool) 
 			t.CostMicroUSD[k] += cost[k]
 		}
 		t.Unpriced = t.Unpriced || unpriced
+		r.Seq++
 	}
 	if a.APIKey != "" {
 		sp := s.spend[a.UUID]
