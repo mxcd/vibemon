@@ -164,11 +164,13 @@ func assignSession(pool []candidate, live map[string]int, old string) string {
 	return pick
 }
 
-// poolView is what the session path assigns from: the vault, for a parked account's token, and the
-// switch pick's runnable accounts without an account in use.
+// poolView is what the session path assigns from: the vault, for a parked account's token, the
+// switch pick's runnable and skipped accounts without an account in use, and of the skipped ones
+// those only their reserve holds back (usable by hand up to their real limit).
 type poolView struct {
-	v        Vault
-	runnable []candidate
+	v                 Vault
+	runnable, skipped []candidate
+	reserved          map[string]bool
 }
 
 func readPoolView() (poolView, error) {
@@ -177,15 +179,22 @@ func readPoolView() (poolView, error) {
 		return poolView{}, err
 	}
 	p, st := loadPrefs(), readFleet()
-	runnable, _, _ := rank(v, p, &st, switchPick)
-	return poolView{v: v, runnable: runnable}, nil
+	view := poolView{v: v, reserved: map[string]bool{}}
+	view.runnable, view.skipped, _ = rank(v, p, &st, switchPick)
+	for _, c := range view.skipped {
+		if usableByHand(v, &st, c.Account.UUID) {
+			view.reserved[c.Account.UUID] = true
+		}
+	}
+	return view, nil
 }
 
 // sessionCreds returns the credentials of the account session id runs on (place), never one in
 // exclude: Claude Code's own token when that account is the active login, the vault's otherwise.
 // With nothing to place the session on, it goes out as the active login, as a request without a
-// session does. When the keychain cannot be read, which account is active is unknown, so nothing is
-// placed and nothing refreshed: the client's own credentials go out.
+// session does, unless the reserve forbids that (loginFallback). When the keychain cannot be read,
+// which account is active is unknown, so nothing is placed and nothing refreshed: the client's own
+// credentials go out.
 func (p *authProxy) sessionCreds(id string, exclude []string) (proxyCreds, error) {
 	exclude = slices.Clone(exclude)
 	retried := false
@@ -199,11 +208,12 @@ func (p *authProxy) sessionCreds(id string, exclude []string) (proxyCreds, error
 			log.Printf("vibemon proxy: session %s goes out as the active login: %v", shortID(id), err)
 			return active, nil
 		}
+		activeKey := holder(view.v, active)
 		key := p.sessions.place(id, view.runnable, exclude, time.Now())
 		if key == "" {
-			return active, nil
+			return p.loginFallback(active, activeKey, view)
 		}
-		if key == holder(view.v, active) {
+		if key == activeKey {
 			active.uuid = key
 			return active, nil
 		}

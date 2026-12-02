@@ -135,7 +135,8 @@ func firstString(data any) (string, bool) {
 // made by hand earlier no longer holds.
 func (m *monitor) setAutoSwitch(on bool) {
 	m.mu.Lock()
-	m.autoSwitch, m.held, m.lastActive = on, "", ""
+	m.autoSwitch, m.lastActive = on, ""
+	m.held.set("")
 	p := m.prefs()
 	m.mu.Unlock()
 	if err := savePrefs(p); err != nil {
@@ -254,20 +255,6 @@ func (m *monitor) remove(uuid string) {
 	}
 	m.notify("removed " + email)
 	m.poll(true)
-}
-
-func (m *monitor) notify(msg string) {
-	m.mu.Lock()
-	m.state.Notice = msg
-	m.mu.Unlock()
-	m.emit()
-}
-
-// emit re-sends the current state without re-polling — used when the panel opens or a notice changes.
-func (m *monitor) emit() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.publish()
 }
 
 // paint pushes state to the panel and repaints the menu bar. Caller must hold m.mu (it runs from

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -51,39 +52,56 @@ func TestAssignSession(t *testing.T) {
 	}
 }
 
-// sessionProxy is the auth proxy with session affinity on the sandbox's files, with no 5 s caching:
+// sessionRig is the auth proxy with session affinity on the sandbox's files, with no 5 s caching:
 // a is Claude Code's login (OLD-ACCESS in the keychain, a stale copy in the vault), b and c are
 // parked with tokens good for a day, nothing has usage numbers. upstream answers like
-// limitedAccounts, refusing the named tokens. moved counts the switches of the login.
-func sessionProxy(t *testing.T, refused ...string) (base string, v Vault, book *sessionBook, seen func() []string, moved *int) {
+// limitedAccounts, refusing the named tokens. moved counts the switches of the login, held is what
+// the monitor would report as switched to by hand.
+type sessionRig struct {
+	base    string
+	v       Vault
+	book    *sessionBook
+	seen    func() []string
+	moved   int
+	held    string
+	notices []string
+}
+
+func sessionProxy(t *testing.T, refused ...string) *sessionRig {
 	t.Helper()
-	_, _, _, v = switchFixture(t)
+	r := &sessionRig{}
+	_, _, _, r.v = switchFixture(t)
 	old := proxyTokenTTL
 	proxyTokenTTL = 0
 	t.Cleanup(func() { proxyTokenTTL = old })
 	later := time.Now().Add(24 * time.Hour).UnixMilli()
-	v["uuid-b"].OAuth.ExpiresAt = later
-	v["uuid-c"] = &Account{UUID: "uuid-c", Email: "c@x.io", OAuth: OAuth{AccessToken: "C-ACCESS", ExpiresAt: later},
+	r.v["uuid-b"].OAuth.ExpiresAt = later
+	r.v["uuid-c"] = &Account{UUID: "uuid-c", Email: "c@x.io", OAuth: OAuth{AccessToken: "C-ACCESS", ExpiresAt: later},
 		OAuthAccount: json.RawMessage(`{"accountUuid":"uuid-c","emailAddress":"c@x.io"}`)}
-	if err := saveVault(v); err != nil {
+	if err := saveVault(r.v); err != nil {
 		t.Fatal(err)
 	}
 	if len(refused) == 0 {
 		refused = []string{"nobody"}
 	}
 	upstream, seen := limitedAccounts(t, time.Now().Add(5*time.Hour), refused...)
+	r.seen = seen
 	up := httptest.NewServer(upstream)
 	t.Cleanup(up.Close)
 	u, _ := url.Parse(up.URL)
-	book = loadSessionBook(sessionsPath(), time.Now())
-	moved = new(int)
-	moveOn := func(limited proxyCreds, earlier []proxyCreds, until time.Time, reason string) error {
-		*moved++
-		return moveOnLimit(limited, earlier, until, reason)
+	r.book = loadSessionBook(sessionsPath(), time.Now())
+	hooks := proxyHooks{
+		moveOn: func(limited proxyCreds, earlier []proxyCreds, until time.Time, reason string) error {
+			r.moved++
+			return moveOnLimit(limited, earlier, until, reason)
+		},
+		held:   func(key string) bool { return key == r.held },
+		notify: func(msg string) { r.notices = append(r.notices, msg) },
 	}
-	p := httptest.NewServer(newAuthProxy(u, activeCreds, moveOn, book))
+	p := httptest.NewServer(newAuthProxy(u, activeCreds, hooks, r.book))
 	t.Cleanup(p.Close)
-	return p.URL, v, book, seen, moved
+	r.base = p.URL
+	return r
 }
 
 // postSession sends one request of session id, with the id as its body so upstream's record names
@@ -125,7 +143,8 @@ func keychainToken(t *testing.T) string {
 // A session stays on its account while another account falls further behind its schedule; a new
 // session goes to that one, and the keychain is never written for either.
 func TestSessionKeepsItsAccount(t *testing.T) {
-	base, _, _, seen, _ := sessionProxy(t)
+	r := sessionProxy(t)
+	base, seen := r.base, r.seen
 	half := time.Now().Add(84 * time.Hour)
 	setUsage(t, map[string]Usage{"uuid-a": weekly(50, &half), "uuid-b": weekly(50, &half), "uuid-c": weekly(60, &half)})
 
@@ -146,7 +165,8 @@ func TestSessionKeepsItsAccount(t *testing.T) {
 // account named after the slot gets none while the slot's can run, and an explicit list is taken in
 // its order.
 func TestNewSessionsSpread(t *testing.T) {
-	base, _, _, seen, _ := sessionProxy(t)
+	r := sessionProxy(t)
+	base, seen := r.base, r.seen
 	if err := savePrefs(prefs{Order: []string{"auto", "uuid-c"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +190,8 @@ func TestNewSessionsSpread(t *testing.T) {
 // A limit on a parked account benches it and moves the session on; the login is not switched and
 // the keychain is not touched.
 func TestSessionLimitOnAParkedAccount(t *testing.T) {
-	base, _, book, seen, moved := sessionProxy(t, "B-ACCESS")
+	r := sessionProxy(t, "B-ACCESS")
+	base, book, seen, moved := r.base, r.book, r.seen, &r.moved
 	if err := savePrefs(prefs{Order: []string{"uuid-b", "uuid-c"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +215,8 @@ func TestSessionLimitOnAParkedAccount(t *testing.T) {
 // A limit on the active account still switches the login, and the session goes along to whatever
 // it is placed on next, read from the keychain once that account is the active one.
 func TestSessionLimitOnTheActiveAccount(t *testing.T) {
-	base, _, _, seen, moved := sessionProxy(t, "OLD-ACCESS")
+	r := sessionProxy(t, "OLD-ACCESS")
+	base, seen, moved := r.base, r.seen, &r.moved
 	if err := savePrefs(prefs{Order: []string{"uuid-a", "uuid-b"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +237,8 @@ func TestSessionLimitOnTheActiveAccount(t *testing.T) {
 // The reserve is hard: a running session leaves its account on the next request once the account
 // is at its budget.
 func TestSessionMovesAtTheReserve(t *testing.T) {
-	base, _, _, seen, _ := sessionProxy(t)
+	r := sessionProxy(t)
+	base, seen := r.base, r.seen
 	if err := savePrefs(prefs{Order: []string{"uuid-b", "uuid-c"}, Reserve: map[string]float64{"uuid-b": 30}}); err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +255,8 @@ func TestSessionMovesAtTheReserve(t *testing.T) {
 // A session silent for an hour has lost its prompt cache: its next request is placed afresh, still
 // with the margin in favour of its account. Before that it stays.
 func TestSessionIdleRepick(t *testing.T) {
-	base, _, book, seen, _ := sessionProxy(t)
+	r := sessionProxy(t)
+	base, book, seen := r.base, r.book, r.seen
 	half := time.Now().Add(84 * time.Hour)
 	setUsage(t, map[string]Usage{"uuid-a": weekly(50, &half), "uuid-b": weekly(55, &half), "uuid-c": weekly(55, &half)})
 	postSession(t, base, "s1") // a, pace 1
@@ -263,7 +287,8 @@ func TestSessionIdleRepick(t *testing.T) {
 
 // A request without a session id goes out as the active login, whatever the pool would pick.
 func TestRequestWithoutASessionUsesTheActiveLogin(t *testing.T) {
-	base, _, _, seen, _ := sessionProxy(t)
+	r := sessionProxy(t)
+	base, seen := r.base, r.seen
 	if err := savePrefs(prefs{Order: []string{"uuid-b", "uuid-c"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +301,8 @@ func TestRequestWithoutASessionUsesTheActiveLogin(t *testing.T) {
 // The token of a session's account comes from the keychain whenever that account is the active
 // login (here Claude Code has refreshed it since the switch), from the vault otherwise.
 func TestSessionOnTheActiveAccountReadsTheKeychain(t *testing.T) {
-	base, v, _, seen, _ := sessionProxy(t)
+	r := sessionProxy(t)
+	base, v, seen := r.base, r.v, r.seen
 	if err := savePrefs(prefs{Order: []string{"uuid-b", "uuid-a"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -312,7 +338,8 @@ func TestSessionOnTheActiveAccountReadsTheKeychain(t *testing.T) {
 // A parked account's token about to expire is refreshed into the vault before it goes out; the
 // active account's never is (rule 3), whatever its stale vault copy says.
 func TestSessionRefreshesOnlyAParkedToken(t *testing.T) {
-	base, v, _, seen, _ := sessionProxy(t)
+	r := sessionProxy(t)
+	base, v, seen := r.base, r.v, r.seen
 	fakeTokens(t)
 	v["uuid-b"].OAuth.ExpiresAt = time.Now().Add(time.Minute).UnixMilli()
 	if err := saveVault(v); err != nil {
@@ -371,5 +398,64 @@ func TestSessionBookPersists(t *testing.T) {
 	book.place("s4", run, nil, now.Add(2*time.Minute))
 	if _, ok := loadSessionBook(sessionsPath(), now.Add(3*time.Minute)).entries["s1"]; ok {
 		t.Error("s1 must be dropped after a day unseen")
+	}
+}
+
+// The reserve is hard on the proxy too: with every account at its limit or its reserve and the login
+// held back only by its reserve, the proxy answers itself, in Anthropic's error shape, saying when
+// the first account comes back. Accounts simply at their limit go upstream as before, and so does a
+// login switched to by hand, which runs to its real limit.
+func TestSessionReserveIsHard(t *testing.T) {
+	r := sessionProxy(t)
+	half := time.Now().Add(84 * time.Hour)
+	at := func(pct float64, reserve float64) {
+		t.Helper()
+		if err := savePrefs(prefs{Reserve: map[string]float64{"uuid-a": reserve, "uuid-b": reserve, "uuid-c": reserve}}); err != nil {
+			t.Fatal(err)
+		}
+		setUsage(t, map[string]Usage{"uuid-a": weekly(pct, &half), "uuid-b": weekly(pct, &half), "uuid-c": weekly(pct, &half)})
+	}
+	post := func(id string) (int, string) {
+		t.Helper()
+		req, _ := http.NewRequest("POST", r.base+"/v1/messages", strings.NewReader(id))
+		if id != "" {
+			req.Header.Set("X-Claude-Code-Session-Id", id)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+
+	at(80, 25)
+	want := "every Claude account is at its limit or its reserve; the first one comes back " + half.Local().Format("02.01.2006 15:04")
+	for _, id := range []string{"s1", ""} {
+		status, body := post(id)
+		var e struct {
+			Type  string `json:"type"`
+			Error struct{ Type, Message string }
+		}
+		if err := json.Unmarshal([]byte(body), &e); err != nil || status != 429 || e.Type != "error" || e.Error.Type != "rate_limit_error" || !strings.Contains(e.Error.Message, want) {
+			t.Errorf("session %q at the reserve: %d %s", id, status, body)
+		}
+	}
+	if len(r.seen()) != 0 {
+		t.Errorf("nothing may reach upstream past a reserve: %v", r.seen())
+	}
+	if len(r.notices) != 1 || !strings.Contains(r.notices[0], want) {
+		t.Errorf("one notice for the panel: %q", r.notices)
+	}
+
+	r.held = "uuid-a"
+	if status, _ := post("s1"); status != 200 || strings.Join(r.seen(), " ") != "OLD-ACCESS:s1" {
+		t.Errorf("a login held by hand runs to its real limit: %d, upstream %v", status, r.seen())
+	}
+	r.held = ""
+	at(100, 0)
+	if post("s2"); strings.Join(r.seen()[1:], " ") != "OLD-ACCESS:s2" {
+		t.Errorf("no reserve involved: the request goes upstream as before, upstream saw %v", r.seen())
 	}
 }

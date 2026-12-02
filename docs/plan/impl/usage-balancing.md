@@ -53,6 +53,16 @@ share shrinks by itself when they use it and grows when they do not. The reserve
 budget is spent the pool has no account (as today when all are benched); it does not dip into
 reserves.
 
+On the Claude proxy (review round 1, Riker's decision): when no account can be placed and the login
+the request would fall back to is over its budget and not held by hand, the proxy answers itself
+with a 429 in Anthropic's error shape (`{"type":"error","error":{"type":"rate_limit_error",
+"message":...}}`, `Retry-After` set) whose message says that every account is at its limit or its
+reserve and when the first one comes back (`dd.MM.yyyy HH:mm`), and posts the same panel notice
+(at most once a minute). A request without a session id is answered the same way when no account is
+runnable. No reserve involved (the accounts simply at 100%): the request goes upstream as before and
+its 429 passes through. A login held by hand runs to its real limit; the monitor shares `held` with
+the proxy (`proxyHooks.held`).
+
 Exception: the account Claude Code was switched to by hand (the monitor's `held`) stays until its
 real limit, not its budget. MaPa working on a reserve account himself is the reserve's purpose.
 

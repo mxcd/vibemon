@@ -6,6 +6,7 @@ import (
 	"log"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -100,7 +101,8 @@ type monitor struct {
 	// lastActive is the account this monitor last saw active or made active. When the next poll
 	// finds another one, a switch was made by hand (panel, tray, vibemon switch), and held keeps
 	// auto-switch off it until it is no longer usable: an explicit choice outranks the order.
-	lastActive, held string
+	lastActive string
+	held       heldAccount
 	// switched wakes the poll loop for a re-poll after the auth proxy moved accounts. nil in a
 	// monitor no loop runs for (tests), where the wake-up is dropped.
 	switched chan struct{}
@@ -115,6 +117,17 @@ type backoffState struct {
 	failures int
 	reason   string
 }
+
+// heldAccount is the account switched to by hand. The auth proxy reads it without m.mu, which a poll
+// holds across its HTTP calls.
+type heldAccount struct{ v atomic.Value }
+
+func (h *heldAccount) get() string {
+	s, _ := h.v.Load().(string)
+	return s
+}
+
+func (h *heldAccount) set(key string) { h.v.Store(key) }
 
 // penalise records a failed fetch and returns how long that account is now benched. The server's
 // own Retry-After wins over our guess whenever it sends one.
@@ -172,7 +185,9 @@ func newMonitor() *monitor {
 // one server, not the app.
 func (m *monitor) run() {
 	go m.serveWeb()
-	claude := func() error { return serveProxy(m.moveOnLimit, m.sessions) }
+	hooks := proxyHooks{moveOn: m.moveOnLimit, held: func(key string) bool { return m.held.get() == key },
+		notify: func(msg string) { go m.notify(msg) }}
+	claude := func() error { return serveProxy(hooks, m.sessions) }
 	for _, serve := range []func() error{claude, serveCodexProxy} {
 		go func() {
 			if err := serve(); err != nil {
@@ -392,7 +407,7 @@ func usableByHand(v Vault, st *fleetState, uuid string) bool {
 // record each switch's origin in fleet.json.
 func (m *monitor) autoRotate(active string, ranked []candidate, usable func(uuid string) bool) bool {
 	if m.lastActive != "" && active != m.lastActive {
-		m.held = active
+		m.held.set(active)
 	}
 	m.lastActive = active
 	// An account vibemon has not captured is never switched away from: its login exists nowhere else.
@@ -406,10 +421,10 @@ func (m *monitor) autoRotate(active string, ranked []candidate, usable func(uuid
 	if time.Since(m.lastAutoSwitch) < wait {
 		return false
 	}
-	if m.held == active && usable(active) {
+	if m.held.get() == active && usable(active) {
 		return false
 	}
-	m.held = ""
+	m.held.set("")
 	if len(ranked) == 0 {
 		m.state.Notice = "No Claude account is usable: each one is benched, spent or needs a login."
 		return false
@@ -425,6 +440,21 @@ func (m *monitor) autoRotate(active string, ranked []candidate, usable func(uuid
 	m.lastAutoSwitch, m.lastActive = time.Now(), to.UUID
 	m.state.Notice = fmt.Sprintf("Auto-switched to %s, first in the order. %s", to.Email, switchHint)
 	return true
+}
+
+// notify shows msg in the panel (the journal on Linux) until the next poll.
+func (m *monitor) notify(msg string) {
+	m.mu.Lock()
+	m.state.Notice = msg
+	m.mu.Unlock()
+	m.emit()
+}
+
+// emit re-sends the current state without re-polling: the panel opened or a notice changed.
+func (m *monitor) emit() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.publish()
 }
 
 // publish shows the current state everywhere it is shown. Caller must hold m.mu.

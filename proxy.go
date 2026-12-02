@@ -127,26 +127,51 @@ type authProxy struct {
 	cache  *ttlCache[proxyCreds]
 	moveOn moveOnFunc
 	next   http.RoundTripper
+	hooks  proxyHooks
 	// sessions keeps each Claude Code session on one account (sessions.go); nil serves every request
 	// as the active login. pool is what it assigns from.
 	sessions *sessionBook
 	pool     *ttlCache[poolView]
+	// lastNotice keeps a refusal from posting the same notice for every request.
+	noticeMu   sync.Mutex
+	lastNotice string
+	noticeAt   time.Time
 	// moving lets one request at a time act on a limit: requests refused together all carry the
 	// same account, and only the first may move off it.
 	moving sync.Mutex
 }
 
+// proxyHooks is what the auth proxy asks of a monitor in the same process: what a limit on the login
+// does (moveOn), where a notice goes, and which account Claude Code was switched to by hand. Each
+// may be nil.
+type proxyHooks struct {
+	moveOn moveOnFunc
+	notify func(string)
+	held   func(key string) bool
+}
+
 // newAuthProxy forwards everything to upstream unchanged except the credentials: Authorization
 // becomes the active account's token and x-api-key goes, because it would outrank the bearer.
-// anthropic-beta stays as sent; Claude Code adds the oauth beta itself. read and moveOn are the seams
+// anthropic-beta stays as sent; Claude Code adds the oauth beta itself. read and hooks are the seams
 // tests replace; sessions turns session affinity on.
-func newAuthProxy(upstream *url.URL, read func() (proxyCreds, error), moveOn moveOnFunc, sessions *sessionBook) http.Handler {
-	p := &authProxy{cache: &ttlCache[proxyCreds]{read: read}, moveOn: moveOn, next: http.DefaultTransport,
+func newAuthProxy(upstream *url.URL, read func() (proxyCreds, error), hooks proxyHooks, sessions *sessionBook) http.Handler {
+	p := &authProxy{cache: &ttlCache[proxyCreds]{read: read}, moveOn: hooks.moveOn, hooks: hooks, next: http.DefaultTransport,
 		sessions: sessions, pool: &ttlCache[poolView]{read: readPoolView}}
 	rp := &httputil.ReverseProxy{
 		FlushInterval: -1, // SSE: each event goes out the moment it arrives
 		Rewrite:       func(pr *httputil.ProxyRequest) { pr.SetURL(upstream) },
 		Transport:     p,
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			var full *allReservedError
+			if errors.As(err, &full) {
+				log.Printf("vibemon proxy: %s %s %d (%v)", r.Method, r.URL.Path, http.StatusTooManyRequests, err)
+				p.notice(full.Error())
+				full.write(w, time.Now())
+				return
+			}
+			log.Printf("vibemon proxy: %s %s %d (%v)", r.Method, r.URL.Path, http.StatusBadGateway, err)
+			w.WriteHeader(http.StatusBadGateway)
+		},
 	}
 	// Any page in the browser can reach a loopback port, and this one spends a subscription: a Host
 	// that is not ours is DNS rebinding.
@@ -182,6 +207,9 @@ func (p *authProxy) RoundTrip(req *http.Request) (*http.Response, error) {
 		id = req.Header.Get(sessionHeader)
 	}
 	c, readErr := p.creds(id)
+	if _, full := readErr.(*allReservedError); full {
+		return nil, readErr
+	}
 	resp, err := p.send(req, body, replay, c)
 	if err != nil {
 		return nil, err
@@ -250,12 +278,71 @@ func (p *authProxy) send(req *http.Request, body []byte, replay bool, c proxyCre
 	return p.next.RoundTrip(out)
 }
 
-// creds is what a request goes out with: its session's account, or the active login.
+// creds is what a request goes out with: its session's account, or the active login, which the
+// reserve may forbid when no account is left (loginFallback).
 func (p *authProxy) creds(session string) (proxyCreds, error) {
-	if session == "" {
-		return p.cache.get()
+	if session != "" {
+		return p.sessionCreds(session, nil)
 	}
-	return p.sessionCreds(session, nil)
+	active, err := p.cache.get()
+	if err != nil || p.sessions == nil {
+		return active, err
+	}
+	view, err := p.pool.get()
+	if err != nil || len(view.runnable) > 0 {
+		return active, nil
+	}
+	return p.loginFallback(active, holder(view.v, active), view)
+}
+
+// loginFallback is what a request goes out with when no account can be placed: the active login,
+// unless the login is over its reserve's budget and not held by hand. The reserve is hard, so the
+// proxy then answers the request itself. A login at its real limit goes upstream as before, and its
+// 429 comes back.
+func (p *authProxy) loginFallback(active proxyCreds, activeKey string, view poolView) (proxyCreds, error) {
+	if view.reserved[activeKey] && (p.hooks.held == nil || !p.hooks.held(activeKey)) {
+		until, _ := earliestReturn(view.skipped)
+		return proxyCreds{}, &allReservedError{until: until}
+	}
+	return active, nil
+}
+
+// allReservedError: every account is at its limit or its reserve, and the login is held back by its
+// reserve.
+type allReservedError struct{ until time.Time }
+
+func (e *allReservedError) Error() string {
+	msg := "vibemon: every Claude account is at its limit or its reserve"
+	if !e.until.IsZero() {
+		msg += "; the first one comes back " + e.until.Local().Format("02.01.2006 15:04")
+	}
+	return msg
+}
+
+// write answers the way Anthropic answers a refusal: 429 with an error of type rate_limit_error,
+// whose message is what Claude Code shows.
+func (e *allReservedError) write(w http.ResponseWriter, now time.Time) {
+	w.Header().Set("Content-Type", "application/json")
+	if wait := e.until.Sub(now); wait > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
+	}
+	w.WriteHeader(http.StatusTooManyRequests)
+	_ = json.NewEncoder(w).Encode(map[string]any{"type": "error",
+		"error": map[string]string{"type": "rate_limit_error", "message": e.Error()}})
+}
+
+// notice shows msg in the panel (or the journal), at most once a minute while it stays the same.
+func (p *authProxy) notice(msg string) {
+	if p.hooks.notify == nil {
+		return
+	}
+	p.noticeMu.Lock()
+	defer p.noticeMu.Unlock()
+	if msg == p.lastNotice && time.Since(p.noticeAt) < time.Minute {
+		return
+	}
+	p.lastNotice, p.noticeAt = msg, time.Now()
+	p.hooks.notify(msg)
 }
 
 // afterLimit returns the account to send again with, now that limited was refused. Requests refused
@@ -437,15 +524,15 @@ func viaProxy(base, addr string) bool {
 	return u.Port() == port && loopbackHost(u.Host, addr)
 }
 
-// serveProxy runs the auth proxy until its listener fails. moveOn is what a usage limit on the
-// active login does; sessions keeps each session on its account.
-func serveProxy(moveOn moveOnFunc, sessions *sessionBook) error {
+// serveProxy runs the auth proxy until its listener fails. hooks connect it to a monitor in the same
+// process; sessions keeps each session on its account.
+func serveProxy(hooks proxyHooks, sessions *sessionBook) error {
 	ln, err := net.Listen("tcp", proxyAddr())
 	if err != nil {
 		return fmt.Errorf("auth proxy not started: %w", err)
 	}
 	log.Printf("vibemon: auth proxy on http://%s", ln.Addr())
-	if err := http.Serve(ln, newAuthProxy(anthropicAPI, activeCreds, moveOn, sessions)); err != nil {
+	if err := http.Serve(ln, newAuthProxy(anthropicAPI, activeCreds, hooks, sessions)); err != nil {
 		return fmt.Errorf("auth proxy stopped: %w", err)
 	}
 	return nil

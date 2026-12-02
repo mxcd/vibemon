@@ -400,14 +400,19 @@ vibemon reserve shared@example.com 50 --kind codex
 vibemon reserve                                     # list them; a reserve of 0 removes one
 ```
 
-or *keep N %* next to the account in either default list in Settings. Nothing vibemon picks (exec,
-both proxies, auto-switch) takes the account past `100 - reserve`, and its pace is measured against
-that budget. Their usage counts as used, so the pool's share shrinks when they use the account and
-grows when they do not, and what they leave over is used before the reset instead of lost. The
-reserve is hard: when every budget is spent nothing runs (exec exits 2, the proxies pass the 429 or
-answer 503). Only an account you switch Claude Code to by hand runs on to its real limit: working on
-a reserve account yourself is what the reserve is for. Listing an account after the slot still makes
-it a last resort on top of that.
+or tick *keep* next to the account in either default list in Settings (25 % to start). Nothing
+vibemon picks (exec, both proxies, auto-switch) takes the account past `100 - reserve`, and its pace
+is measured against that budget. Their usage counts as used, so the pool's share shrinks when they
+use the account and grows when they do not, and what they leave over is used before the reset
+instead of lost. Listing an account after the slot still makes it a last resort on top of that.
+
+The reserve is hard. When no account is left under its budget, `exec` exits 2 and the Codex proxy
+answers 503. The Claude proxy answers the request itself with a 429 whose message says that every
+account is at its limit or its reserve and when the first one comes back (`dd.MM.yyyy HH:mm`), and
+the panel shows the same notice. Two cases still go upstream as before: Claude Code's login is an
+account you switched to by hand, which runs to its real limit (working on a reserve account yourself
+is what the reserve is for), or no reserve is involved because the accounts are simply at 100%,
+where upstream's own 429 comes back.
 
 **Staying put.** A session on the auth proxy keeps its account (above). A switch of the active
 Claude login costs every session off the proxy its prompt cache, so the active account stays first

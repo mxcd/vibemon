@@ -120,7 +120,9 @@ func usageText() {
 // taken is reported and the other keeps serving.
 func serveProxies() error {
 	errs := make(chan error, 2)
-	go func() { errs <- serveProxy(moveOnLimit, loadSessionBook(sessionsPath(), time.Now())) }()
+	go func() {
+		errs <- serveProxy(proxyHooks{moveOn: moveOnLimit}, loadSessionBook(sessionsPath(), time.Now()))
+	}()
 	go func() { errs <- serveCodexProxy() }()
 	fmt.Fprintln(os.Stderr, "vibemon:", <-errs)
 	return <-errs

@@ -29,7 +29,7 @@ func proxyTo(t *testing.T, upstream http.HandlerFunc, read func() (proxyCreds, e
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := httptest.NewServer(newAuthProxy(u, read, moveOn, nil))
+	p := httptest.NewServer(newAuthProxy(u, read, proxyHooks{moveOn: moveOn}, nil))
 	t.Cleanup(p.Close)
 	return p.URL
 }
