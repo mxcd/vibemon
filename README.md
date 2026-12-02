@@ -525,7 +525,11 @@ with an IdP that file is optional.
 - An account added in the dashboard (a Claude Code `.credentials.json`, a `claude setup-token`, a codex
   `auth.json` or an API key) belongs to who added it; accounts from before (the CLI) belong to the
   admins. The owner shares an account with other users, who may then send with it; only owners and
-  admins change or remove it, and only admins set the order.
+  admins replace or remove it, and only admins set the order and the reserves. Users who are no
+  admins see the other users' names only.
+- A change the dashboard sends needs the dashboard's origin (`VIBEMON_PUBLIC_URL`) and JSON; keys
+  carry no cookie and are not asked for either. In development through vite, set
+  `VIBEMON_PUBLIC_URL` to the vite origin.
 - API keys (`vmk_...`) act as their user, capped by their scopes: `read` (usage, runs, history,
   accounts), `write` (accounts, reserves, shares; includes read), `inference` (send model requests
   through the pool). A key never manages keys. Every change is in the audit log.
