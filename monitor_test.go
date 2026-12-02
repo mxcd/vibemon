@@ -353,3 +353,63 @@ func TestSkippedLoginPollIsNotBackedOff(t *testing.T) {
 		t.Errorf("the first tick after the refresh must poll the login: %d polls, shown %q", polled.Load(), m.state.Accounts[0].Error)
 	}
 }
+
+// In server mode no account is active, even the one Claude Code's own login names, and that login
+// is never read.
+func TestMonitorServerModeHasNoActiveAccount(t *testing.T) {
+	sandbox(t)
+	v := claudeLogins("a@x.io")
+	if err := saveVault(v); err != nil {
+		t.Fatal(err)
+	}
+	if err := secrets.write(ccService, `{"claudeAiOauth":{"accessToken":"tok-a@x.io","refreshToken":"rt-a@x.io"}}`); err != nil {
+		t.Fatal(err)
+	}
+	watchCC(t)
+	m := newServerMonitor()
+	m.pollOnce(true)
+	if len(m.state.Accounts) != 1 || m.state.Accounts[0].Active {
+		t.Fatalf("accounts %+v", m.state.Accounts)
+	}
+}
+
+// stop: a poll in progress ends after the account it is at, and the loop starts no tick.
+func TestMonitorStopEndsAPollAfterItsAccount(t *testing.T) {
+	sandbox(t)
+	if err := saveVault(claudeLogins("a@x.io", "b@x.io", "c@x.io")); err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	var mu sync.Mutex
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		first := calls == 1
+		mu.Unlock()
+		if first {
+			close(entered)
+			<-release
+		}
+		io.WriteString(w, `{"five_hour":{"utilization":1},"seven_day":{"utilization":2}}`)
+	}))
+	defer srv.Close()
+	old := usageURL
+	usageURL = srv.URL
+	defer func() { usageURL = old }()
+
+	m := newServerMonitor()
+	done := make(chan struct{})
+	go func() { m.pollOnce(true); close(done) }()
+	<-entered
+	m.stop()
+	close(release)
+	<-done
+	if calls != 1 {
+		t.Fatalf("the poll went on to %d accounts after stop", calls)
+	}
+	m.loop() // returns at once: no tick after stop
+	if calls != 1 {
+		t.Fatalf("a tick started after stop: %d calls", calls)
+	}
+}

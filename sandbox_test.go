@@ -28,7 +28,7 @@ func TestNoTestReachesARealEndpoint(t *testing.T) {
 	for name, u := range map[string]string{
 		"tokenURL": tokenURL, "usageURL": usageURL, "profileURL": profileURL,
 		"codexUsageURL": codexUsageURL, "codexTokenURL": codexTokenURL,
-		"anthropicAPI": anthropicAPI.String(), "chatgptAPI": chatgptAPI.String(),
+		"anthropicAPI": anthropicAPI.String(), "chatgptAPI": chatgptAPI.String(), "openaiAPI": openaiAPI.String(),
 	} {
 		if !strings.HasPrefix(u, deadURL) {
 			t.Errorf("%s is %s, not the dead address %s", name, u, deadURL)
@@ -60,6 +60,7 @@ func TestMain(m *testing.M) {
 	codexTokenURL = deadURL + "/no-codex-token-endpoint-in-tests"
 	anthropicAPI = &url.URL{Scheme: "http", Host: deadHost}
 	chatgptAPI = &url.URL{Scheme: "http", Host: deadHost}
+	openaiAPI = &url.URL{Scheme: "http", Host: deadHost}
 	code := m.Run()
 	os.RemoveAll(root)
 	os.Exit(code)
@@ -110,7 +111,7 @@ func TestEveryPathResolvesInsideTheSandbox(t *testing.T) {
 			"credentials": store.path(ccService), "vault": store.path(vaultService),
 			".claude.json": claudeJSONPath(), "state": stateDir(), "prefs": prefs,
 			"fleet": fleetPath(), "history": historyPath(), "codex homes": codexHomesDir(), "sessions": sessionsPath(),
-			"server config": serverConfigPath(""),
+			"server config": serverConfigPath(""), "runs": runsPath(),
 		} {
 			if rel, err := filepath.Rel(root, p); err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
 				t.Errorf("%s resolves to %s, outside %s", name, p, root)

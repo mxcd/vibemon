@@ -216,6 +216,7 @@ func refreshCodexAuth(home, stale string, now time.Time) (codexAuth, error) {
 		"grant_type":    "refresh_token",
 		"refresh_token": a.Tokens.RefreshToken,
 	}, &fresh)
+	observeRefresh(kindCodex, err)
 	if err != nil {
 		return a, fmt.Errorf("%s: %w", home, err)
 	}

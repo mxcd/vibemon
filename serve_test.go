@@ -12,7 +12,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -69,6 +71,7 @@ func serveConfigFile(t *testing.T, edit func(doc map[string]any)) string {
 // testServe is a server on the standard configuration whose backend counts what reaches it.
 func testServe(t *testing.T) (*server, *int) {
 	t.Helper()
+	sandbox(t)
 	cfg, err := loadServerConfig(serveConfigFile(t, nil))
 	if err != nil {
 		t.Fatal(err)
@@ -76,9 +79,12 @@ func testServe(t *testing.T) (*server, *int) {
 	s := newServer(cfg)
 	s.now = func() time.Time { return serveNow }
 	reached := 0
+	var mu sync.Mutex // concurrent requests in some tests; the count is read once they are done
 	noAccount := s.backend
 	s.backend = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		reached++
+		mu.Unlock()
 		noAccount.ServeHTTP(w, r)
 	})
 	return s, &reached
@@ -109,6 +115,13 @@ func call(s http.Handler, method, target, token string, edit func(*http.Request)
 func TestServeAdmissionOrder(t *testing.T) {
 	expired := signRunToken([]byte(claudeSecret), claudeKeyID, testWorker, serveNow.Add(-time.Minute))
 	busy := func(s *server) { s.inflight.Store(int64(s.cfg.MaxInflight)) }
+	ended := func(s *server) { s.setEnded(s.cfg.endpointOf[claudeKeyID], []string{testWorker}) }
+	runBusy := func(s *server) {
+		s.runs[testWorker] = &run{KeyID: claudeKeyID, Expires: serveNow.Add(time.Hour).Unix(), inflight: s.cfg.RunInflight}
+	}
+	codexBusy := func(s *server) {
+		s.runs[testWorker] = &run{KeyID: codexKeyID, Expires: serveNow.Add(time.Hour).Unix(), inflight: s.cfg.RunInflight}
+	}
 	huge := func(r *http.Request) { r.ContentLength = retryBodyMax + 1 }
 	upgrade := func(r *http.Request) { r.Header.Set("Upgrade", "websocket") }
 	for _, tc := range []struct {
@@ -130,6 +143,9 @@ func TestServeAdmissionOrder(t *testing.T) {
 		{row: "5 unknown key", method: "POST", target: "/v1/messages", token: signRunToken([]byte(claudeSecret), "k9", testWorker, serveNow.Add(time.Hour)), status: 401, reason: "unknown-key", harness: "claude"},
 		{row: "6 mac", method: "POST", target: "/v1/messages", token: signRunToken([]byte(codexSecret), claudeKeyID, testWorker, serveNow.Add(time.Hour)), status: 401, reason: "mac", harness: "claude"},
 		{row: "7 expired", method: "POST", target: "/backend-api/codex/responses", token: expired, status: 401, reason: "expired", harness: "codex"},
+		{row: "8 ended", method: "POST", target: "/v1/messages", token: claudeToken(), setup: ended, status: 401, reason: "ended", harness: "claude"},
+		{row: "8 ended before the harness", method: "POST", target: "/backend-api/codex/responses", token: claudeToken(), setup: ended, status: 401, reason: "ended", harness: "codex"},
+		{row: "8 another endpoint's list", method: "POST", target: "/backend-api/codex/responses", token: codexToken(), setup: ended, status: 503, reason: "no-account", harness: "codex", retryAfter: "60", reachesBackend: true, logged: true},
 		{row: "9 harness", method: "POST", target: "/backend-api/codex/responses", token: claudeToken(), status: 401, reason: "harness", harness: "codex", logged: true},
 		{row: "9 harness before the upgrade", method: "GET", target: "/backend-api/codex/responses", token: claudeToken(), edit: upgrade, status: 401, reason: "harness", harness: "codex", logged: true},
 		{row: "10 websocket", method: "GET", target: "/backend-api/codex/responses", token: codexToken(), edit: upgrade, status: 426, reason: "websocket", harness: "codex", logged: true},
@@ -137,6 +153,9 @@ func TestServeAdmissionOrder(t *testing.T) {
 		{row: "11 path", method: "GET", target: "/api/oauth/profile", token: claudeToken(), status: 404, reason: "path", harness: "claude", logged: true},
 		{row: "11 path before the body", method: "POST", target: "/v1/files", token: claudeToken(), edit: huge, status: 404, reason: "path", harness: "claude", logged: true},
 		{row: "12 body", method: "POST", target: "/v1/messages", token: claudeToken(), edit: huge, status: 413, reason: "body", harness: "claude", logged: true},
+		{row: "13 run busy, claude", method: "POST", target: "/v1/messages", token: claudeToken(), setup: runBusy, status: 429, reason: "run-busy", harness: "claude", retryAfter: "1", logged: true},
+		{row: "13 run busy, codex", method: "POST", target: "/backend-api/codex/responses", token: codexToken(), setup: codexBusy, status: 429, reason: "run-busy", harness: "codex", retryAfter: "1", logged: true},
+		{row: "13 run busy after the body", method: "POST", target: "/v1/messages", token: claudeToken(), edit: huge, setup: runBusy, status: 413, reason: "body", harness: "claude", logged: true},
 		{row: "14 no account, claude", method: "POST", target: "/v1/messages?beta=true", token: claudeToken(), status: 503, reason: "no-account", harness: "claude", retryAfter: "60", reachesBackend: true, logged: true},
 		{row: "14 no account, codex", method: "POST", target: "/backend-api/codex/responses", token: codexToken(), status: 503, reason: "no-account", harness: "codex", retryAfter: "60", reachesBackend: true, logged: true},
 	} {
@@ -183,7 +202,14 @@ func TestServeAdmissionOrder(t *testing.T) {
 			if !strings.HasPrefix(body.Error.Message, "vibemon: ") {
 				t.Errorf("message %q", body.Error.Message)
 			}
-			if tc.harness == kindCodex && (body.Error.Code != tc.reason || body.Type != "") {
+			wantCode := tc.reason
+			if tc.reason == "run-busy" {
+				wantCode = "rate_limit_exceeded" // the 429 codex takes for a throttle, not a limit
+				if tc.harness == kindClaude && w.Header().Get("Anthropic-Ratelimit-Unified-Status") != "" {
+					t.Error("run-busy must carry no unified header: Claude Code retries it as a throttle")
+				}
+			}
+			if tc.harness == kindCodex && (body.Error.Code != wantCode || body.Type != "") {
 				t.Errorf("codex body %+v", body)
 			}
 			if tc.harness == kindClaude && (body.Type != "error" || body.Error.Type != refusals[tc.reason].claudeType || body.Error.Code != "") {
@@ -391,6 +417,7 @@ func TestServeConfigErrors(t *testing.T) {
 // SIGTERM (here: the context) stops accepting and lets a request in flight finish.
 func TestServeDrainsOnShutdown(t *testing.T) {
 	s, _ := testServe(t)
+	s.mon = newServerMonitor()
 	entered, release := make(chan struct{}), make(chan struct{})
 	s.backend = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(200)
@@ -404,7 +431,7 @@ func TestServeDrainsOnShutdown(t *testing.T) {
 	ops, _ := net.Listen("tcp", "127.0.0.1:0")
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- s.run(ctx, public, ops) }()
+	go func() { done <- s.run(ctx, context.Background(), public, ops) }()
 
 	body := make(chan string, 1)
 	go func() {
@@ -447,6 +474,57 @@ func TestServeDrainsOnShutdown(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
+	// The run table is on disk, and the process ends holding the poll and the vault.
+	raw, err := os.ReadFile(runsPath())
+	if err != nil || !strings.Contains(string(raw), testWorker) {
+		t.Errorf("runs.json after the drain: %s %v", raw, err)
+	}
+	runtime.GC() // the lock's *os.File must stay reachable: a finalizer would release the flock
+	runtime.GC()
+	if _, err := vaultLock(false); err != errVaultBusy {
+		t.Errorf("serve must exit holding vault.lock: %v", err)
+	}
+	if !s.mon.stopping.Load() || s.mon.mu.TryLock() {
+		t.Error("serve must stop the poll and exit holding it")
+	}
+}
+
+// ccWatch is the secret store with Claude Code's credentials off limits: a server never reads or
+// writes them (8.3).
+type ccWatch struct {
+	secretStore
+	t *testing.T
+}
+
+func (c ccWatch) read(service string) (string, error) {
+	if service == ccService {
+		c.t.Errorf("Claude Code's credentials were read")
+	}
+	return c.secretStore.read(service)
+}
+
+func (c ccWatch) write(service, secret string) error {
+	if service == ccService {
+		c.t.Errorf("Claude Code's credentials were written")
+	}
+	return c.secretStore.write(service, secret)
+}
+
+func watchCC(t *testing.T) {
+	old := secrets
+	secrets = ccWatch{old, t}
+	t.Cleanup(func() { secrets = old })
+}
+
+func TestServeNeverReadsClaudeCodeCredentials(t *testing.T) {
+	answers := map[string]http.HandlerFunc{"tok-a@x.io": limit429}
+	s, stub := proxyServe(t, claudeLogins("a@x.io", "b@x.io"), ordered(nil, "a@x.io", "b@x.io"), answers)
+	watchCC(t)
+	if w := send(s, kindClaude, 1); w.Code != 200 || len(stub.requests()) != 2 {
+		t.Fatalf("a round trip with a limit move: %d", w.Code)
+	}
+	m := newServerMonitor()
+	m.pollOnce(true)
 }
 
 // Nothing a stranger sends reaches the log, and a valid token's refusal logs its method and escaped
@@ -484,5 +562,44 @@ func TestServeLogsCarryNoSecret(t *testing.T) {
 		if strings.Contains(logs.String(), secret) {
 			t.Errorf("the log carries %q", secret)
 		}
+	}
+}
+
+// A second signal cuts the drain: streams are closed, and the exit order still runs.
+func TestServeSecondSignalCutsTheDrain(t *testing.T) {
+	s, _ := testServe(t)
+	s.mon = newServerMonitor()
+	entered := make(chan struct{})
+	s.backend = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		http.NewResponseController(w).Flush()
+		close(entered)
+		<-r.Context().Done() // a stream that would run for minutes
+	})
+	public, _ := net.Listen("tcp", "127.0.0.1:0")
+	ops, _ := net.Listen("tcp", "127.0.0.1:0")
+	ctx, first := context.WithCancel(context.Background())
+	cut, second := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.run(ctx, cut, public, ops) }()
+	go func() {
+		req, _ := http.NewRequest("POST", "http://"+public.Addr().String()+"/v1/messages", strings.NewReader("{}"))
+		req.Header.Set("Authorization", "Bearer "+claudeToken())
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+	}()
+	<-entered
+	first()
+	second()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(runsPath()); err != nil || !strings.Contains(string(raw), testWorker) {
+		t.Errorf("runs.json after a cut drain: %s %v", raw, err)
+	}
+	if _, err := vaultLock(false); err != errVaultBusy {
+		t.Errorf("serve must exit holding vault.lock after a cut drain too: %v", err)
 	}
 }
