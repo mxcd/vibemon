@@ -357,14 +357,14 @@ func (p *authProxy) notice(msg string) {
 // together queue here, one at a time. When limited is the active login, moveOn decides under the
 // vault lock, by the refused token, whether it is still Claude Code's account: the first request
 // moves off it, the rest find it moved already and only bench it again, so a burst costs one
-// switch, not a walk through every account. A parked account is only benched; the keychain stays as
-// it is. A session then goes to the account it is placed on next, its other sessions on their own
-// next request.
+// switch, not a walk through every account. A parked account is only benched and the keychain stays
+// as it is, unless the account has become the login since the request left (loginNow). A session
+// then goes to the account it is placed on next, its other sessions on their own next request.
 func (p *authProxy) afterLimit(session string, limited proxyCreds, earlier []proxyCreds, until time.Time, reason string) (proxyCreds, error) {
 	p.moving.Lock()
 	defer p.moving.Unlock()
 	switch {
-	case limited.parked:
+	case limited.parked && !loginNow(limited.uuid):
 		benchAccount(limited.uuid, benchFloor(until, time.Now()), reason)
 	case p.moveOn == nil:
 		return proxyCreds{}, errNoClaudeAccount
@@ -383,6 +383,19 @@ func (p *authProxy) afterLimit(session string, limited proxyCreds, earlier []pro
 		err = errors.New("the switch did not reach Claude Code's credentials")
 	}
 	return cur, err
+}
+
+// loginNow reports, under vault.lock, whether key is Claude Code's login at this moment. A keychain
+// that cannot be read says no: nothing could be switched then anyway.
+func loginNow(key string) bool {
+	unlock := lockVault()
+	defer unlock()
+	v, err := loadVault()
+	if err != nil {
+		return false
+	}
+	cc, err := ccOAuth()
+	return err == nil && activeKeyOf(v, cc) == key
 }
 
 // keysOf is the accounts a request went out as.

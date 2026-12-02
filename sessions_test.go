@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -56,23 +58,50 @@ func TestAssignSession(t *testing.T) {
 
 // sessionRig is the auth proxy with session affinity on the sandbox's files, with no 5 s caching:
 // a is Claude Code's login (OLD-ACCESS in the keychain, a stale copy in the vault), b and c are
-// parked with tokens good for a day, nothing has usage numbers. upstream answers like
-// limitedAccounts, refusing the named tokens, and with a 401 to those in rejected. moved counts the
-// switches of the login, held is what the monitor would report as switched to by hand.
+// parked with tokens good for a day, nothing has usage numbers. Upstream records every request as
+// token:body, refuses the refused tokens for their weekly limit the way the real 429 of 31.10.2026
+// did, answers the rejected ones 401 and echoes the rest. moved counts the switches of the login,
+// held is what the monitor would report as switched to by hand.
 type sessionRig struct {
-	base     string
-	v        Vault
-	book     *sessionBook
-	seen     func() []string
-	moved    int
-	held     string
-	notices  []string
-	rejected []string
+	base string
+	v    Vault
+	book *sessionBook
+
+	mu                         sync.Mutex
+	requests                   []string
+	moved                      int
+	held                       string
+	notices, refused, rejected []string
+}
+
+func (r *sessionRig) seen() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.requests)
+}
+
+// set changes the rig while the proxy may be reading it.
+func (r *sessionRig) set(change func(r *sessionRig)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	change(r)
+}
+
+func (r *sessionRig) seenNotices() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.notices)
+}
+
+func (r *sessionRig) moves() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.moved
 }
 
 func sessionProxy(t *testing.T, refused ...string) *sessionRig {
 	t.Helper()
-	r := &sessionRig{}
+	r := &sessionRig{refused: refused}
 	_, _, _, r.v = switchFixture(t)
 	old := proxyTokenTTL
 	proxyTokenTTL = 0
@@ -84,51 +113,47 @@ func sessionProxy(t *testing.T, refused ...string) *sessionRig {
 	if err := saveVault(r.v); err != nil {
 		t.Fatal(err)
 	}
-	if len(refused) == 0 {
-		refused = []string{"nobody"}
-	}
-	limited, seen := limitedAccounts(t, time.Now().Add(5*time.Hour), refused...)
-	r.seen = seen
+	reset := time.Now().Add(5 * time.Hour)
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if slices.Contains(r.rejected, strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")) {
-			w = &statusOnly{ResponseWriter: w, status: http.StatusUnauthorized}
+		b, _ := io.ReadAll(req.Body)
+		tok := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
+		r.mu.Lock()
+		r.requests = append(r.requests, tok+":"+string(b))
+		limited, rejected := slices.Contains(r.refused, tok), slices.Contains(r.rejected, tok)
+		r.mu.Unlock()
+		switch {
+		case limited:
+			h := w.Header()
+			h.Set("Anthropic-Ratelimit-Unified-Status", "rejected")
+			h.Set("Anthropic-Ratelimit-Unified-Reset", fmt.Sprint(reset.Unix()))
+			h.Set("Anthropic-Ratelimit-Unified-Representative-Claim", "seven_day")
+			w.WriteHeader(http.StatusTooManyRequests)
+			io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"limit"}}`)
+		case rejected:
+			w.WriteHeader(http.StatusUnauthorized)
+		default:
+			w.Write(b)
 		}
-		limited(w, req)
 	}))
 	t.Cleanup(up.Close)
 	u, _ := url.Parse(up.URL)
 	r.book = loadSessionBook(sessionsPath(), time.Now())
 	hooks := proxyHooks{
 		moveOn: func(limited proxyCreds, earlier []proxyCreds, until time.Time, reason string) error {
-			r.moved++
+			r.set(func(r *sessionRig) { r.moved++ })
 			return moveOnLimit(limited, earlier, until, reason)
 		},
-		held:   func(key string) bool { return key == r.held },
-		notify: func(msg string) { r.notices = append(r.notices, msg) },
+		held: func(key string) bool {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			return key == r.held
+		},
+		notify: func(msg string) { r.set(func(r *sessionRig) { r.notices = append(r.notices, msg) }) },
 	}
 	p := httptest.NewServer(newAuthProxy(u, activeCreds, hooks, r.book))
 	t.Cleanup(p.Close)
 	r.base = p.URL
 	return r
-}
-
-// statusOnly answers with status whatever the handler writes, keeping the handler's record.
-type statusOnly struct {
-	http.ResponseWriter
-	status int
-	sent   bool
-}
-
-func (s *statusOnly) WriteHeader(int) {
-	if !s.sent {
-		s.sent = true
-		s.ResponseWriter.WriteHeader(s.status)
-	}
-}
-
-func (s *statusOnly) Write(b []byte) (int, error) {
-	s.WriteHeader(0)
-	return len(b), nil
 }
 
 // postSession sends one request of session id, with the id as its body so upstream's record names
@@ -218,7 +243,7 @@ func TestNewSessionsSpread(t *testing.T) {
 // the keychain is not touched.
 func TestSessionLimitOnAParkedAccount(t *testing.T) {
 	r := sessionProxy(t, "B-ACCESS")
-	base, book, seen, moved := r.base, r.book, r.seen, &r.moved
+	base, book, seen := r.base, r.book, r.seen
 	if err := savePrefs(prefs{Order: []string{"uuid-b", "uuid-c"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -231,8 +256,8 @@ func TestSessionLimitOnAParkedAccount(t *testing.T) {
 	if st := readFleet(); st.Bench["uuid-b"].Until.IsZero() {
 		t.Error("b must be benched")
 	}
-	if *moved != 0 || keychainToken(t) != "OLD-ACCESS" {
-		t.Errorf("the login moved (%d) or the keychain changed (%s)", *moved, keychainToken(t))
+	if r.moves() != 0 || keychainToken(t) != "OLD-ACCESS" {
+		t.Errorf("the login moved (%d) or the keychain changed (%s)", r.moves(), keychainToken(t))
 	}
 	if n := book.counts(time.Now().Add(-time.Minute)); n["uuid-c"] != 1 || n["uuid-b"] != 0 {
 		t.Errorf("the session must be on c now: %v", n)
@@ -243,7 +268,7 @@ func TestSessionLimitOnAParkedAccount(t *testing.T) {
 // it is placed on next, read from the keychain once that account is the active one.
 func TestSessionLimitOnTheActiveAccount(t *testing.T) {
 	r := sessionProxy(t, "OLD-ACCESS")
-	base, seen, moved := r.base, r.seen, &r.moved
+	base, seen := r.base, r.seen
 	if err := savePrefs(prefs{Order: []string{"uuid-a", "uuid-b"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -253,8 +278,8 @@ func TestSessionLimitOnTheActiveAccount(t *testing.T) {
 	if want := "OLD-ACCESS:s1 B-ACCESS:s1"; strings.Join(seen(), " ") != want {
 		t.Errorf("upstream saw %v, want %s", seen(), want)
 	}
-	if *moved != 1 || keychainToken(t) != "B-ACCESS" {
-		t.Errorf("the login must move to b: moves %d, keychain %s", *moved, keychainToken(t))
+	if r.moves() != 1 || keychainToken(t) != "B-ACCESS" {
+		t.Errorf("the login must move to b: moves %d, keychain %s", r.moves(), keychainToken(t))
 	}
 	if st := readFleet(); st.Bench["uuid-a"].Until.IsZero() {
 		t.Error("a must be benched")
@@ -505,15 +530,15 @@ func TestSessionReserveIsHard(t *testing.T) {
 	if len(r.seen()) != 0 {
 		t.Errorf("nothing may reach upstream past a reserve: %v", r.seen())
 	}
-	if len(r.notices) != 1 || !strings.Contains(r.notices[0], want) {
-		t.Errorf("one notice for the panel: %q", r.notices)
+	if n := r.seenNotices(); len(n) != 1 || !strings.Contains(n[0], want) {
+		t.Errorf("one notice for the panel: %q", n)
 	}
 
-	r.held = "uuid-a"
+	r.set(func(r *sessionRig) { r.held = "uuid-a" })
 	if status, _ := post("s1"); status != 200 || strings.Join(r.seen(), " ") != "OLD-ACCESS:s1" {
 		t.Errorf("a login held by hand runs to its real limit: %d, upstream %v", status, r.seen())
 	}
-	r.held = ""
+	r.set(func(r *sessionRig) { r.held = "" })
 	at(100, 0)
 	if post("s2"); strings.Join(r.seen()[1:], " ") != "OLD-ACCESS:s2" {
 		t.Errorf("no reserve involved: the request goes upstream as before, upstream saw %v", r.seen())
@@ -680,7 +705,7 @@ func TestSessionRefreshesNothingWithoutTheKeychain(t *testing.T) {
 // bench: a rejected token says nothing about the account's quota.
 func TestSessionRejectedParkedTokenMovesOnce(t *testing.T) {
 	r := sessionProxy(t)
-	r.rejected = []string{"B-ACCESS", "C-ACCESS"}
+	r.set(func(r *sessionRig) { r.rejected = []string{"B-ACCESS", "C-ACCESS"} })
 	if err := savePrefs(prefs{Order: []string{"uuid-b", "uuid-c", "uuid-a"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -693,7 +718,7 @@ func TestSessionRejectedParkedTokenMovesOnce(t *testing.T) {
 	if st := readFleet(); len(st.Bench) != 0 {
 		t.Errorf("a rejected token benched %v", st.Bench)
 	}
-	r.rejected = []string{"B-ACCESS"}
+	r.set(func(r *sessionRig) { r.rejected = []string{"B-ACCESS"} })
 	if status := postSession(t, r.base, "s2"); status != 200 {
 		t.Errorf("s2: status %d", status)
 	}
@@ -760,5 +785,29 @@ func TestSessionIDIsChecked(t *testing.T) {
 	}
 	if n := r.book.counts(time.Now().Add(-time.Minute)); n["uuid-b"] != 1 || len(n) != 1 {
 		t.Errorf("only the well-formed id may be kept: %v", n)
+	}
+}
+
+// A limit on an account that left parked and has become the login since: the login is switched, as
+// for any limit on the login, not just the account benched. (Review round 1.)
+func TestSessionLimitOnAnAccountThatBecameTheLogin(t *testing.T) {
+	r := sessionProxy(t)
+	if err := savePrefs(prefs{Order: []string{"uuid-b", "uuid-c"}}); err != nil {
+		t.Fatal(err)
+	}
+	postSession(t, r.base, "s0") // b, and the proxy holds a as the login
+	staleCaches(t)
+	r.set(func(r *sessionRig) { r.refused = []string{"B-ACCESS"} })
+	unlock := lockVault()
+	v, _ := loadVault()
+	if err := switchTo(v, "uuid-b"); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	if status := postSession(t, r.base, "s1"); status != 200 {
+		t.Errorf("status %d", status)
+	}
+	if r.moves() != 1 || keychainToken(t) != "C-ACCESS" {
+		t.Errorf("the login must move off b: moves %d, keychain %s", r.moves(), keychainToken(t))
 	}
 }

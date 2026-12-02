@@ -175,7 +175,9 @@ moves every session at once and each loses its prompt cache.
    against a fresh view; still torn after two rereads, the token decides.
 5. The keychain login is switched by a limit only when the refused account is the active one
    (`moveOn`, as today: sessions off the proxy and requests without a session id depend on it). A
-   limit on any other account benches it and re-assigns.
+   limit on any other account benches it and re-assigns. Whether the refused account is the login
+   is decided when the limit comes back, under `vault.lock` (`loginNow`), not when the request left:
+   it may have become the login meanwhile (review round 1).
 6. Assignments survive a restart in `stateDir()/sessions.json`, written when an assignment changes
    and when a session's "last seen" has moved `sessionSeenWrite = 10 * time.Minute` past what was
    written, never on every request; entries not seen for 24 h are dropped. After a restart the
