@@ -7,6 +7,11 @@
 groups:
   - name: vibemon
     rules:
+      # The job name is your scrape configuration's.
+      - alert: VibemonDown
+        expr: up{job="vibemon"} == 0
+        for: 5m
+
       # Renew it: capture --stdin, add-token, add-key, codex add --auth-stdin. Any dead credential:
       # a login, or a login, setup-token or key upstream rejected.
       - alert: VibemonCredentialDead
@@ -18,7 +23,8 @@ groups:
         for: 5m
 
       # A harness without any account has no series for the rule above. One rule per harness the
-      # server serves: delete the codex one for a server without a codex endpoint.
+      # server serves: delete the codex one for a server without a codex endpoint. It also fires
+      # while the target is down (no series at all); VibemonDown says which.
       - alert: VibemonNoAccount
         expr: absent(vibemon_account_usable{harness="claude"})
         for: 5m
@@ -36,10 +42,11 @@ groups:
       - alert: VibemonHoloConfigError
         expr: increase(vibemon_holo_calls_total{outcome="refused"}[15m]) > 0
 
-      # Totals are waiting and holo acknowledged no usage call for an hour. Before holo's release 2b
-      # the usage 404 counts as acknowledged, so nothing waits and this stays quiet.
+      # Totals are waiting and holo answered no usage call for an hour. A refused call counts as an
+      # answer here: before holo's release 2b the usage 404 is refused and acknowledged, and a
+      # configuration error has VibemonHoloConfigError. What is left is holo unreachable.
       - alert: VibemonUsageUnreported
-        expr: vibemon_usage_unreported_runs > 0 unless on() increase(vibemon_holo_calls_total{call="usage",outcome="ok"}[1h]) > 0
+        expr: vibemon_usage_unreported_runs > 0 unless on() increase(vibemon_holo_calls_total{call="usage",outcome=~"ok|refused"}[1h]) > 0
         for: 15m
 
       # A model the price table lacks: its costs are upper bounds. Update pricesFile. Fires for an

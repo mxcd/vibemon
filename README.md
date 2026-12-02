@@ -354,15 +354,17 @@ three; lower `drainSeconds` for a shorter gap at the cost of cutting long stream
 
 Alert rules: [`deploy/prometheus/rules.yml`](deploy/prometheus/rules.yml), tested by
 `rules_test.yml` with promtool (`just rules-test`, needs Docker).
+- **`VibemonDown`:** the scrape target is down for 5 minutes (`up{job="vibemon"}`; the job name is
+  your scrape configuration's).
 - **`VibemonCredentialDead`:** `needs_login`, any dead credential.
 - **`VibemonNoUsableAccount`:** no account of a harness usable for any model for 5 minutes.
 - **`VibemonNoAccount`:** a harness without accounts at all. There is one rule per harness; delete
-  the codex one on a server without a codex endpoint.
+  the codex one on a server without a codex endpoint. It fires too while the target is down.
 - **`VibemonHoloGrantsStale`:** the grants age is above 120 s.
 - **`VibemonHoloConfigError`:** `refused` calls (before holo's release 2b the usage 404s count here
   too).
-- **`VibemonUsageUnreported`:** totals are waiting and holo acknowledged no usage call for an hour,
-  for 15 minutes.
+- **`VibemonUsageUnreported`:** totals are waiting and holo answered no usage call (`ok` or
+  `refused`) for an hour, for 15 minutes: holo unreachable.
 - **`VibemonUnpricedModel`:** the unpriced tokens grew in the last hour, or their series appeared.
 - **`VibemonStateReset`:** `vibemon_state_reset_total > 0`, until the next restart.
 

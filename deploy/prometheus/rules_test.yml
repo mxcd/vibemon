@@ -13,6 +13,28 @@ tests:
       - eval_time: 150m
         alertname: VibemonUsageUnreported
         exp_alerts: []
+  # Before holo's release 2b: steady traffic, the usage calls answer 404 (refused, acknowledged),
+  # a few runs wait between two pushes: quiet.
+  - interval: 1m
+    input_series:
+      - series: vibemon_usage_unreported_runs
+        values: '2x180'
+      - series: 'vibemon_holo_calls_total{call="usage",outcome="refused"}'
+        values: '0+1x180'
+    alert_rule_test:
+      - eval_time: 150m
+        alertname: VibemonUsageUnreported
+        exp_alerts: []
+  # The target down: VibemonDown, and the per-harness absence rules with it.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="vibemon",instance="vibemon:6663"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: VibemonDown
+        exp_alerts:
+          - exp_labels: {job: vibemon, instance: "vibemon:6663"}
   # holo refuses usage for good, a constant backlog: fires.
   - interval: 1m
     input_series:
