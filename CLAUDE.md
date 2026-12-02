@@ -145,6 +145,9 @@ ChatGPT logins are a second account kind and share none of the Claude machinery.
 
 ## Layout
 
+The account engine is one package, `internal/core` (every file in the table below sits there;
+splitting it would rewrite the credential rules above). `cmd/vibemon/main.go` is the entry.
+
 | File | Holds |
 |---|---|
 | `secrets.go` | `secretStore`, and `fileSecrets`, the Linux store: atomic, mode-keeping, verified writes |
@@ -171,7 +174,7 @@ ChatGPT logins are a second account kind and share none of the Claude machinery.
 | `codexproxy.go` | the Codex auth proxy on `127.0.0.1:6662`: codex's model traffic leaves with a pooled ChatGPT account (exec's Codex order, sticky while requests keep coming; only after `codexIdleRepick` with nothing in flight does the next request pick by pace, so a conversation is never moved for balance), a limit benches and sends the request again on the next account, a reserve is never the last resort, WebSockets get 426 |
 | `limits.go` | limit message classifier and reset-time parser |
 | `icon.go` | macOS only: the CRT tray glyph, drawn in code |
-| `main.go` | CLI subcommands and the app entrypoint |
+| `cli.go` | CLI subcommands and the app entrypoint (`Main`, called by `cmd/vibemon`) |
 | `frontend/index.html` | the whole panel: markup, CSS and JS in one file |
 | `frontend/settings.html` | the settings window: tokens, default order, per-project account lists |
 | `web/index.html` | the dashboard template (`page`, `view` and one template per section and fragment), CSS and the page's script included; `web/htmx.min.js` is vendored |

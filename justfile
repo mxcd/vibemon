@@ -12,15 +12,16 @@ default:
     @just --list
 
 build:
-    go build -ldflags "-X main.version={{version}}" -o {{bin}} .
+    go build -ldflags "-X github.com/mxcd/vibemon/internal/core.version={{version}}" -o {{bin}} ./cmd/vibemon
 
 test:
     go test ./...
 
 # gofmt lists the files it would change; a listed file or a parse error (a darwin-only file is not
-# compiled on Linux) fails the check. *.go: every Go file sits at the root, and . would walk dot dirs.
+# compiled on Linux) fails the check. cmd and internal hold every Go file; . would walk web/'s
+# node_modules.
 check: test
-    out=$(gofmt -l *.go) && [ -z "$out" ] || { printf '%s\n' "$out"; false; }
+    out=$(gofmt -l cmd internal) && [ -z "$out" ] || { printf '%s\n' "$out"; false; }
     go vet ./...
 
 run: build
@@ -36,7 +37,7 @@ icon:
     #!/usr/bin/env bash
     set -euo pipefail
     out=$(mktemp -d)/vibemon-icon.png
-    VIBEMON_ICON_OUT="$out" go test -run TestCRTIconPreview . >/dev/null
+    VIBEMON_ICON_OUT="$out" go test -run TestCRTIconPreview ./internal/core >/dev/null
     sips -z 264 264 "$out" --out "${out%.png}-8x.png" >/dev/null
     open "${out%.png}-8x.png"
 
@@ -47,8 +48,8 @@ web-preview:
     #!/usr/bin/env bash
     set -euo pipefail
     dir=$(mktemp -d)
-    cp web/htmx.min.js "$dir/"
-    VIBEMON_WEB_OUT="$dir/index.html" go test -run '^TestWebPreview$' . >/dev/null
+    cp internal/core/web/htmx.min.js "$dir/"
+    VIBEMON_WEB_OUT="$dir/index.html" go test -run '^TestWebPreview$' ./internal/core >/dev/null
     open "$dir/index.html"
 
 # Drive the dashboard in a headless browser against the seeded fixture (TestWebE2EServer: a random
@@ -61,7 +62,7 @@ web-e2e shots="":
     command -v bun >/dev/null || { echo "web-e2e: bun is not on PATH" >&2; exit 1; }
     [ -f "$pw/index.js" ] || { echo "web-e2e: no Playwright at $pw; point PLAYWRIGHT_DIR at a node_modules/playwright directory" >&2; exit 1; }
     dir=$(mktemp -d)
-    go test -c -o "$dir/vibemon.test" .
+    go test -c -o "$dir/vibemon.test" ./internal/core
     VIBEMON_E2E_ADDR_FILE="$dir/addr" "$dir/vibemon.test" -test.run '^TestWebE2EServer$' -test.v >"$dir/server.log" 2>&1 &
     pid=$!
     trap 'kill $pid 2>/dev/null || true; rm -rf "$dir"' EXIT
