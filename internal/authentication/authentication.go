@@ -34,6 +34,9 @@ type Options struct {
 	APIKeyService  *service.APIKeyService
 	HTTPClient     *http.Client
 	Observer       auth.Observer
+	// Sessions is where the sessions live: govengers/auth's PostgreSQL backend on PostgreSQL; nil keeps
+	// them in memory (SQLite: one process, a restart asks for a new login).
+	Sessions session.Backend
 }
 
 // Authentication authenticates the dashboard's and the API's requests and sockets.
@@ -46,15 +49,18 @@ type Authentication struct {
 }
 
 // New runs the IdP's discovery (it fails when the IdP cannot be reached) and wires the provider,
-// the session store (in memory: one serve per state directory; a restart asks for a new login),
-// the Guard and the API keys.
+// the session store (Options.Sessions, else in memory), the Guard and the API keys.
 func New(ctx context.Context, options *Options) (*Authentication, error) {
 	if options == nil || options.UserService == nil || options.APIKeyService == nil {
 		return nil, errors.New("authentication: Options.UserService and APIKeyService are required")
 	}
-	backend, err := session.NewMemoryBackend(nil)
-	if err != nil {
-		return nil, err
+	backend := options.Sessions
+	if backend == nil {
+		memory, err := session.NewMemoryBackend(nil)
+		if err != nil {
+			return nil, err
+		}
+		backend = memory
 	}
 	store, err := session.NewStore(&session.StoreOptions{Backend: backend, EncryptionKey: options.EncryptionKey,
 		CookieName: "vibemon_session", InsecureCookie: options.InsecureCookie})

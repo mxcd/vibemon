@@ -17,6 +17,7 @@ import (
 
 	"github.com/govengers/auth"
 	"github.com/govengers/auth/session"
+	"github.com/govengers/auth/session/postgresbackend"
 	"github.com/govengers/config/v2"
 	"github.com/govengers/livewire"
 	wideevent "github.com/govengers/wide-event-logger"
@@ -215,9 +216,14 @@ func wireApplication(ctx context.Context, options *applicationOptions, db *datab
 	if err != nil {
 		return nil, fmt.Errorf("VIBEMON_SESSION_KEY: %w", err)
 	}
+	sessions, err := sessionBackend(ctx, db)
+	if err != nil {
+		return nil, err
+	}
 	identities, err := authentication.New(ctx, &authentication.Options{
 		Issuer: c.OIDCIssuer, ClientID: c.OIDCClientID, ClientSecret: c.OIDCClientSecret, ExternalURL: c.PublicURL,
 		EncryptionKey: key, InsecureCookie: c.InsecureCookie, UserService: services.users, APIKeyService: services.keys,
+		Sessions: sessions,
 	})
 	if err != nil {
 		return nil, err
@@ -237,6 +243,34 @@ func wireApplication(ctx context.Context, options *applicationOptions, db *datab
 	}
 	return &application{database: db, engine: liveEngine, router: router, metrics: metrics, services: services,
 		repositories: repositories, done: make(chan struct{})}, nil
+}
+
+// sessionBackend keeps the dashboard's sessions in PostgreSQL when the database is PostgreSQL, swept
+// of expired rows every ten minutes; nil (in memory) on SQLite (review round 1, finding 27).
+func sessionBackend(ctx context.Context, db *database.Database) (session.Backend, error) {
+	pool := db.PostgresPool()
+	if pool == nil {
+		return nil, nil
+	}
+	backend, err := postgresbackend.New(&postgresbackend.Options{Pool: pool})
+	if err != nil {
+		return nil, err
+	}
+	go func() {
+		sweep := time.NewTicker(10 * time.Minute)
+		defer sweep.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-sweep.C:
+				if _, err := backend.Sweep(ctx); err != nil {
+					log.Printf("vibemon serve: expired sessions not swept: %v", err)
+				}
+			}
+		}
+	}()
+	return backend, nil
 }
 
 func openDatabase(ctx context.Context, databaseURL, sqlitePath string) (*database.Database, error) {

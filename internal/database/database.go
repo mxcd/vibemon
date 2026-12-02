@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/govengers/auth/session/postgresbackend"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
@@ -100,6 +101,9 @@ func (d *Database) Dialect() Dialect { return d.dialect }
 // Feed is the change feed every write reports to, for the livewire engine.
 func (d *Database) Feed() *ChangeFeed { return d.feed }
 
+// PostgresPool is the pgx pool under a PostgreSQL database, for the session backend; nil on SQLite.
+func (d *Database) PostgresPool() *pgxpool.Pool { return d.pool }
+
 // Ping checks the database answers, for readiness.
 func (d *Database) Ping(ctx context.Context) error { return d.db.PingContext(ctx) }
 
@@ -127,7 +131,13 @@ func (d *Database) Migrate(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		options = append(options, goose.WithSessionLocker(locker))
+		options = append(options, goose.WithSessionLocker(locker), goose.WithGoMigrations(
+			// The dashboard's sessions (govengers/auth's PostgreSQL backend), after the SQL files 1 to 3.
+			goose.NewGoMigration(4, &goose.GoFunc{RunTx: func(ctx context.Context, tx *sql.Tx) error {
+				_, err := tx.ExecContext(ctx, postgresbackend.MigrationV1)
+				return err
+			}}, nil),
+		))
 	}
 	provider, err := goose.NewProvider(dialect, d.db, directory, options...)
 	if err != nil {

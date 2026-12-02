@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/mxcd/vibemon/internal/actor"
 	"github.com/mxcd/vibemon/internal/model"
+	"github.com/mxcd/vibemon/internal/testdatabase"
 )
 
 // Regression tests of review round 1: each proof of a BLOCKER or MAJOR finding, turned around.
@@ -221,4 +223,34 @@ func TestAuditSaysWhatHappenedWithNames(t *testing.T) {
 			t.Errorf("%s: %q, want %q", action, said[action], want)
 		}
 	}
+}
+
+// Finding 27: on PostgreSQL a session outlives the process: a second application on the same
+// database knows the cookie the first one issued.
+func TestSessionsOutliveARestartOnPostgres(t *testing.T) {
+	databaseURL := testdatabase.PostgresURL(t)
+	first := startTestApplication(t, databaseURL)
+	ada := first.signIn(t, "ada")
+	second := startTestApplication(t, databaseURL)
+	request, _ := http.NewRequest(http.MethodGet, second.server.URL+"/api/v1/me", nil)
+	for _, cookie := range ada.client.Jar.Cookies(mustURL(t, first.server.URL)) {
+		request.AddCookie(cookie)
+	}
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("the session after a restart: %d", response.StatusCode)
+	}
+}
+
+func mustURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return parsed
 }
