@@ -18,6 +18,7 @@
     --warning: #d97706;
     --critical: #dc2626;
     --active: #eef6ff;
+    --focus: #2563eb;
     --shadow: 0 1px 2px rgba(0,0,0,.05);
   }
   @media (prefers-color-scheme: dark) {
@@ -32,6 +33,7 @@
       --warning: #fbbf24;
       --critical: #f87171;
       --active: #1b2633;
+      --focus: #60a5fa;
       --shadow: none;
     }
   }
@@ -42,13 +44,23 @@
     font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
     padding: 20px 28px 48px;
     -webkit-font-smoothing: antialiased;
+    font-variant-numeric: tabular-nums;
   }
   .num { font-variant-numeric: tabular-nums; }
+  .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 13px; }
+  :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 4px; }
 
-  header { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-bottom: 18px; }
+  header { display: flex; align-items: center; gap: 8px 16px; flex-wrap: wrap; margin-bottom: 16px; }
   header h1 { font-size: 20px; font-weight: 650; letter-spacing: -.01em; }
   header .stamp { color: var(--muted); font-size: 13px; }
   header .tools { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+
+  .conn { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); min-width: 92px; }
+  .conn i { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+  .conn[data-state=live] i { background: var(--ok); }
+  .conn[data-state=reconnecting] i { background: var(--warning); }
+  .conn[data-state=offline] { color: var(--critical); }
+  .conn[data-state=offline] i { background: var(--critical); }
 
   button, summary {
     background: var(--surface); border: 1px solid var(--border); color: var(--text);
@@ -58,36 +70,49 @@
   }
   summary::-webkit-details-marker { display: none; }
   button:hover, summary:hover, details[open] summary { border-color: var(--muted); }
-  .htmx-request button { opacity: .5; }
+  button.htmx-request { opacity: .5; cursor: progress; }
 
   details { position: relative; }
   details .menu {
-    position: absolute; right: 0; top: calc(100% + 6px); z-index: 2; min-width: 190px;
+    position: absolute; right: 0; top: calc(100% + 6px); z-index: 3; min-width: 190px;
     background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 8px 6px;
     box-shadow: 0 8px 24px rgba(0,0,0,.14);
   }
   .menu label { display: flex; gap: 10px; align-items: center; padding: 5px 8px; border-radius: 4px; cursor: pointer; white-space: nowrap; font-size: 14px; }
   .menu label:hover { background: var(--bg); }
   .menu input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--ok); }
-  .menu hr { border: 0; border-top: 1px solid var(--border); margin: 6px 0; }
-  .menu select { background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 4px; font: inherit; padding: 3px 6px; margin-left: auto; }
 
-  .notice { color: var(--warning); font-weight: 500; padding: 0 0 12px; }
+  .notice { color: var(--warning); font-weight: 500; margin-bottom: 16px; }
+
+  section + section { margin-top: 32px; }
+  .head { display: flex; align-items: center; justify-content: space-between; gap: 8px 16px; flex-wrap: wrap; margin-bottom: 12px; }
+  h2 { font-size: 12px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+  .head h2 { margin: 0; }
+  section > h2 { margin-bottom: 12px; }
+  .head .note { font-size: 13px; color: var(--muted); }
 
   .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow); overflow: hidden; }
+  .scroll { overflow-x: auto; }
   table { border-collapse: collapse; width: 100%; }
   th, td { text-align: left; padding: 12px 16px; border-bottom: 1px solid var(--border); vertical-align: middle; white-space: nowrap; }
   tr:last-child td { border-bottom: 0; }
   th { font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); background: var(--bg); }
   tr.group td { font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); padding: 8px 16px; background: var(--bg); }
+  tr.group td .count { text-transform: none; letter-spacing: 0; font-weight: 500; margin-left: 8px; }
+  tr.group td .who { text-transform: none; letter-spacing: 0; font-size: 13px; color: var(--text); }
   tr.active td { background: var(--active); }
   td.email { font-weight: 600; }
-  td.email .rank { color: var(--muted); font-weight: 400; margin-right: 8px; font-variant-numeric: tabular-nums; }
+  /* The account stays in view while a narrow screen scrolls the table sideways. */
+  th.sticky, td.email { position: sticky; left: 0; z-index: 1; }
+  td.email { background: var(--surface); }
+  tr.active td.email { background: var(--active); }
+  td.email .rank { color: var(--muted); font-weight: 400; margin-right: 8px; }
   td.email .tag { display: inline-block; margin-left: 8px; font-size: 11px; font-weight: 600; color: var(--ok); border: 1px solid currentColor; border-radius: 999px; padding: 0 7px; vertical-align: 1px; }
   td.dim, .dim { color: var(--muted); }
-  td.gauge { min-width: 170px; }
+  td.gauge { min-width: 190px; }
   .gauge .pct { font-size: 20px; font-weight: 650; line-height: 1.1; }
   .gauge .reset { font-size: 12px; color: var(--muted); margin-left: 6px; }
+  time[data-until] { display: inline-block; min-width: 5.5ch; }
   .bar { display: block; position: relative; height: 6px; margin-top: 6px; background: var(--track); border-radius: 3px; overflow: hidden; }
   .bar i { display: block; height: 100%; background: var(--ok); border-radius: 3px; }
   .bar b.keep { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--text); opacity: .6; }
@@ -95,32 +120,77 @@
   .critical .pct { color: var(--critical); } .critical .bar i { background: var(--critical); }
   .model { display: flex; flex-direction: column; gap: 2px; }
   .badge { display: inline-block; font-size: 12px; font-weight: 600; color: var(--warning); border: 1px solid currentColor; border-radius: 999px; padding: 1px 8px; }
-  .empty { padding: 48px 0; color: var(--muted); text-align: center; }
+  .empty { padding: 32px 16px; color: var(--muted); text-align: center; }
 
-  h2 { font-size: 13px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); margin: 32px 0 12px; }
+  /* sessions */
+  .sessions td { padding: 8px 16px; }
+  .sessions th:nth-child(1) { width: 340px; }
+  .sessions th:nth-child(2) { width: 160px; }
+  .sessions .state { display: inline-flex; align-items: center; gap: 8px; }
+  .sessions .state i { width: 7px; height: 7px; border-radius: 50%; background: var(--border); flex: none; }
+  .sessions .flying i { background: var(--ok); animation: pulse 1.2s ease-in-out infinite; }
+  .sessions .flight { font-size: 11px; font-weight: 600; color: var(--ok); border: 1px solid currentColor; border-radius: 999px; padding: 0 7px; }
+  @keyframes pulse { 50% { opacity: .25; } }
+  .sessions .status { font-weight: 600; }
+  .ok { color: var(--ok); } .status.warning { color: var(--warning); } .status.critical { color: var(--critical); }
+  .sessions time[data-ago] { display: inline-block; min-width: 9ch; }
+
+  /* charts */
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); box-shadow: var(--shadow); overflow: hidden; }
+  .seg button { border: 0; border-radius: 0; box-shadow: none; padding: 5px 11px; color: var(--muted); background: transparent; }
+  .seg button + button { border-left: 1px solid var(--border); }
+  .seg button:hover { color: var(--text); background: var(--bg); }
+  .seg button[aria-pressed=true] { color: var(--text); background: var(--bg); font-weight: 650; }
+  .seg button:focus-visible { outline-offset: -2px; }
+  .rows { transition: opacity .15s; }
+  .pending .rows { opacity: .55; }
   .row { display: grid; grid-template-columns: 160px 1fr; gap: 16px; align-items: start; margin-bottom: 14px; }
   .row .who { font-weight: 600; padding-top: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   /* auto-fill, not auto-fit: an account with one chart keeps the column width of the others. */
   .row .charts { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
-  .chart { padding: 12px 14px 8px; }
-  .chart .top { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px; }
+  .chart { position: relative; padding: 12px 14px 8px; }
+  .chart .top { display: flex; align-items: baseline; gap: 8px; margin-bottom: 6px; }
   .chart .top b { font-weight: 600; }
-  .chart .pct { font-size: 20px; font-weight: 650; }
+  .chart .top .pace { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .chart .top .pace.ahead { color: var(--warning); }
+  .chart .top .pace.critical { color: var(--critical); }
+  .chart .pct { font-size: 20px; font-weight: 650; margin-left: auto; }
   .warning .top .pct { color: var(--warning); }
   .critical .top .pct { color: var(--critical); }
-  svg { width: 100%; height: auto; display: block; overflow: visible; }
+  svg { width: 100%; height: auto; display: block; overflow: visible; touch-action: pan-y; }
   svg .grid { stroke: var(--border); stroke-width: 1; }
-  svg .warn { stroke: var(--warning); stroke-width: 1; stroke-dasharray: 4 4; opacity: .7; }
-  svg .crit { stroke: var(--critical); stroke-width: 1; stroke-dasharray: 4 4; opacity: .7; }
+  svg .warn { stroke: var(--warning); stroke-width: 1; stroke-dasharray: 4 4; opacity: .5; }
+  svg .crit { stroke: var(--critical); stroke-width: 1; stroke-dasharray: 4 4; opacity: .5; }
+  svg .kept { fill: var(--muted); opacity: .1; }
+  svg .budget { stroke: var(--muted); stroke-width: 1; }
+  svg .sched { stroke: var(--text); stroke-width: 1; stroke-dasharray: 2 3; opacity: .45; }
   svg polyline { fill: none; stroke: var(--ok); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
-  svg circle { fill: var(--ok); }
-  .warning svg polyline { stroke: var(--warning); } .warning svg circle { fill: var(--warning); }
-  .critical svg polyline { stroke: var(--critical); } .critical svg circle { fill: var(--critical); }
-  svg text { fill: var(--muted); font: 10px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  svg .end { fill: var(--ok); }
+  svg .cursor { stroke: var(--muted); stroke-width: 1; }
+  svg .cursor-dot { fill: var(--surface); stroke: var(--text); stroke-width: 1.5; }
+  .warning svg polyline { stroke: var(--warning); } .warning svg .end { fill: var(--warning); }
+  .critical svg polyline { stroke: var(--critical); } .critical svg .end { fill: var(--critical); }
+  svg text { fill: var(--muted); font: 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  svg text.keep { font-weight: 600; }
+  .tip {
+    position: absolute; z-index: 2; pointer-events: none; transform: translate(-50%, -100%);
+    background: var(--text); color: var(--surface); font-size: 12px; font-weight: 500; white-space: nowrap;
+    padding: 3px 8px; border-radius: 5px;
+  }
+  .tip[hidden] { display: none; }
+
   @media (max-width: 700px) {
     body { padding: 14px; }
+    th, td { padding: 10px 12px; }
+    td.gauge { min-width: 150px; }
+    .sessions th:nth-child(1), .sessions th:nth-child(2) { width: auto; }
     .row { grid-template-columns: 1fr; gap: 6px; }
     .row .who { padding-top: 0; }
+    .row .charts { grid-template-columns: 1fr; }
+    header .tools { margin-left: 0; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
   }
 </style>
 </head>
@@ -128,9 +198,10 @@
   <header>
     <h1>vibemon</h1>
     {{template "stamp" .}}
+    <span id="conn" class="conn" data-state="connecting" role="status" aria-live="polite"><i></i><span class="label">connecting</span></span>
     <div class="tools">
-      <button hx-post="/refresh" hx-target="#main">Refresh</button>
-      <form hx-post="/view" hx-target="#main" hx-trigger="change" style="display:contents">
+      <button hx-post="/refresh" hx-swap="none" hx-disabled-elt="this" title="poll every account now">Refresh</button>
+      <form hx-post="/view" hx-trigger="change" hx-swap="none" style="display:contents">
         <details>
           <summary>Columns</summary>
           <div class="menu">
@@ -143,50 +214,220 @@
           <div class="menu">
             {{range .ChartGauges}}<label><input type="checkbox" name="chart" value="{{.ID}}"{{if index $.Charted .ID}} checked{{end}}> {{if eq .ID "model"}}{{$.ModelName}}{{else}}{{.Name}}{{end}}</label>
             {{end}}
-            <hr>
-            <label>Range <select name="range">{{range .Ranges}}<option value="{{.ID}}"{{if eq .ID $.Range}} selected{{end}}>{{.ID}}</option>{{end}}</select></label>
           </div>
         </details>
       </form>
     </div>
   </header>
 
-  <main id="main" hx-get="/view" hx-trigger="every 60s">{{template "view" .}}</main>
+  <main id="main">{{template "view" .}}</main>
   <script>
-    // The monitor pushes a wakeup after every poll; the minute timer above is the fallback.
-    new EventSource('/events').addEventListener('state', () => htmx.ajax('GET', '/view', '#main'));
+  (() => {
+    'use strict';
+    // German formats, the rules of localTime in web.go: the clock today, the date with it otherwise.
+    const pad = n => String(n).padStart(2, '0');
+    function fmtTime(ms) {
+      const d = new Date(ms), now = new Date();
+      const clock = pad(d.getHours()) + ':' + pad(d.getMinutes());
+      if (d.toDateString() === now.toDateString()) return clock;
+      return pad(d.getDate()) + '.' + pad(d.getMonth() + 1) + '.' + d.getFullYear() + ' ' + clock;
+    }
+    // until in main.go and ago in web.go, so a push and a tick read the same.
+    function untilText(ms) {
+      const d = ms - Date.now();
+      if (d < 0) return 'now';
+      const m = Math.floor(d / 60000), h = Math.floor(m / 60);
+      if (h < 1) return m + 'm';
+      if (h < 24) return h + 'h' + pad(m % 60) + 'm';
+      return Math.floor(h / 24) + 'd' + pad(h % 24) + 'h';
+    }
+    function agoText(ms) {
+      const s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+      if (s < 60) return s + ' s ago';
+      if (s < 3600) return Math.floor(s / 60) + ' min ago';
+      return Math.floor(s / 3600) + ' h ago';
+    }
+
+    const conn = document.getElementById('conn');
+    let live = false, delay = 1000, retryAt = 0;
+    function setConn(state, text) {
+      conn.dataset.state = state;
+      conn.querySelector('.label').textContent = text;
+    }
+    function tick() {
+      for (const el of document.querySelectorAll('time[data-until]')) {
+        const t = untilText(+el.dataset.until);
+        if (el.textContent !== t) el.textContent = t;
+      }
+      for (const el of document.querySelectorAll('time[data-ago]')) {
+        const t = agoText(+el.dataset.ago);
+        if (el.textContent !== t) el.textContent = t;
+      }
+      if (!live && conn.dataset.state === 'offline') {
+        setConn('offline', 'offline, retry in ' + Math.max(0, Math.ceil((retryAt - Date.now()) / 1000)) + ' s');
+      }
+    }
+    setInterval(tick, 1000);
+
+    // A swap event is the new HTML of elements already on the page, each replaced by id. Focus inside
+    // a replaced element moves to its namesake, and a chart under the pointer shows its value again.
+    function apply(html) {
+      const tpl = document.createElement('template');
+      tpl.innerHTML = html;
+      for (const el of Array.from(tpl.content.children)) {
+        const old = el.id && document.getElementById(el.id);
+        if (!old) continue;
+        const focused = old.contains(document.activeElement) ? document.activeElement.id : '';
+        old.replaceWith(el);
+        htmx.process(el);
+        if (focused) document.getElementById(focused)?.focus({ preventScroll: true });
+      }
+      tick();
+      if (hover) show(hover.id, hover.x);
+    }
+
+    function connect() {
+      const es = new EventSource('/events');
+      es.addEventListener('open', () => { live = true; delay = 1000; setConn('live', 'live'); });
+      es.addEventListener('swap', e => apply(e.data));
+      es.addEventListener('error', () => {
+        es.close();
+        live = false;
+        retryAt = Date.now() + delay;
+        if (delay >= 8000) setConn('offline', 'offline'); else setConn('reconnecting', 'reconnecting');
+        tick();
+        setTimeout(connect, delay);
+        delay = Math.min(delay * 2, 30000);
+      });
+    }
+    connect();
+
+    // Every POST answers 204 and the stream brings the change; without a stream, fetch it.
+    document.body.addEventListener('htmx:afterRequest', e => {
+      if (!live && e.detail.successful && e.detail.requestConfig.verb === 'post') {
+        htmx.ajax('GET', '/view', { target: '#main', swap: 'innerHTML' });
+      }
+    });
+
+    document.addEventListener('click', e => {
+      for (const d of document.querySelectorAll('details[open]')) if (!d.contains(e.target)) d.open = false;
+      const b = e.target.closest('.seg button');
+      if (b) {
+        for (const o of b.parentElement.children) o.setAttribute('aria-pressed', String(o === b));
+        document.getElementById('charts').classList.add('pending');
+      }
+    });
+    document.addEventListener('keydown', e => {
+      if (e.key !== 'Escape') return;
+      for (const d of document.querySelectorAll('details[open]')) { d.open = false; d.querySelector('summary').focus(); }
+    });
+
+    // The value under the pointer: the nearest drawn sample, read back through the plot's geometry.
+    let hover = null;
+    const tip = document.createElement('div');
+    tip.className = 'tip';
+    tip.hidden = true;
+    const svgNS = 'http://www.w3.org/2000/svg';
+    function show(id, clientX) {
+      const card = document.getElementById(id), svg = card?.querySelector('svg[data-plot]');
+      if (!svg) return hide();
+      const [x0, x1, y0, y1] = svg.dataset.plot.split(' ').map(Number);
+      const box = svg.getBoundingClientRect(), scale = box.width / 320;
+      const vx = (clientX - box.left) / scale;
+      let best = null;
+      for (const line of svg.querySelectorAll('polyline')) {
+        for (const pair of line.getAttribute('points').split(' ')) {
+          const [x, y] = pair.split(',').map(Number);
+          if (!best || Math.abs(x - vx) < Math.abs(best[0] - vx)) best = [x, y];
+        }
+      }
+      if (!best) return hide();
+      const since = +svg.dataset.since, asof = +svg.dataset.asof;
+      const at = since + (best[0] - x0) / (x1 - x0) * (asof - since);
+      const pct = (y1 - best[1]) / (y1 - y0) * 100;
+      let cursor = svg.querySelector('.cursor'), dot = svg.querySelector('.cursor-dot');
+      if (!cursor) {
+        cursor = document.createElementNS(svgNS, 'line');
+        cursor.setAttribute('class', 'cursor');
+        dot = document.createElementNS(svgNS, 'circle');
+        dot.setAttribute('class', 'cursor-dot');
+        dot.setAttribute('r', '3.5');
+        svg.append(cursor, dot);
+      }
+      cursor.setAttribute('x1', best[0]); cursor.setAttribute('x2', best[0]);
+      cursor.setAttribute('y1', y0); cursor.setAttribute('y2', y1);
+      dot.setAttribute('cx', best[0]); dot.setAttribute('cy', best[1]);
+      tip.textContent = Math.round(pct) + '% · ' + fmtTime(at);
+      const cardBox = card.getBoundingClientRect();
+      tip.style.left = (box.left - cardBox.left + best[0] * scale) + 'px';
+      tip.style.top = (box.top - cardBox.top + best[1] * scale - 8) + 'px';
+      if (tip.parentElement !== card) card.append(tip);
+      tip.hidden = false;
+      hover = { id, x: clientX };
+    }
+    function hide() {
+      hover = null;
+      tip.hidden = true;
+      for (const el of document.querySelectorAll('svg .cursor, svg .cursor-dot')) el.remove();
+    }
+    function track(e) {
+      const svg = e.target.closest?.('.chart svg');
+      if (svg) show(svg.closest('.chart').id, e.clientX);
+      else if (hover) hide();
+    }
+    document.addEventListener('pointermove', track);
+    document.addEventListener('pointerdown', track);
+    document.documentElement.addEventListener('pointerleave', () => { if (hover) hide(); });
+  })();
   </script>
 </body>
 </html>{{end}}
 
 {{define "stamp"}}<span id="stamp" class="stamp num"{{if .OOB}} hx-swap-oob="true"{{end}}>{{if .State.UpdatedAt.IsZero}}waiting for the first poll{{else}}polled {{stamp .State.UpdatedAt}}{{end}}</span>{{end}}
 
+{{define "notice"}}<div id="notice" class="notice" role="status"{{if not .State.Notice}} hidden{{end}}>{{.State.Notice}}</div>{{end}}
+
 {{define "view"}}
-{{with .State.Notice}}<div class="notice">{{.}}</div>{{end}}
-{{if not .State.Accounts}}<div class="card"><div class="empty">No accounts stored yet. Log in with Claude Code, then Capture from the menu bar.</div></div>{{else}}
-<div class="card">
+{{template "notice" .}}
+{{template "accounts" .}}
+{{template "sessions" .}}
+{{template "charts" .}}
+{{end}}
+
+{{define "accounts"}}<section id="accounts" aria-labelledby="accounts-title">
+<h2 id="accounts-title">Accounts</h2>
+{{if not .State.Accounts}}<div class="card"><div class="empty">{{if .State.UpdatedAt.IsZero}}Waiting for the first poll.{{else}}No accounts stored yet. Log in with Claude Code, then Capture from the menu bar.{{end}}</div></div>{{else}}
+<div class="card scroll">
 <table>
-  <thead><tr>{{range .Columns}}{{if index $.Shown .ID}}<th>{{if eq .ID "model"}}{{$.ModelName}}{{else}}{{.Name}}{{end}}</th>{{end}}{{end}}</tr></thead>
+  <thead><tr>{{range .Columns}}{{if index $.Shown .ID}}<th{{if eq .ID "email"}} class="sticky"{{end}}>{{if eq .ID "model"}}{{$.ModelName}}{{else}}{{.Name}}{{end}}</th>{{end}}{{end}}</tr></thead>
   <tbody>
   {{$kind := ""}}
-  {{range .State.Accounts}}{{$a := .}}{{$u := .Usage}}
+  {{range .State.Accounts}}
   {{if ne .Kind $kind}}{{$kind = .Kind}}<tr class="group"><td colspan="{{colspan $.Shown}}">{{if eq .Kind "codex"}}Codex · ChatGPT{{else}}Claude{{end}}</td></tr>{{end}}
-  <tr class="{{if .Active}}active{{end}}">
-    {{range $.Columns}}{{if index $.Shown .ID}}
+  {{template "row" (rowOf $ .)}}
+  {{end}}
+  </tbody>
+</table>
+</div>
+{{end}}
+</section>{{end}}
+
+{{define "row"}}{{$a := .A}}{{$u := .A.Usage}}{{$p := .P}}<tr id="{{.ID}}" class="{{if $a.Active}}active{{end}}">
+    {{range $p.Columns}}{{if index $p.Shown .ID}}
       {{if eq .ID "email"}}<td class="email">{{if $a.Rank}}<span class="rank" title="place in the order auto-switch and the auth proxy move in">{{$a.Rank}}</span>{{end}}{{$a.Email}}{{if $a.Active}}<span class="tag">active</span>{{end}}</td>
       {{else if eq .ID "plan"}}<td class="dim">{{$a.Plan}}</td>
       {{else if eq .ID "org"}}<td class="dim">{{$a.OrgName}}</td>
       {{else if eq .ID "status"}}<td>
-        {{- if $a.NeedsReauth}}<span class="badge">needs login</span>
-        {{- else if $a.BenchedUntil}}<span class="badge" title="{{$a.BenchReason}}">benched {{until $a.BenchedUntil}}</span>
+        {{- if $a.NeedsReauth}}<span class="badge" title="{{if eq $a.Kind "codex"}}vibemon codex add {{$a.Email}}{{else}}log in with Claude Code as this account, then Capture{{end}}">needs login</span>
+        {{- else if $a.BenchedUntil}}<span class="badge" title="{{$a.BenchReason}}">benched <time data-until="{{ms $a.BenchedUntil}}">{{until $a.BenchedUntil}}</time></span>
         {{- else if $a.Active}}active
         {{- else if eq $a.Kind "codex"}}<span class="dim">in pool</span>
         {{- else}}<span class="dim">parked</span>{{end}}</td>
       {{else if eq .ID "session"}}{{template "gaugecell" (and $u (reserved $u.Session $a.Reserve))}}
       {{else if eq .ID "weekly"}}{{template "gaugecell" (and $u (reserved $u.Weekly $a.Reserve))}}
       {{else if eq .ID "model"}}<td class="gauge">
-        {{- if $u}}{{with $u.Scoped}}{{if ne .Label $.ModelName}}<div class="dim">{{.Label}}</div>{{end}}{{template "gaugebody" (reserved . 0)}}{{end}}
-        {{- if $u.Extra}}<div class="model num">{{range $u.Extra}}<span class="{{.Class}}"><span class="dim">{{.Label}}</span> <b class="pct" style="font-size:14px">{{pct .Percent}}</b>{{with .ResetsAt}}<span class="reset">{{until .}}</span>{{end}}</span>{{end}}</div>{{end}}
+        {{- if $u}}{{with $u.Scoped}}{{if ne .Label $p.ModelName}}<div class="dim">{{.Label}}</div>{{end}}<div class="{{.Class}}">{{template "gaugebody" (reserved . $a.Reserve)}}</div>{{end}}
+        {{- if $u.Extra}}<div class="model num">{{range $u.Extra}}<span class="{{.Class}}"><span class="dim">{{.Label}}</span> <b class="pct" style="font-size:14px">{{pct .Percent}}</b>{{with .ResetsAt}}<span class="reset"><time data-until="{{ms .}}">{{until .}}</time></span>{{end}}</span>{{end}}</div>{{end}}
         {{- if and (not $u.Scoped) (not $u.Extra)}}<span class="dim">-</span>{{end}}{{else}}<span class="dim">-</span>{{end}}</td>
       {{else if eq .ID "turns"}}<td class="dim num">{{if $a.Turns}}{{$a.Turns}}{{else}}-{{end}}</td>
       {{else if eq .ID "sessions"}}<td class="dim num" title="sessions on the auth proxy in the last hour">{{if $a.Sessions}}{{$a.Sessions}}{{else}}-{{end}}</td>
@@ -198,42 +439,71 @@
       {{else if eq .ID "error"}}<td>{{with $a.Error}}<span class="badge">{{.}}</span>{{end}}</td>
       {{end}}
     {{end}}{{end}}
-  </tr>
+  </tr>{{end}}
+
+{{define "sessions"}}<section id="sessions" aria-labelledby="sessions-title">
+<div class="head"><h2 id="sessions-title">Sessions</h2><span class="note">{{if .Sessions.FromFile}}from sessions.json: the auth proxy runs in another process, so nothing in flight is known here{{else}}on the auth proxy, last hour{{end}}</span></div>
+{{$s := .Sessions}}
+{{if or $s.Groups $s.Loose $s.Codex}}<div class="card scroll">
+<table class="sessions">
+  <thead><tr><th>Session</th><th>Last answer</th><th>Last seen</th></tr></thead>
+  <tbody>
+  {{range $s.Groups}}
+  <tr class="group"><td colspan="3"><span class="who">{{.Email}}</span><span class="count">{{.Count}}</span></td></tr>
+  {{range .Lines}}{{template "sessionline" .}}{{end}}
   {{end}}
+  {{with $s.Loose}}<tr class="group"><td colspan="3">Without a session id</td></tr>{{template "sessionline" .}}{{end}}
+  {{with $s.Codex}}<tr class="group"><td colspan="3">Codex proxy<span class="count">sticky account</span></td></tr>
+  <tr><td><span class="state{{if .InFlight}} flying{{end}}"><i></i>{{if .Email}}{{.Email}}{{else}}<span class="dim">none picked yet</span>{{end}}{{if .InFlight}}<span class="flight">{{.InFlight}} in flight</span>{{end}}</span></td><td class="dim">-</td><td class="dim">-</td></tr>{{end}}
   </tbody>
 </table>
-</div>
-{{end}}
+</div>{{else}}<div class="card"><div class="empty">{{if .Sessions.FromFile}}No session in sessions.json was seen in the last hour.{{else}}No session on the auth proxy in the last hour.{{end}}</div></div>{{end}}
+</section>{{end}}
 
-{{if .Charts}}
-<h2>Rundown, last {{.Range}}</h2>
+{{define "sessionline"}}<tr>
+    <td><span class="state{{if .InFlight}} flying{{end}}"><i></i>{{if .Short}}<span class="mono">{{.Short}}</span>{{else}}<span class="dim">requests</span>{{end}}{{if .InFlight}}<span class="flight">{{if gt .InFlight 1}}{{.InFlight}} in flight{{else}}in flight{{end}}</span>{{end}}</span></td>
+    <td>{{if .Status}}<span class="status {{.StatusClass}}">{{.Status}}</span>{{else}}<span class="dim">-</span>{{end}}</td>
+    <td class="dim" title="{{stamp .Seen}}"><time data-ago="{{ms .Seen}}">{{ago .Seen}}</time></td>
+  </tr>{{end}}
+
+{{define "charts"}}<section id="charts" aria-labelledby="charts-title" data-range="{{.Range}}"{{if not .Charted}} hidden{{end}}>
+<div class="head">
+  <h2 id="charts-title">Rundown</h2>
+  <div class="seg" role="group" aria-label="Chart range">{{range .Ranges}}<button type="button" id="range-{{.ID}}" name="range" value="{{.ID}}" hx-post="/range" hx-swap="none" aria-pressed="{{if eq .ID $.Range}}true{{else}}false{{end}}">{{.ID}}</button>{{end}}</div>
+</div>
+<div class="rows">
 {{range .Charts}}
 <div class="row">
   <div class="who">{{.Email}}</div>
   <div class="charts">
-  {{range .Charts}}
-  <div class="card chart {{.Class}}">
-    <div class="top"><b>{{if eq .Gauge "Session"}}5h window{{else}}{{.Gauge}}{{end}}</b><span class="pct num">{{pct .Percent}}</span></div>
-    <svg viewBox="0 0 320 100" xmlns="http://www.w3.org/2000/svg">
-      <line class="grid" x1="28" x2="312" y1="86" y2="86"/>
-      <line class="grid" x1="28" x2="312" y1="{{$.Y50}}" y2="{{$.Y50}}"/>
-      <line class="grid" x1="28" x2="312" y1="6" y2="6"/>
-      <line class="warn" x1="28" x2="312" y1="{{$.Y80}}" y2="{{$.Y80}}"/>
-      <line class="crit" x1="28" x2="312" y1="{{$.Y95}}" y2="{{$.Y95}}"/>
-      <text x="23" y="9" text-anchor="end">100</text><text x="23" y="{{$.Y50}}" dy="3" text-anchor="end">50</text><text x="23" y="89" text-anchor="end">0</text>
-      {{range .Ticks}}<line class="grid" x1="{{.X}}" x2="{{.X}}" y1="86" y2="90"/><text x="{{.X}}" y="99" text-anchor="middle">{{.Label}}</text>{{end}}
-      <polyline points="{{.Points}}"/>
-      <circle cx="{{.EndX}}" cy="{{.EndY}}" r="3"/>
-    </svg>
-  </div>
+  {{range .Charts}}{{template "chart" .}}
   {{end}}
   </div>
 </div>
+{{else}}<div class="card"><div class="empty">No usage history in the last {{.Range}}. Samples arrive with every poll.</div></div>
 {{end}}
-{{else if .Charted}}<p class="dim" style="margin-top:24px">No usage history in this range yet. Samples arrive with every poll.</p>{{end}}
-{{end}}
+</div>
+</section>{{end}}
+
+{{define "chart"}}<div id="{{.ID}}" class="card chart {{.Class}}">
+    <div class="top"><b>{{.Title}}</b>{{with .Pace.Label}}<span class="pace {{$.Pace.Class}}" title="1 is on schedule: spent evenly, the window reaches its budget at the reset. Below 1 the account runs ahead (faster than even), above 1 behind (quota would be left over).">{{.}}</span>{{end}}<span class="pct num">{{pct .Percent}}</span></div>
+    <svg viewBox="0 0 320 100" xmlns="http://www.w3.org/2000/svg" data-plot="{{plot}}" data-since="{{.Since}}" data-asof="{{.AsOf}}" role="img" aria-label="{{.Title}} over the range, now {{pct .Percent}}">
+      {{if .Reserve}}<rect class="kept" x="28" y="6" width="284" height="{{.KeptHeight}}"/>{{end}}
+      <line class="grid" x1="28" x2="312" y1="{{y 0}}" y2="{{y 0}}"/>
+      <line class="grid" x1="28" x2="312" y1="{{y 50}}" y2="{{y 50}}"/>
+      <line class="grid" x1="28" x2="312" y1="{{y 100}}" y2="{{y 100}}"/>
+      {{if .Below 80}}<line class="warn" x1="28" x2="312" y1="{{y 80}}" y2="{{y 80}}"/>{{end}}
+      {{if .Below 95}}<line class="crit" x1="28" x2="312" y1="{{y 95}}" y2="{{y 95}}"/>{{end}}
+      <text x="23" y="{{y 100}}" dy="3" text-anchor="end">100</text><text x="23" y="{{y 50}}" dy="3" text-anchor="end">50</text><text x="23" y="{{y 0}}" dy="3" text-anchor="end">0</text>
+      {{if .Reserve}}<line class="budget" x1="28" x2="312" y1="{{.BudgetY}}" y2="{{.BudgetY}}"/><text class="keep" x="309" y="{{.KeepLabelY}}" text-anchor="end">keep {{pct .Reserve}}</text>{{end}}
+      {{with .Schedule}}<line class="sched" x1="{{.X1}}" y1="{{.Y1}}" x2="{{.X2}}" y2="{{.Y2}}"/>{{end}}
+      {{range .Ticks}}<line class="grid" x1="{{.X}}" x2="{{.X}}" y1="86" y2="90"/><text x="{{.X}}" y="99" text-anchor="middle">{{.Label}}</text>{{end}}
+      {{range .Lines}}<polyline points="{{.}}"/>{{end}}
+      <circle class="end" cx="{{.EndX}}" cy="{{.EndY}}" r="3"/>
+    </svg>
+  </div>{{end}}
 
 {{/* gaugecell takes a reservedGauge, or false when the account has no usage at all. */}}
 {{define "gaugecell"}}<td class="gauge {{with .}}{{.Class}}{{end}}">{{if .}}{{template "gaugebody" .}}{{else}}<span class="dim">-</span>{{end}}</td>{{end}}
 
-{{define "gaugebody"}}{{if .Live}}<div class="num"><span class="pct">{{pct .Percent}}</span>{{with .ResetsAt}}<span class="reset">resets in {{until .}}</span>{{end}}</div><span class="bar"><i style="width:{{pct .Percent}}"></i>{{if .Reserve}}<b class="keep" style="left:{{pct .Stop}}" title="{{pct .Reserve}} kept in reserve"></b>{{end}}</span>{{else}}<span class="dim">-</span>{{end}}{{end}}
+{{define "gaugebody"}}{{if .Live}}<div class="num"><span class="pct">{{pct .Percent}}</span>{{with .ResetsAt}}<span class="reset">resets in <time data-until="{{ms .}}">{{until .}}</time></span>{{end}}</div><span class="bar"><i style="width:{{pct .Percent}}"></i>{{if .Reserve}}<b class="keep" style="left:{{pct .Stop}}" title="{{pct .Reserve}} kept in reserve"></b>{{end}}</span>{{else}}<span class="dim">-</span>{{end}}{{end}}

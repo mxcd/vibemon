@@ -1,0 +1,398 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"hash/fnv"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+// The dashboard's rundown charts: one server-rendered SVG per account and limit, with the account's
+// reserve as a budget line and the current window's schedule. A chart is drawn as of the last poll,
+// so it is the same HTML until the next one and the stream sends it only when it changed.
+
+type chartRange struct {
+	ID   string
+	Span time.Duration
+	Step time.Duration // x-axis tick spacing
+}
+
+// The history keeps 14 days (historyKeep), so no range goes further back.
+var ranges = []chartRange{
+	{"1h", time.Hour, 10 * time.Minute},
+	{"6h", 6 * time.Hour, time.Hour},
+	{"12h", 12 * time.Hour, 2 * time.Hour},
+	{"24h", 24 * time.Hour, 4 * time.Hour},
+	{"3d", 3 * 24 * time.Hour, 12 * time.Hour},
+	{"7d", 7 * 24 * time.Hour, 24 * time.Hour},
+	{"14d", 14 * 24 * time.Hour, 48 * time.Hour},
+}
+
+const defaultRange = "24h"
+
+func rangeOf(id string) chartRange {
+	for _, r := range ranges {
+		if r.ID == id {
+			return r
+		}
+	}
+	return rangeOf(defaultRange)
+}
+
+// Plot area inside the SVG viewBox (0 0 320 100); the template draws the labels around it and the
+// page reads it back from data-plot for the value under the pointer.
+const (
+	plotX0, plotX1 = 28.0, 312.0
+	plotY0, plotY1 = 6.0, 86.0
+)
+
+const (
+	// chartBuckets is the number of time slices a chart's range is cut into; each keeps its lowest
+	// and its highest sample, so a chart carries at most twice as many points plus the ends of each
+	// stretch, about 300, however many samples 14 days hold.
+	chartBuckets = 150
+	// chartGap between two samples breaks the line: the monitor was not running, and a straight line
+	// across the gap would show usage nobody measured. Parked accounts are polled every 20 minutes.
+	chartGap = 45 * time.Minute
+)
+
+// chartRow is one account's charts side by side, so the same window lines up across accounts.
+type chartRow struct {
+	Email  string
+	Charts []chart
+}
+
+type chart struct {
+	ID         string // the element id the stream swaps by
+	Title      string
+	Class      string
+	Percent    float64
+	Lines      []string // polylines, one per stretch without a gap
+	EndX, EndY float64
+	Ticks      []tick
+	// Reserve is the percent the account keeps back, drawn as the budget line at BudgetY with the
+	// band above it shaded; 0 draws neither.
+	Reserve             float64
+	BudgetY, KeepLabelY float64
+	// Schedule is where usage would be had the current window been spent evenly up to its budget;
+	// nil without a reset ahead.
+	Schedule *segment
+	Pace     paceNote
+	// Since and AsOf bound the x axis, in unix milliseconds.
+	Since, AsOf int64
+}
+
+type segment struct{ X1, Y1, X2, Y2 float64 }
+
+type tick struct {
+	X     float64
+	Label string
+}
+
+// paceNote is a window's pace as the chart title shows it: the number and what it means, or only the
+// meaning once the budget is spent. Zero without a schedule.
+type paceNote struct {
+	Text, Word, Class string
+}
+
+// Below reports whether pct lies under the budget line, so a severity threshold inside the kept band
+// is not drawn over it.
+func (c chart) Below(pct float64) bool { return c.Reserve == 0 || pct < 100-c.Reserve }
+
+// Label is the pace as the chart title shows it, "" without a schedule.
+func (n paceNote) Label() string {
+	if n.Text == "" {
+		return n.Word
+	}
+	return n.Text + " · " + n.Word
+}
+
+// KeptHeight is the height of the band above the budget line.
+func (c chart) KeptHeight() float64 { return c.BudgetY - plotY0 }
+
+func yOf(pct float64) float64 { return plotY1 - min(max(pct, 0), 100)/100*(plotY1-plotY0) }
+
+func xOf(t, since, until time.Time) float64 {
+	return plotX0 + float64(t.Sub(since))/float64(until.Sub(since))*(plotX1-plotX0)
+}
+
+// ticks are wall-clock marks from local midnight of the range's first day, built with time.Date so
+// a DST change shifts no mark off its hour. A sub-day step labels midnight with the date.
+func ticks(since, until time.Time, r chartRange) []tick {
+	var out []tick
+	add := func(t time.Time, day bool) {
+		if t.Before(since) || t.After(until) {
+			return
+		}
+		label := localTime(t, layoutClock)
+		if day {
+			label = localTime(t, layoutDay)
+		}
+		out = append(out, tick{X: xOf(t, since, until), Label: label})
+	}
+	y, m, d := since.Local().Date()
+	days := max(1, int(r.Step/(24*time.Hour)))
+	minutes := int(r.Step / time.Minute)
+	for day := 0; ; day += days {
+		midnight := time.Date(y, m, d+day, 0, 0, 0, 0, time.Local)
+		if midnight.After(until) {
+			break
+		}
+		if r.Step >= 24*time.Hour {
+			add(midnight, true)
+			continue
+		}
+		for k := 0; k*minutes < 24*60; k++ {
+			add(time.Date(y, m, d+day, 0, k*minutes, 0, 0, time.Local), k == 0)
+		}
+	}
+	return out
+}
+
+type point struct {
+	at  time.Time
+	pct float64
+}
+
+// stretches cuts a series at every gap longer than chartGap.
+func stretches(pts []point) [][]point {
+	var out [][]point
+	start := 0
+	for i := 1; i <= len(pts); i++ {
+		if i == len(pts) || pts[i].at.Sub(pts[i-1].at) > chartGap {
+			out = append(out, pts[start:i])
+			start = i
+		}
+	}
+	return out
+}
+
+// downsample keeps, of each of buckets equal slices of [since, until], the lowest and the highest
+// sample in time order, plus the stretch's first and last, so a reset's drop and the newest value
+// survive. A stretch that already fits is returned as it is.
+func downsample(pts []point, since, until time.Time, buckets int) []point {
+	if len(pts) <= 2*buckets {
+		return pts
+	}
+	span := float64(until.Sub(since))
+	bucket := func(t time.Time) int {
+		return min(max(int(float64(t.Sub(since))/span*float64(buckets)), 0), buckets-1)
+	}
+	keep := make([]bool, len(pts))
+	keep[0], keep[len(pts)-1] = true, true
+	for i := 0; i < len(pts); {
+		b, lo, hi := bucket(pts[i].at), i, i
+		j := i
+		for ; j < len(pts) && bucket(pts[j].at) == b; j++ {
+			if pts[j].pct < pts[lo].pct {
+				lo = j
+			}
+			if pts[j].pct > pts[hi].pct {
+				hi = j
+			}
+		}
+		keep[lo], keep[hi] = true, true
+		i = j
+	}
+	var out []point
+	for i, k := range keep {
+		if k {
+			out = append(out, pts[i])
+		}
+	}
+	return out
+}
+
+// chartGauge is one limit to chart, with the window it measures. length is 0 when it is unknown (a
+// Codex per-model limit that names none); gating windows are the ones a reserve holds back.
+type chartGauge struct {
+	Gauge
+	length time.Duration
+	gating bool
+}
+
+// chartedGauges are the account's limits the charts selection shows, each with its window length as
+// gatingWindows takes it.
+func chartedGauges(u *Usage, charted map[string]bool) []chartGauge {
+	var out []chartGauge
+	add := func(g Gauge, length time.Duration, gating bool) {
+		out = append(out, chartGauge{g, newWindow(&g, length).length, gating})
+	}
+	if charted["session"] && u.Session.Live() {
+		add(u.Session, sessionLength, true)
+	}
+	if charted["weekly"] && u.Weekly.Live() {
+		add(u.Weekly, weekLength, true)
+	}
+	if charted["model"] {
+		if u.Scoped != nil {
+			add(*u.Scoped, weekLength, true)
+		}
+		for _, e := range u.Extra {
+			add(e, 0, false)
+		}
+	}
+	return out
+}
+
+// schedule is the line a window spent evenly up to budget would have drawn: 0 at its start (reset
+// minus length), budget at its reset, clipped to [since, asOf]. nil without a reset after asOf or a
+// known length.
+func schedule(g Gauge, length time.Duration, budget float64, since, asOf time.Time) *segment {
+	if g.ResetsAt == nil || length <= 0 || !g.ResetsAt.After(asOf) {
+		return nil
+	}
+	start := g.ResetsAt.Add(-length)
+	from := start
+	if from.Before(since) {
+		from = since
+	}
+	if !asOf.After(from) {
+		return nil
+	}
+	at := func(t time.Time) float64 { return budget * float64(t.Sub(start)) / float64(length) }
+	return &segment{xOf(from, since, asOf), yOf(at(from)), xOf(asOf, since, asOf), yOf(at(asOf))}
+}
+
+// paceOf words a window's pace (pace.go): below 1 it runs ahead of its schedule, above 1 behind,
+// and at or under 0 its budget is spent.
+func paceOf(p float64) paceNote {
+	switch {
+	case p <= 0:
+		return paceNote{Word: "budget spent", Class: "critical"}
+	case p < 0.95:
+		return paceNote{Text: fmt.Sprintf("pace %.1f", p), Word: "ahead", Class: "ahead"}
+	case p <= 1.05:
+		return paceNote{Text: fmt.Sprintf("pace %.1f", p), Word: "on schedule"}
+	case p >= 10:
+		return paceNote{Text: fmt.Sprintf("pace %.0f", p), Word: "behind", Class: "behind"}
+	}
+	return paceNote{Text: fmt.Sprintf("pace %.1f", p), Word: "behind", Class: "behind"}
+}
+
+// fragmentID is a stable element id for the thing named by keys, without the keys themselves (an
+// email or a uuid) in the page's ids.
+func fragmentID(prefix string, keys ...string) string {
+	h := fnv.New32a()
+	for _, k := range keys {
+		h.Write([]byte(k))
+		h.Write([]byte{0})
+	}
+	return fmt.Sprintf("%s-%08x", prefix, h.Sum32())
+}
+
+// polyline is a stretch's points in plot coordinates. A lone sample is repeated, since a line of one
+// point draws nothing and a zero-length one with round caps draws a dot.
+func polyline(pts []point, since, asOf time.Time) string {
+	if len(pts) == 1 {
+		pts = []point{pts[0], pts[0]}
+	}
+	var b strings.Builder
+	for i, p := range pts {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		fmt.Fprintf(&b, "%.2f,%.2f", xOf(p.at, since, asOf), yOf(p.pct))
+	}
+	return b.String()
+}
+
+// buildCharts makes one chart per account and charted gauge that has history in the range ending at
+// asOf. Samples after asOf (a CLI poll since the monitor's) wait for the next poll.
+func buildCharts(state panelState, samples []sample, charted map[string]bool, r chartRange, asOf time.Time) []chartRow {
+	since := asOf.Add(-r.Span)
+	series := map[string][]sample{}
+	for _, s := range samples {
+		if !s.At.Before(since) && !s.At.After(asOf) {
+			series[s.Account] = append(series[s.Account], s)
+		}
+	}
+	marks := ticks(since, asOf, r)
+	var out []chartRow
+	for _, a := range state.Accounts {
+		if a.Usage == nil {
+			continue
+		}
+		row := chartRow{Email: a.Email}
+		own := series[a.UUID]
+		slices.SortStableFunc(own, func(x, y sample) int { return x.At.Compare(y.At) })
+		for _, g := range chartedGauges(a.Usage, charted) {
+			var pts []point
+			for _, s := range own {
+				if pct, ok := s.Gauges[g.Label]; ok {
+					pts = append(pts, point{s.At, pct})
+				}
+			}
+			if len(pts) == 0 {
+				continue
+			}
+			c := chart{ID: fragmentID("chart", a.UUID, g.Label), Title: g.Label, Class: g.Class(), Percent: g.Percent,
+				Ticks: marks, Since: since.UnixMilli(), AsOf: asOf.UnixMilli()}
+			if g.Label == "Session" {
+				c.Title = "5h window"
+			}
+			for _, run := range stretches(pts) {
+				c.Lines = append(c.Lines, polyline(downsample(run, since, asOf, chartBuckets), since, asOf))
+			}
+			last := pts[len(pts)-1]
+			c.EndX, c.EndY = xOf(last.at, since, asOf), yOf(last.pct)
+			budget := 100.0
+			if g.gating && a.Reserve > 0 {
+				budget = 100 - a.Reserve
+				c.Reserve, c.BudgetY = a.Reserve, yOf(budget)
+				// The label sits in the kept band, or under the line when the band is too thin for it.
+				c.KeepLabelY = c.BudgetY - 3
+				if c.BudgetY-plotY0 < 11 {
+					c.KeepLabelY = c.BudgetY + 10
+				}
+			}
+			if c.Schedule = schedule(g.Gauge, g.length, budget, since, asOf); c.Schedule != nil {
+				c.Pace = paceOf(window{&g.Gauge, g.length}.pace(budget, asOf))
+			}
+			row.Charts = append(row.Charts, c)
+		}
+		if len(row.Charts) > 0 {
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
+// chartTime is the moment the charts are drawn as of: the last poll, so they do not change between
+// polls. Before the first poll there is nothing to chart anyway.
+func chartTime(state panelState, now time.Time) time.Time {
+	if state.UpdatedAt.IsZero() {
+		return now
+	}
+	return state.UpdatedAt
+}
+
+// The charts read up to 14 days of history; a proxy event re-renders the page several times a
+// second. They are built again only when something they show changed: the poll, the history file,
+// the selection or the accounts' numbers.
+var chartCache struct {
+	sync.Mutex
+	key  string
+	rows []chartRow
+}
+
+func cachedCharts(state panelState, charted []string, r chartRange, now time.Time) []chartRow {
+	asOf := chartTime(state, now)
+	accounts, _ := json.Marshal(state.Accounts)
+	key := fmt.Sprintf("%s|%d|%s|%v|", historyPath(), asOf.UnixNano(), r.ID, charted)
+	if info, err := os.Stat(historyPath()); err == nil {
+		key += fmt.Sprintf("%d|%d|", info.Size(), info.ModTime().UnixNano())
+	}
+	key += string(accounts)
+	chartCache.Lock()
+	defer chartCache.Unlock()
+	if chartCache.key != key {
+		chartCache.rows = buildCharts(state, readHistory(asOf.Add(-r.Span)), setOf(charted), r, asOf)
+		chartCache.key = key
+	}
+	return chartCache.rows
+}

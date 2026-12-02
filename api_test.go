@@ -132,8 +132,10 @@ func TestMonitorPrefsKeepsOrdersWrittenBehindItsBack(t *testing.T) {
 		Projects: []projectPolicy{{Path: "/p", Accounts: []string{"a"}}}}); err != nil {
 		t.Fatal(err)
 	}
-	m := &monitor{}
-	if err := m.setWebPrefs(webPrefs{Configured: true, Range: "7d"}); err != nil {
+	if err := saveWebSelection([]string{"email"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveWebRange("7d"); err != nil {
 		t.Fatal(err)
 	}
 	p := loadPrefs()

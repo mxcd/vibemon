@@ -5,20 +5,22 @@ import (
 	"embed"
 	"fmt"
 	"html/template"
+	"io"
 	"io/fs"
 	"log"
 	"net"
 	"net/http"
 	"os"
-	"sort"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 )
 
-// The dashboard: the panel's state as a table plus rundown charts of every limit, served on
-// loopback by the menu bar app. Server-rendered html/template with htmx for the swaps; the browser
-// runs no code of ours.
+// The dashboard: the panel's state as a table, the auth proxy's live sessions and rundown charts of
+// every limit, served on loopback by the monitor. Server-rendered html/template; an open page is
+// kept current by a stream of rendered fragments (webEvents) and sends its forms with htmx.
 
 //go:embed web
 var webAssets embed.FS
@@ -69,27 +71,16 @@ func modelName(state panelState) string {
 	return name
 }
 
-type chartRange struct {
-	ID   string
-	Span time.Duration
-	Step time.Duration // x-axis tick spacing
-}
+// German layouts, the only ones the dashboard shows dates and times in. The page's fmtTime follows
+// the same rules for what it formats in the browser.
+const (
+	layoutClock   = "15:04"
+	layoutSeconds = "15:04:05"
+	layoutDay     = "02.01."
+	layoutStamp   = "02.01.2006 15:04:05"
+)
 
-var ranges = []chartRange{
-	{"6h", 6 * time.Hour, time.Hour},
-	{"24h", 24 * time.Hour, 6 * time.Hour},
-	{"7d", 7 * 24 * time.Hour, 24 * time.Hour},
-	{"14d", 14 * 24 * time.Hour, 48 * time.Hour},
-}
-
-func rangeOf(id string) chartRange {
-	for _, r := range ranges {
-		if r.ID == id {
-			return r
-		}
-	}
-	return ranges[1]
-}
+func localTime(t time.Time, layout string) string { return t.Local().Format(layout) }
 
 // known keeps only ids from the catalogue, in catalogue order, so prefs.json never carries a typo
 // and the table columns come out in their fixed order whatever the form sent.
@@ -135,136 +126,44 @@ type reservedGauge struct {
 // Stop is where the pool stops, in percent of the window.
 func (g reservedGauge) Stop() float64 { return 100 - g.Reserve }
 
-// --- charts ------------------------------------------------------------------
-
-// Plot area inside the SVG viewBox; the template draws the labels around it.
-const (
-	plotX0, plotX1 = 28.0, 312.0
-	plotY0, plotY1 = 6.0, 86.0
-)
-
-// chartRow is one account's charts side by side, so the same window lines up across accounts.
-type chartRow struct {
-	Email  string
-	Charts []chart
-}
-
-type chart struct {
-	Email, Gauge string
-	Class        string
-	Percent      float64
-	Points       string // polyline
-	EndX, EndY   float64
-	Ticks        []tick
-}
-
-type tick struct {
-	X     float64
-	Label string
-}
-
-func yOf(pct float64) float64 { return plotY1 - min(max(pct, 0), 100)/100*(plotY1-plotY0) }
-
-func xOf(t, since, now time.Time) float64 {
-	return plotX0 + float64(t.Sub(since))/float64(now.Sub(since))*(plotX1-plotX0)
-}
-
-// ticks walks the range in Step increments from local midnight, so day marks sit on real days
-// and hour marks on real hours instead of on UTC-aligned offsets.
-func ticks(since, now time.Time, r chartRange) []tick {
-	var out []tick
-	y, m, d := since.Local().Date()
-	for t := time.Date(y, m, d, 0, 0, 0, 0, time.Local); !t.After(now); t = t.Add(r.Step) {
-		if t.Before(since) {
-			continue
-		}
-		label := t.Format("15:04")
-		if r.Step >= 24*time.Hour {
-			label = t.Format("02.01.")
-		}
-		out = append(out, tick{X: xOf(t, since, now), Label: label})
-	}
-	return out
-}
-
-// buildCharts makes one chart per account and charted gauge that has history in the range.
-func buildCharts(state panelState, samples []sample, charted map[string]bool, r chartRange, now time.Time) []chartRow {
-	since := now.Add(-r.Span)
-	series := map[string][]sample{}
-	for _, s := range samples {
-		if !s.At.Before(since) {
-			series[s.Account] = append(series[s.Account], s)
-		}
-	}
-	var out []chartRow
-	for _, a := range state.Accounts {
-		if a.Usage == nil {
-			continue
-		}
-		row := chartRow{Email: a.Email}
-		var gauges []Gauge
-		if charted["session"] && a.Usage.Session.Live() {
-			gauges = append(gauges, a.Usage.Session)
-		}
-		if charted["weekly"] && a.Usage.Weekly.Live() {
-			gauges = append(gauges, a.Usage.Weekly)
-		}
-		if charted["model"] {
-			if a.Usage.Scoped != nil {
-				gauges = append(gauges, *a.Usage.Scoped)
-			}
-			gauges = append(gauges, a.Usage.Extra...)
-		}
-		own := series[a.UUID]
-		sort.SliceStable(own, func(i, j int) bool { return own[i].At.Before(own[j].At) })
-		for _, g := range gauges {
-			c := chart{Email: a.Email, Gauge: g.Label, Class: g.Class(), Percent: g.Percent}
-			var b strings.Builder
-			for _, s := range own {
-				pct, ok := s.Gauges[g.Label]
-				if !ok {
-					continue
-				}
-				c.EndX, c.EndY = xOf(s.At, since, now), yOf(pct)
-				fmt.Fprintf(&b, "%.1f,%.1f ", c.EndX, c.EndY)
-			}
-			if b.Len() == 0 {
-				continue
-			}
-			c.Points = strings.TrimSpace(b.String())
-			c.Ticks = ticks(since, now, r)
-			row.Charts = append(row.Charts, c)
-		}
-		if len(row.Charts) > 0 {
-			out = append(out, row)
-		}
-	}
-	return out
-}
-
-// --- rendering ---------------------------------------------------------------
+// --- the page and its fragments ----------------------------------------------
 
 type webPage struct {
-	State         panelState
-	Columns       []column
-	Shown         map[string]bool
-	ChartGauges   []column
-	Charted       map[string]bool
-	Ranges        []chartRange
-	Range         string
-	Charts        []chartRow
-	ModelName     string
-	OOB           bool // a fragment response carries the header stamp as an out-of-band swap
-	Now           time.Time
-	Y50, Y80, Y95 float64
+	State       panelState
+	Columns     []column
+	Shown       map[string]bool
+	ChartGauges []column
+	Charted     map[string]bool
+	Ranges      []chartRange
+	Range       string
+	Charts      []chartRow
+	ModelName   string
+	Sessions    sessionsView
+	OOB         bool // a fragment response carries the header stamp as an out-of-band swap
+}
+
+// rowView is one account's table row with the page it sits in.
+type rowView struct {
+	ID string
+	P  *webPage
+	A  panelAccount
+}
+
+func rowOf(p *webPage, a panelAccount) rowView {
+	return rowView{ID: fragmentID("row", a.UUID), P: p, A: a}
 }
 
 var webTmpl = template.Must(template.New("").Funcs(template.FuncMap{
 	"until":    until,
 	"pct":      func(f float64) string { return fmt.Sprintf("%.0f%%", f) },
 	"reserved": func(g Gauge, reserve float64) reservedGauge { return reservedGauge{g, reserve} },
-	"stamp":    func(t time.Time) string { return t.Local().Format("02.01.2006 15:04:05") },
-	"clock":    func(t time.Time) string { return t.Local().Format("15:04:05") },
+	"stamp":    func(t time.Time) string { return localTime(t, layoutStamp) },
+	"clock":    func(t time.Time) string { return localTime(t, layoutSeconds) },
+	"ms":       func(t time.Time) int64 { return t.UnixMilli() },
+	"ago":      ago,
+	"rowOf":    rowOf,
+	"y":        yOf,
+	"plot":     func() string { return fmt.Sprintf("%g %g %g %g", plotX0, plotX1, plotY0, plotY1) },
 	"colspan": func(shown map[string]bool) int {
 		n := 0
 		for _, c := range columns {
@@ -275,6 +174,18 @@ var webTmpl = template.Must(template.New("").Funcs(template.FuncMap{
 		return n
 	},
 }).ParseFS(webAssets, "web/index.html"))
+
+// ago is how long since t, as the page's agoText words it between pushes.
+func ago(t time.Time) string {
+	d := max(time.Since(t), 0)
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%d s ago", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%d min ago", int(d.Minutes()))
+	}
+	return fmt.Sprintf("%d h ago", int(d.Hours()))
+}
 
 func setOf(ids []string) map[string]bool {
 	s := map[string]bool{}
@@ -290,36 +201,296 @@ func (m *monitor) snapshot() panelState {
 	return m.state
 }
 
-func (m *monitor) setWebPrefs(w webPrefs) error {
-	return updatePrefs(func(p *prefs) error { p.Web = w; return nil })
+// shown is the state the dashboard renders: what publish showed last, so a render never waits for a
+// poll holding mu. A monitor that never published (tests) is read under the lock.
+func (m *monitor) shown() panelState {
+	if s := m.published.Load(); s != nil {
+		return *s
+	}
+	return m.snapshot()
 }
 
-func (m *monitor) renderWeb(w http.ResponseWriter, name string) {
+func (m *monitor) page(now time.Time) *webPage {
 	cols, charts, r := loadPrefs().Web.effective()
-	now := time.Now()
-	page := webPage{
-		State: m.snapshot(), Columns: columns, Shown: setOf(cols),
+	p := &webPage{
+		State: m.shown(), Columns: columns, Shown: setOf(cols),
 		ChartGauges: chartGauges, Charted: setOf(charts), Ranges: ranges, Range: r.ID,
-		Now: now, Y50: yOf(50), Y80: yOf(80), Y95: yOf(95),
 	}
-	page.ModelName = modelName(page.State)
+	p.ModelName = modelName(p.State)
 	if len(charts) > 0 {
-		page.Charts = buildCharts(page.State, readHistory(now.Add(-r.Span)), page.Charted, r, now)
+		p.Charts = cachedCharts(p.State, charts, r, now)
 	}
+	p.Sessions = m.sessionsView(p.State, now)
+	return p
+}
+
+// section is a part of the page the stream keeps current, by element id. The table and the charts
+// have parts that change alone, and a key that changes whenever the parts no longer fit the section
+// (a column, an account, a chart or the range came or went); then the section goes whole.
+type section struct {
+	ID, HTML, Key string
+	Parts         []fragment
+}
+
+type fragment struct{ ID, HTML string }
+
+func (p *webPage) sections() ([]section, error) {
+	var r renderer
+	out := []section{
+		{ID: "stamp", HTML: r.html("stamp", p)},
+		{ID: "notice", HTML: r.html("notice", p)},
+	}
+	accounts := section{ID: "accounts", Key: fmt.Sprint(p.ModelName, p.Shown)}
+	for _, a := range p.State.Accounts {
+		row := rowOf(p, a)
+		accounts.Key += "|" + row.ID + a.Kind
+		accounts.Parts = append(accounts.Parts, fragment{row.ID, r.html("row", row)})
+	}
+	accounts.HTML = r.html("accounts", p)
+	out = append(out, accounts, section{ID: "sessions", HTML: r.html("sessions", p)})
+
+	charts := section{ID: "charts", Key: fmt.Sprint(p.Range, p.Charted)}
+	for _, row := range p.Charts {
+		charts.Key += "|" + row.Email
+		for _, c := range row.Charts {
+			charts.Key += " " + c.ID
+			charts.Parts = append(charts.Parts, fragment{c.ID, r.html("chart", c)})
+		}
+	}
+	charts.HTML = r.html("charts", p)
+	return append(out, charts), r.err
+}
+
+// renderer keeps the first error of a run of renders.
+type renderer struct{ err error }
+
+func (r *renderer) html(name string, data any) string {
+	if r.err != nil {
+		return ""
+	}
+	var b strings.Builder
+	r.err = webTmpl.ExecuteTemplate(&b, name, data)
+	return b.String()
+}
+
+// timeText matches the text of a <time> element, which the page rewrites every second (countdowns,
+// "seen 12 s ago"): a render a minute later is not a change for that alone.
+var timeText = regexp.MustCompile(`(?s)(<time\b[^>]*>).*?(</time>)`)
+
+func settled(html string) string { return timeText.ReplaceAllString(html, "$1$2") }
+
+// sentFragments is what one stream has sent, by element id, with <time> text dropped (settled), and
+// the key each section was sent under.
+type sentFragments struct {
+	html, keys map[string]string
+}
+
+func newSentFragments() *sentFragments {
+	return &sentFragments{html: map[string]string{}, keys: map[string]string{}}
+}
+
+// update returns the HTML the client lacks, top-level elements each with its id, and records it as
+// sent: a section it never had, or whose key changed, goes whole; otherwise only its changed parts.
+// A section that changed outside every part goes whole as well.
+func (sf *sentFragments) update(sections []section) string {
+	var b strings.Builder
+	send := func(html string) {
+		b.WriteString(html)
+		b.WriteByte('\n')
+	}
+	for _, s := range sections {
+		norm := settled(s.HTML)
+		old, known := sf.html[s.ID]
+		if known && old == norm {
+			continue
+		}
+		sf.html[s.ID] = norm
+		var changed []fragment
+		if known && sf.keys[s.ID] == s.Key {
+			for _, p := range s.Parts {
+				if sf.html[p.ID] != settled(p.HTML) {
+					changed = append(changed, p)
+				}
+			}
+		}
+		for _, p := range s.Parts {
+			sf.html[p.ID] = settled(p.HTML)
+		}
+		if len(changed) == 0 {
+			sf.keys[s.ID] = s.Key
+			send(s.HTML)
+			continue
+		}
+		for _, p := range changed {
+			send(p.HTML)
+		}
+	}
+	return b.String()
+}
+
+// --- sessions ----------------------------------------------------------------
+
+// sessionsView is the auth proxy's sessions as the page shows them: per account, the sessions on it
+// seen in the last hour, the requests without a session id, and the Codex proxy's sticky account.
+// FromFile: the proxy runs in another process, so only sessions.json is known, nothing in flight.
+type sessionsView struct {
+	FromFile bool
+	Groups   []sessionGroup
+	Loose    *sessionLine
+	Codex    *codexView
+}
+
+type sessionGroup struct {
+	Email string
+	Lines []sessionLine
+	More  int // sessions not listed
+}
+
+// Count says how many sessions the group holds, and how many of them it lists.
+func (g sessionGroup) Count() string {
+	n := len(g.Lines) + g.More
+	word := "sessions"
+	if n == 1 {
+		word = "session"
+	}
+	if g.More > 0 {
+		return fmt.Sprintf("%d of %d %s", len(g.Lines), n, word)
+	}
+	return fmt.Sprintf("%d %s", n, word)
+}
+
+// sessionLine is one session. Short is all the page ever carries of its id; "" for the requests
+// without one.
+type sessionLine struct {
+	Short    string
+	Seen     time.Time
+	InFlight int
+	Status   int
+}
+
+type codexView struct {
+	Email    string
+	InFlight int
+}
+
+// sessionsShown is the most sessions listed per account; the rest are counted.
+const sessionsShown = 10
+
+// StatusClass colours a status the way the gauges colour usage.
+func (l sessionLine) StatusClass() string {
+	switch {
+	case l.Status == 0:
+		return "dim"
+	case l.Status >= 500:
+		return "critical"
+	case l.Status >= 400:
+		return "warning"
+	}
+	return "ok"
+}
+
+func (m *monitor) sessionsView(state panelState, now time.Time) sessionsView {
+	var view sessionsView
+	book, traffic := m.sessions, m.watch.snapshot()
+	if m.proxyElsewhere.Load() {
+		book, traffic, view.FromFile = loadSessionBook(sessionsPath(), now), nil, true
+	}
+	if t, ok := traffic[""]; ok && (t.InFlight > 0 || now.Sub(t.At) < sessionIdleRepick) {
+		view.Loose = &sessionLine{Seen: t.At, InFlight: t.InFlight, Status: t.Status}
+	}
+	byAccount := map[string][]sessionLine{}
+	for id, e := range book.entriesSince(time.Time{}) {
+		t := traffic[id]
+		line := sessionLine{Short: shortID(id), Seen: e.Seen, InFlight: t.InFlight, Status: t.Status}
+		if t.At.After(line.Seen) {
+			line.Seen = t.At
+		}
+		if line.InFlight > 0 || now.Sub(line.Seen) < sessionIdleRepick {
+			byAccount[e.Account] = append(byAccount[e.Account], line)
+		}
+	}
+	group := func(email string, lines []sessionLine) {
+		// In flight first, then the most recently seen.
+		slices.SortFunc(lines, func(a, b sessionLine) int {
+			if a.InFlight > 0 != (b.InFlight > 0) {
+				if a.InFlight > 0 {
+					return -1
+				}
+				return 1
+			}
+			if c := b.Seen.Compare(a.Seen); c != 0 {
+				return c
+			}
+			return strings.Compare(a.Short, b.Short)
+		})
+		g := sessionGroup{Email: email, Lines: lines}
+		if len(lines) > sessionsShown {
+			g.Lines, g.More = lines[:sessionsShown], len(lines)-sessionsShown
+		}
+		view.Groups = append(view.Groups, g)
+	}
+	for _, a := range state.Accounts {
+		if lines, ok := byAccount[a.UUID]; ok {
+			group(a.Email, lines)
+			delete(byAccount, a.UUID)
+		}
+	}
+	var unknown []sessionLine
+	for _, lines := range byAccount {
+		unknown = append(unknown, lines...)
+	}
+	if len(unknown) > 0 {
+		group("an account no longer stored", unknown)
+	}
+	if p := runningCodexProxy.Load(); p != nil {
+		email, n := p.live()
+		view.Codex = &codexView{Email: email, InFlight: n}
+	}
+	return view
+}
+
+// --- the server --------------------------------------------------------------
+
+func (m *monitor) renderWeb(w http.ResponseWriter, name string) {
+	p := m.page(time.Now())
 	var buf bytes.Buffer
-	if err := webTmpl.ExecuteTemplate(&buf, name, page); err != nil {
+	if err := webTmpl.ExecuteTemplate(&buf, name, p); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	if name == "view" {
-		page.OOB = true
-		if err := webTmpl.ExecuteTemplate(&buf, "stamp", page); err != nil {
+		p.OOB = true
+		if err := webTmpl.ExecuteTemplate(&buf, "stamp", p); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = buf.WriteTo(w)
+}
+
+// saveWebSelection and saveWebRange each set only their own part of the dashboard's prefs, under
+// updatePrefs' lock: the column menu and the range switch save separately.
+func saveWebSelection(cols, charts []string) error {
+	return updatePrefs(func(p *prefs) error {
+		p.Web.Configured, p.Web.Columns, p.Web.Charts = true, cols, charts
+		return nil
+	})
+}
+
+func saveWebRange(id string) error {
+	return updatePrefs(func(p *prefs) error { p.Web.Range = id; return nil })
+}
+
+// changed answers a POST that changed what the page shows: every open page learns it from its
+// stream, this one included.
+func changed(w http.ResponseWriter, err error) {
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	webWake()
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (m *monitor) webHandler() http.Handler {
@@ -333,32 +504,24 @@ func (m *monitor) webHandler() http.Handler {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		err := m.setWebPrefs(webPrefs{
-			Configured: true,
-			Columns:    known(columns, r.Form["col"]),
-			Charts:     known(chartGauges, r.Form["chart"]),
-			Range:      rangeOf(r.FormValue("range")).ID,
-		})
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		m.renderWeb(w, "view")
+		changed(w, saveWebSelection(known(columns, r.Form["col"]), known(chartGauges, r.Form["chart"])))
 	})
-	mux.HandleFunc("GET /events", webEvents)
+	mux.HandleFunc("POST /range", func(w http.ResponseWriter, r *http.Request) {
+		changed(w, saveWebRange(rangeOf(r.FormValue("range")).ID))
+	})
+	mux.HandleFunc("GET /events", m.webEvents)
 	mux.HandleFunc("POST /refresh", func(w http.ResponseWriter, r *http.Request) {
 		m.poll(true)
-		m.renderWeb(w, "view")
+		changed(w, nil)
 	})
 	return guard(mux)
 }
 
 // --- live updates ------------------------------------------------------------
 
-// Every publish wakes each open dashboard tab over Server-Sent Events, and the tab re-fetches the
-// view. The page also polls every minute, so a dropped stream costs at most that. Wakeups are
-// coalesced per client (a full channel means one is already pending) and never block publish,
-// which runs under the monitor's lock.
+// Every publish, every request through the auth proxy and every saved selection wakes each open
+// stream. Wakeups are coalesced per client (a full channel means one is already pending) and never
+// block publish, which runs under the monitor's lock.
 var webClients = struct {
 	sync.Mutex
 	m map[chan struct{}]struct{}
@@ -375,7 +538,19 @@ func webWake() {
 	}
 }
 
-func webEvents(w http.ResponseWriter, r *http.Request) {
+const (
+	// webMinGap keeps a stream at four sends a second while requests pour through the proxy; wakes in
+	// between fold into the next send.
+	webMinGap = 250 * time.Millisecond
+	// webRefresh renders without a wake: sessions read from a file nothing announces, and sessions
+	// leaving the hour. Nothing goes out when nothing changed.
+	webRefresh  = 10 * time.Second
+	webKeepOpen = 30 * time.Second
+)
+
+// webEvents streams the page's changes as "swap" events, each the HTML of the elements to replace
+// by id (sentFragments.update). The first one after a connect carries every section.
+func (m *monitor) webEvents(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
@@ -392,21 +567,65 @@ func webEvents(w http.ResponseWriter, r *http.Request) {
 	}()
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
+	sent := newSentFragments()
+	send := func() {
+		sections, err := m.page(time.Now()).sections()
+		if err != nil {
+			log.Printf("vibemon: dashboard render: %v", err)
+			return
+		}
+		if html := sent.update(sections); html != "" {
+			writeEvent(w, "swap", html)
+		}
+		flusher.Flush()
+	}
 	fmt.Fprint(w, ": connected\n\n")
-	flusher.Flush()
-	keepalive := time.NewTicker(30 * time.Second)
+	send()
+	refresh, keepalive := time.NewTicker(webRefresh), time.NewTicker(webKeepOpen)
+	defer refresh.Stop()
 	defer keepalive.Stop()
+	var gap <-chan time.Time
+	pending := false
+	wake := func() {
+		if gap != nil {
+			pending = true
+			return
+		}
+		send()
+		gap = time.After(webMinGap)
+	}
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case <-ch:
-			fmt.Fprint(w, "event: state\ndata: 1\n\n")
+			wake()
+		case <-refresh.C:
+			wake()
+		case <-gap:
+			gap = nil
+			if pending {
+				pending = false
+				wake()
+			}
 		case <-keepalive.C:
 			fmt.Fprint(w, ": ping\n\n")
+			flusher.Flush()
 		}
-		flusher.Flush()
 	}
+}
+
+// writeEvent writes one SSE event; every line of data becomes a data line, and a lone CR, which
+// would end a line for the browser, becomes a newline first.
+func writeEvent(w io.Writer, event, data string) {
+	data = strings.ReplaceAll(strings.ReplaceAll(data, "\r\n", "\n"), "\r", "\n")
+	var b strings.Builder
+	fmt.Fprintf(&b, "event: %s\n", event)
+	for _, line := range strings.Split(strings.TrimRight(data, "\n"), "\n") {
+		fmt.Fprintf(&b, "data: %s\n", line)
+	}
+	b.WriteString("\n")
+	_, _ = io.WriteString(w, b.String())
 }
 
 // guard is the trust boundary of a loopback server that any page in the browser can reach: a
