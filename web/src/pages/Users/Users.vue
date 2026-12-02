@@ -6,6 +6,7 @@ import { calls, live } from '@/api/api'
 import type { UserItem } from '@/api/types'
 import { useLive, useLiveConnection, useLiveList } from '@/api/vue'
 import { dateTime } from '@/dates'
+import { reasonOf } from '@/errors'
 import Badge from '@/ui/Badge/Badge.vue'
 import Button from '@/ui/Button/Button.vue'
 import Card from '@/ui/Card/Card.vue'
@@ -19,6 +20,7 @@ const { t } = useI18n()
 const connection = useLiveConnection()
 const users = useLiveList(live.users)
 const me = useLive(live.me)
+const admin = computed(() => me.data.value?.admin === true)
 const columns = computed<TableColumn[]>(() => [
   { key: 'name', label: t('app.columns.name') },
   { key: 'email', label: t('app.columns.email'), hideOnPhone: true },
@@ -31,7 +33,7 @@ async function attempt(action: () => Promise<unknown>): Promise<void> {
   try {
     await action()
   } catch (error) {
-    toast({ message: t('app.failed', { message: (error as Error).message }), variant: 'danger' })
+    toast({ message: t('app.failed', { message: reasonOf(error) }), variant: 'danger' })
   }
 }
 const toggleRole = (user: UserItem) => attempt(() => connection.value.call(calls.setUserRole, { id: user.id }, { role: user.role === 'admin' ? 'user' : 'admin' }))
@@ -46,13 +48,13 @@ const setActive = (user: UserItem, active: boolean) => attempt(() => connection.
         <template #cell-role="{ row }">
           <span class="users__role">
             <Badge :variant="row.role === 'admin' ? 'accent' : 'neutral'" size="sm">{{ t(`app.users.${row.role}`) }}</Badge>
-            <Button v-if="row.id !== me.data.value?.id" size="sm" variant="ghost" data-action="setUserRole" @click="toggleRole(row)">
+            <Button v-if="admin && row.id !== me.data.value?.id" size="sm" variant="ghost" data-action="setUserRole" @click="toggleRole(row)">
               {{ row.role === 'admin' ? t('app.users.makeUser') : t('app.users.makeAdmin') }}
             </Button>
           </span>
         </template>
         <template #cell-active="{ row }">
-          <Switch :model-value="row.active" :disabled="row.id === me.data.value?.id" :label="t('app.columns.active')" name="active"
+          <Switch :model-value="row.active" :disabled="!admin || row.id === me.data.value?.id" :label="t('app.columns.active')" name="active"
             @update:model-value="(value: boolean) => setActive(row, value)" />
         </template>
         <template #cell-lastLoginAt="{ row }">{{ dateTime(row.lastLoginAt) }}</template>

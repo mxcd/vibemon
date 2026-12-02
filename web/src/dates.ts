@@ -4,6 +4,12 @@ import { formatDateTime, formatNumber } from './ui/format'
 
 export const dateLocale = 'de-DE'
 
+/** 02.12.2026 */
+export function date(value: string | null | undefined): string {
+  if (value === null || value === undefined || value === '') return '-'
+  return formatDateTime(value, dateLocale, { day: '2-digit', month: '2-digit', year: 'numeric' })
+}
+
 /** 02.12.2026, 14:05 */
 export function dateTime(value: string | null | undefined): string {
   if (value === null || value === undefined || value === '') return '-'

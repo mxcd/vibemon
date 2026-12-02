@@ -9,6 +9,7 @@ import { useLive, useLiveConnection } from '@/api/vue'
 import GaugeCell from '@/ui/GaugeCell/GaugeCell.vue'
 import RundownChart from '@/ui/RundownChart/RundownChart.vue'
 import { count, dateTime, dollars } from '@/dates'
+import { reasonOf } from '@/errors'
 import Badge from '@/ui/Badge/Badge.vue'
 import Banner from '@/ui/Banner/Banner.vue'
 import Button from '@/ui/Button/Button.vue'
@@ -73,7 +74,7 @@ async function refresh(): Promise<void> {
     await connection.value.call(calls.refreshUsage, {}, undefined)
     toast({ message: t('app.refreshed'), variant: 'success' })
   } catch (error) {
-    toast({ message: t('app.failed', { message: (error as Error).message }), variant: 'danger' })
+    toast({ message: t('app.failed', { message: reasonOf(error) }), variant: 'danger' })
   } finally {
     refreshing.value = false
   }
@@ -119,6 +120,8 @@ async function refresh(): Promise<void> {
         <h2 id="overview-rundown" class="overview__heading">{{ t('app.overview.rundown') }}</h2>
         <Tabs v-model="range" :items="ranges" size="sm" :label="t('app.overview.rundown')" />
       </div>
+      <EmptyState v-if="!rundown.loading.value && (rundown.data.value?.rows ?? []).length === 0" :title="t('app.overview.noCharts')"
+        :description="t('app.overview.noChartsHint')" icon="clock" />
       <div v-for="row in rundown.data.value?.rows ?? []" :key="row.accountId" class="overview__charts" :data-account="row.accountId">
         <h3 class="overview__chart-title">{{ row.email }} <Badge size="sm">{{ row.kind }}</Badge></h3>
         <div class="overview__chart-grid">

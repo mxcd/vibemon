@@ -1,10 +1,11 @@
 import { describe, expect, test } from 'bun:test'
-import { count, dateTime, dollars, percent, until } from './dates'
+import { count, date, dateTime, dollars, percent, until } from './dates'
 
 describe('dates', () => {
   test('a date and time in German', () => {
     expect(dateTime('2026-12-02T13:05:00Z')).toMatch(/^02\.12\.2026, \d{2}:05$/)
     expect(dateTime(null)).toBe('-')
+    expect(date('2027-03-02T13:05:00Z')).toBe('02.03.2027')
   })
   test('until', () => {
     const now = Date.parse('2026-12-02T12:00:00Z')

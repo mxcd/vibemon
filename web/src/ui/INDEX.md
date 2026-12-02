@@ -31,5 +31,5 @@
 | Banner | layout | 9fe8ba1 | notice |
 | Page | layout | 9fe8ba1 | page column |
 | PageHeader | layout | 9fe8ba1 | page title, actions |
-| ApiKeyManager | block | 9fe8ba1 | api keys |
+| ApiKeyManager | block | 9fe8ba1, changed here | api keys; dates through src/dates.ts, a phone card with Revoke on its own row |
 | ConnectionBanner | block | 9fe8ba1 | connection lost |

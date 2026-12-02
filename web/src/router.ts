@@ -26,8 +26,11 @@ export const routes: RouteRecordRaw[] = [
 export function createAppRouter(): Router {
   const router = createRouter({ history: createWebHistory(), routes })
   router.beforeEach((to) => {
-    if (to.meta.public === true || session.identity.value !== null) return true
-    return { name: 'auth.login', query: { redirect: to.fullPath } }
+    if (to.meta.public === true) return true
+    if (session.identity.value === null) return { name: 'auth.login', query: { redirect: to.fullPath } }
+    // An admin page is offered to admins only; the server refuses the rest anyway.
+    if (to.meta.admin === true && !session.identity.value.roles.includes('admin')) return { name: 'overview' }
+    return true
   })
   router.afterEach((to) => {
     document.title = to.meta.title !== undefined ? `${to.meta.title} · vibemon` : 'vibemon'

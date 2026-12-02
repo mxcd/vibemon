@@ -12,7 +12,8 @@ export const appMessages = {
       failed: 'That did not work: {message}',
       refresh: 'Poll now',
       refreshed: 'Polling every account now.',
-      overview: { accounts: 'Accounts', rundown: 'Rundown', runs: 'Runs', noAccounts: 'No account you may use yet.', noAccountsHint: 'Add one under Accounts, or ask its owner to share it with you.', noRuns: 'No runs yet.' },
+      overview: { accounts: 'Accounts', rundown: 'Rundown', runs: 'Runs', noAccounts: 'No account you may use yet.', noAccountsHint: 'Add one under Accounts, or ask its owner to share it with you.', noRuns: 'No runs yet.', noCharts: 'No charts yet.', noChartsHint: 'The charts come with the first polls of your accounts.' },
+      audit: { done: 'done', refused: 'refused' },
       columns: { account: 'Account', status: 'Status', session: '5h window', weekly: 'Weekly', model: 'Per-model', runs: 'Live runs', reserve: 'Reserve', run: 'Run', lastAt: 'Last request', firstAt: 'First request', usage: 'Tokens', cost: 'Cost', user: 'User', email: 'Email', name: 'Name', role: 'Role', active: 'Active', lastLogin: 'Last sign-in', at: 'When', actor: 'Who', action: 'Action', result: 'Answer', owner: 'Owner', sharedWith: 'Shared with' },
       status: { ok: 'ok', reauth: 'needs a login', benched: 'benched', error: 'error', tokenOnly: 'token' },
       accounts: {

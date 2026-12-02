@@ -30,10 +30,11 @@ const origin = location.origin
     <Card :title="t('app.clientSetup')" class="keys__setup">
       <p>{{ t('app.clientSetupText') }}</p>
       <pre><code>export ANTHROPIC_BASE_URL={{ origin }}
-export ANTHROPIC_API_KEY=vmk_...   # a key with the scope inference
+export VIBEMON_SERVER_KEY=vmk_...   # a key with the scope inference
+export ANTHROPIC_API_KEY="$VIBEMON_SERVER_KEY"
 claude</code></pre>
       <pre><code>codex -c model_provider=vibemon \
-  -c 'model_providers.vibemon={name="vibemon",base_url="{{ origin }}/backend-api/codex",env_key="VIBEMON_KEY",wire_api="responses"}'</code></pre>
+  -c 'model_providers.vibemon={name="vibemon",base_url="{{ origin }}/backend-api/codex",env_key="VIBEMON_SERVER_KEY",wire_api="responses"}'</code></pre>
     </Card>
   </Page>
 </template>

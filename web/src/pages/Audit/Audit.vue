@@ -15,9 +15,8 @@ const { t } = useI18n()
 const audit = useLiveList(live.auditLog)
 const columns = computed<TableColumn[]>(() => [
   { key: 'at', label: t('app.columns.at') },
-  { key: 'actor', label: t('app.columns.actor') },
-  { key: 'action', label: t('app.columns.action') },
-  { key: 'parameters', label: '', hideOnPhone: true },
+  { key: 'actorName', label: t('app.columns.actor') },
+  { key: 'summary', label: t('app.columns.action') },
   { key: 'status', label: t('app.columns.result'), align: 'end' },
 ])
 </script>
@@ -28,13 +27,11 @@ const columns = computed<TableColumn[]>(() => [
     <Card flush>
       <Table :columns="columns" :rows="audit.items.value" row-key="id" :loading="audit.loading.value" frameless :caption="t('app.nav.audit')">
         <template #cell-at="{ row }">{{ dateTime(row.at) }}</template>
-        <template #cell-parameters="{ row }"><code class="audit__parameters">{{ row.parameters === '{}' || row.parameters === 'null' ? '' : row.parameters }}</code></template>
-        <template #cell-status="{ row }"><Badge :variant="row.status < 400 ? 'success' : 'danger'" size="sm">{{ row.status }}</Badge></template>
+        <template #cell-summary="{ row }">{{ row.summary !== '' ? row.summary : row.action }}</template>
+        <template #cell-status="{ row }"><Badge :variant="row.status < 400 ? 'success' : 'danger'" size="sm">{{ row.status < 400 ? t('app.audit.done') : t('app.audit.refused') }}</Badge></template>
       </Table>
     </Card>
   </Page>
 </template>
 
-<style scoped>
-.audit__parameters { font-size: var(--ui-text-xs); overflow-wrap: anywhere; }
-</style>
+

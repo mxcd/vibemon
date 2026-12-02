@@ -14,7 +14,7 @@ import Dialog from '../../Dialog/Dialog.vue'
 import EmptyState from '../../EmptyState/EmptyState.vue'
 import Icon from '../../Icon/Icon.vue'
 import Table, { type TableColumn } from '../../Table/Table.vue'
-import { formatAge, formatDate } from '../../format'
+import { date, dateTime, until } from '@/dates'
 import ApiKeyCreate from './ApiKeyCreate.vue'
 import { forgetWhenGone, keyState, newestFirst, type ApiKeyRow, type ApiKeyScope } from './apiKeys'
 
@@ -30,7 +30,7 @@ const props = withDefaults(defineProps<{
   expiryDays?: readonly number[] | undefined
 }>(), { expiryDays: () => [90, 30, 365, 0] })
 
-const { t, locale } = useI18n()
+const { t } = useI18n()
 const connection = useLiveConnection()
 const list = useLiveList(props.target)
 const rows = computed(() => newestFirst(list.items.value))
@@ -90,20 +90,22 @@ async function confirmRevoke(): Promise<void> {
     </Banner>
     <Table v-else :columns="columns" :rows="rows" row-key="id" :loading="list.loading.value && rows.length === 0" :caption="t('ui.apiKeys')">
       <template #cell-name="{ row }">
-        <span class="ui-api-key-manager__name">{{ row.name }}</span>
-        <code class="ui-api-key-manager__prefix">{{ row.prefix }}</code>
+        <span class="ui-api-key-manager__key">
+          <span class="ui-api-key-manager__name">{{ row.name }}</span>
+          <code class="ui-api-key-manager__prefix">{{ row.prefix }}</code>
+        </span>
       </template>
       <template #cell-scopes="{ row }">
         <span class="ui-api-key-manager__scopes">
           <Badge v-for="scope in row.scopes" :key="scope" size="sm">{{ labelOf(scope) }}</Badge>
         </span>
       </template>
-      <template #cell-createdAt="{ row }">{{ formatDate(row.createdAt, locale) }}</template>
-      <template #cell-lastUsedAt="{ row }">{{ row.lastUsedAt ? formatAge(row.lastUsedAt, locale) : t('ui.neverUsed') }}</template>
+      <template #cell-createdAt="{ row }">{{ date(row.createdAt) }}</template>
+      <template #cell-lastUsedAt="{ row }">{{ row.lastUsedAt ? dateTime(row.lastUsedAt) : t('ui.neverUsed') }}</template>
       <template #cell-expiresAt="{ row }">
         <Badge v-if="keyState(row, Date.now()) === 'expired'" variant="danger" size="sm">{{ t('ui.expired') }}</Badge>
-        <Badge v-else-if="keyState(row, Date.now()) === 'expiring'" variant="warning" size="sm">{{ formatAge(row.expiresAt!, locale) }}</Badge>
-        <template v-else>{{ row.expiresAt ? formatDate(row.expiresAt, locale) : t('ui.never') }}</template>
+        <Badge v-else-if="keyState(row, Date.now()) === 'expiring'" variant="warning" size="sm">{{ until(row.expiresAt!) }}</Badge>
+        <template v-else>{{ row.expiresAt ? date(row.expiresAt) : t('ui.never') }}</template>
       </template>
       <template #actions="{ row }">
         <Button variant="ghost" size="sm" :data-action="revoke.name" :data-key="row.id" @click="askRevoke(row)">{{ t('ui.revoke') }}</Button>
@@ -129,7 +131,12 @@ async function confirmRevoke(): Promise<void> {
 .ui-api-key-manager { display: grid; gap: var(--ui-space-4); }
 .ui-api-key-manager__head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--ui-space-3); }
 .ui-api-key-manager__title { font-size: var(--ui-text-lg); }
-.ui-api-key-manager__name { display: block; font-weight: var(--ui-weight-medium); }
-.ui-api-key-manager__prefix { color: var(--ui-muted); font-size: var(--ui-text-sm); }
+.ui-api-key-manager__key { display: grid; gap: var(--ui-space-1); }
+.ui-api-key-manager__name { font-weight: var(--ui-weight-medium); overflow-wrap: normal; }
+.ui-api-key-manager__prefix { color: var(--ui-muted); font-size: var(--ui-text-sm); white-space: nowrap; }
+/* On a phone the card puts Revoke on a row of its own at the end, so the name keeps its width. */
+@container (max-width: 48rem) {
+  .ui-api-key-manager :deep(.ui-table__table td.ui-table__actions) { grid-column: 1 / -1; grid-row: auto; width: auto; justify-content: flex-end; }
+}
 .ui-api-key-manager__scopes { display: flex; flex-wrap: wrap; gap: var(--ui-space-1); }
 </style>

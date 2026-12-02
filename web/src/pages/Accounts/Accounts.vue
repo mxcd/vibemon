@@ -7,6 +7,7 @@ import { calls, live } from '@/api/api'
 import type { AccountItem } from '@/api/types'
 import { useLive, useLiveConnection, useLiveList } from '@/api/vue'
 import { percent } from '@/dates'
+import { reasonOf } from '@/errors'
 import Badge from '@/ui/Badge/Badge.vue'
 import Button from '@/ui/Button/Button.vue'
 import Card from '@/ui/Card/Card.vue'
@@ -39,7 +40,7 @@ async function attempt(action: () => Promise<unknown>, done: string): Promise<bo
     toast({ message: done, variant: 'success' })
     return true
   } catch (error) {
-    toast({ message: t('app.failed', { message: (error as Error).message }), variant: 'danger' })
+    toast({ message: t('app.failed', { message: reasonOf(error) }), variant: 'danger' })
     return false
   }
 }
@@ -55,13 +56,22 @@ const methods = computed(() => [
 ])
 watch(() => form.kind, () => { if (form.kind === 'codex' && form.method === 'token') form.method = 'login' })
 const saving = ref(false)
+const addError = ref('')
 async function addAccount(): Promise<void> {
   saving.value = true
-  const ok = await attempt(() => connection.value.call(calls.addAccount, {}, {
+  addError.value = ''
+  let ok = true
+  try {
+    await connection.value.call(calls.addAccount, {}, {
     kind: form.kind as 'claude' | 'codex', method: form.method as 'login' | 'token' | 'key', credential: form.credential,
     ...(form.email !== '' ? { email: form.email } : {}), ...(form.name !== '' ? { name: form.name } : {}),
     ...(form.method === 'key' ? { budgetUsd: Number(form.budget) || 0 } : {}),
-  }), t('app.accounts.added'))
+    })
+    toast({ message: t('app.accounts.added'), variant: 'success' })
+  } catch (error) {
+    ok = false
+    addError.value = reasonOf(error)
+  }
   saving.value = false
   if (ok) {
     adding.value = false
@@ -75,7 +85,7 @@ watch(managed, (list) => { for (const account of list) reserves[account.id] ??= 
 const shareTo = reactive<Record<string, string | null>>({})
 const candidates = (account: AccountItem) => users.items.value
   .filter((user) => user.id !== account.ownerId && !(account.sharedWith ?? []).includes(user.id) && user.active)
-  .map((user) => ({ value: user.id, label: user.name !== '' ? `${user.name} (${user.email})` : user.email }))
+  .map((user) => ({ value: user.id, label: user.email !== '' ? `${user.name} (${user.email})` : user.name }))
 const removing = ref<AccountItem | undefined>()
 
 const saveReserve = (account: AccountItem) => attempt(() => connection.value.call(calls.setReserve, { id: account.id }, { percent: Number(reserves[account.id]) || 0 }), t('app.accounts.saved'))
@@ -134,7 +144,7 @@ const saveOrder = (kind: 'claude' | 'codex') => attempt(() => connection.value.c
         </template>
         <div class="accounts__body">
           <p class="accounts__meta">{{ account.plan }}<template v-if="account.apiKey"> · API key</template><template v-if="account.reserve > 0"> · keeps {{ percent(account.reserve) }}</template></p>
-          <form class="accounts__row" @submit.prevent="saveReserve(account)">
+          <form v-if="admin" class="accounts__row" @submit.prevent="saveReserve(account)">
             <Field :label="t('app.accounts.reserve')">
               <Input v-model="reserves[account.id]" type="number" min="0" max="100" step="5" name="reserve" size="sm" />
             </Field>
@@ -199,7 +209,7 @@ const saveOrder = (kind: 'claude' | 'codex') => attempt(() => connection.value.c
         </Field>
         <Field v-if="form.method === 'key'" :label="t('app.accounts.name')" required><Input v-model="form.name" name="name" autocomplete="off" /></Field>
         <Field v-if="form.method === 'key'" :label="t('app.accounts.budget')"><Input v-model="form.budget" type="number" min="0" name="budget" /></Field>
-        <Field :label="t('app.accounts.credential')" :hint="t('app.accounts.credentialHint')" required>
+        <Field :label="t('app.accounts.credential')" :hint="t('app.accounts.credentialHint')" :error="addError || undefined" required>
           <Textarea v-model="form.credential" name="credential" :rows="5" />
         </Field>
       </form>

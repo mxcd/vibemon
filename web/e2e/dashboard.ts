@@ -78,8 +78,22 @@ try {
   check(/\d{2}\.\d{2}\.\d{4}, \d{2}:\d{2}/.test(lastRequest), `the runs show German dates (${lastRequest.trim().slice(0, 60)})`)
   await shot(page, 'overview')
 
-  // Accounts: add a setup-token, share it with bob.
+  // Accounts: a refused credential says why, beside the field; then add a setup-token, share it with bob.
   await page.goto(`${base}/accounts`)
+  await page.click('[data-action="addAccount"]')
+  await page.selectOption('select[name="method"]', 'token')
+  await page.fill('input[name="email"]', 'broken@example.com')
+  await page.fill('textarea[name="credential"]', 'bad')
+  await page.click('[data-action="submitAccount"]')
+  const reason = page.getByRole('dialog').locator('textarea[name="credential"]')
+  const said = await page.waitForFunction(() => {
+    const field = document.querySelector('textarea[name="credential"]')
+    const described = field?.getAttribute('aria-describedby')
+    if (field?.getAttribute('aria-invalid') !== 'true' || !described) return ''
+    return document.getElementById(described)?.textContent ?? ''
+  }, undefined, { timeout: 10000 }).then((handle) => handle.jsonValue(), () => '')
+  check((await reason.getAttribute('aria-invalid')) === 'true' && said.includes('setup-token'), `a refused credential shows the server's reason beside the field (${said})`)
+  await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click()
   await page.click('[data-action="addAccount"]')
   await page.selectOption('select[name="method"]', 'token')
   await page.fill('input[name="email"]', 'ada.max@example.com')
@@ -108,6 +122,8 @@ try {
   await page.locator('text=laptop').first().waitFor()
   await page.getByRole('dialog').waitFor({ state: 'hidden' })
   check(!(await page.content()).includes(secret), 'the list never shows the secret')
+  const created = (await page.locator('tr', { hasText: 'laptop' }).first().textContent()) ?? ''
+  check(/\d{2}\.\d{2}\.\d{4}/.test(created) && !/Dec|Jan|Feb|Mar/.test(created), `the keys show German dates (${created.trim().slice(0, 80)})`)
   const usedByKey = await fetch(`${base}/api/v1/me`, { headers: { Authorization: `Bearer ${secret}` } })
   check(usedByKey.status === 403, `an inference-only key cannot read the API (${usedByKey.status})`)
   await shot(page, 'keys')
@@ -117,8 +133,10 @@ try {
   await page.locator('text=carol@example.com').waitFor()
   check(true, 'an admin sees every user')
   await page.goto(`${base}/audit`)
-  await page.locator('td', { hasText: 'addAccount' }).first().waitFor()
-  check(await page.locator('td', { hasText: 'shareAccount' }).count() > 0, 'the audit log records the changes')
+  await page.locator('td', { hasText: 'added the Claude account ada.max@example.com' }).first().waitFor()
+  check(await page.locator('td', { hasText: 'shared ada.max@example.com with Bob Builder' }).count() > 0 &&
+    await page.locator('td', { hasText: 'Ada Lovelace' }).count() > 0 && await page.locator('td', { hasText: 'sso:' }).count() === 0,
+  'the audit log says who did what, by name')
 
   // A phone: no page wider than the screen.
   await page.setViewportSize({ width: 390, height: 844 })
@@ -127,7 +145,28 @@ try {
   const width = await page.evaluate(() => document.documentElement.scrollWidth)
   check(width <= 390, `the overview fits 390 px (${width})`)
   await shot(page, 'overview-390')
+  await page.goto(`${base}/keys`)
+  const name = page.locator('.ui-api-key-manager__name', { hasText: 'laptop' }).first()
+  await name.waitFor()
+  const nameBox = await name.boundingBox()
+  const revokeBox = await page.locator('tr', { hasText: 'laptop' }).first().getByRole('button', { name: 'Revoke' }).boundingBox()
+  const cardBox = await page.locator('tr', { hasText: 'laptop' }).first().boundingBox()
+  check(nameBox !== null && revokeBox !== null && cardBox !== null && nameBox.height < 30 && revokeBox.y > nameBox.y + nameBox.height &&
+    revokeBox.x >= cardBox.x && revokeBox.x + revokeBox.width <= cardBox.x + cardBox.width,
+    'on a phone a key\'s name keeps one line and Revoke has a row of its own')
+  await shot(page, 'keys-390')
   await page.setViewportSize({ width: 1440, height: 900 })
+
+  // A user who is no admin: no Users page by its URL, the rundown says why it is empty.
+  const bobContext = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+  const bobPage = await bobContext.newPage()
+  await bobPage.goto(`${base}/users`)
+  await bobPage.click('[data-action="login"]')
+  await bobPage.click('text=Sign in as bob@example.com')
+  await bobPage.waitForURL(`${base}/`)
+  check(true, 'a user who is no admin lands on the overview instead of the users page')
+  check(await bobPage.getByText('No charts yet.').waitFor({ timeout: 10000 }).then(() => true, () => false), 'an empty rundown says why')
+  await bobContext.close()
 
   // Sign out.
   await page.click('[data-action="logout"]')
