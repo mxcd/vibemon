@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The exposition parses as the text format, and no label value is a worker id or a token.
@@ -14,6 +15,24 @@ func TestMetricsExposition(t *testing.T) {
 	call(s, "POST", "/backend-api/codex/responses", "vmr1.x", nil)
 	call(s, "HEAD", "/api/hello", "", nil)
 	s.metrics.inc("vibemon_proxy_refused_total", "harness", "claude", "reason", "a \"quoted\"\nvalue\\")
+	// Accounts for the gauges: a usable login with cached windows, a dead login, a login whose
+	// refresh was rejected (benched), a Codex key; a live run on the first, one unreported run.
+	v := claudeLogins("a@x.io", "b@x.io", "c@x.io")
+	v["u-b@x.io"].NeedsReauth = true
+	v["codex:key:k"] = &Account{UUID: "codex:key:k", Email: "k", Kind: kindCodex, APIKey: "sk-x"}
+	if err := saveVault(v); err != nil {
+		t.Fatal(err)
+	}
+	later := time.Now().Add(time.Hour)
+	cacheUsage(map[string]Usage{"u-a@x.io": {Session: Gauge{Percent: 12.5, ResetsAt: &later}, Weekly: Gauge{Percent: 40, ResetsAt: &later}, FetchedAt: time.Now()}})
+	benchAccount("u-c@x.io", time.Now().Add(24*time.Hour), "login rejected: vibemon capture --stdin")
+	s.mu.Lock()
+	s.runs[testWorker] = &run{KeyID: claudeKeyID, EndpointID: s.cfg.endpointOf[claudeKeyID], Account: "u-a@x.io",
+		Expires: serveNow.Add(time.Hour).Unix(), FirstAt: serveNow, LastAt: serveNow, Seq: 2, Acked: 1}
+	s.mu.Unlock()
+	s.started = serveNow.Add(-90 * time.Second)
+	s.inflightOf[kindCodex].Add(2)
+	s.dropRankings() // the request above ranked the empty vault; the ranking is cached for 5 s
 
 	w := httptest.NewRecorder()
 	s.opsHandler().ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
@@ -43,15 +62,45 @@ func TestMetricsExposition(t *testing.T) {
 		`vibemon_proxy_requests_total{harness="claude",code="503"} 1`,
 		`vibemon_proxy_requests_total{harness="claude",code="200"} 1`,
 		`vibemon_proxy_refused_total{harness="codex",reason="malformed"} 1`,
-		`vibemon_proxy_refused_total{harness="claude",reason="no-account"} 1`,
+		`vibemon_proxy_inflight{harness="claude"} 0`,
+		`vibemon_proxy_inflight{harness="codex"} 2`,
+		`vibemon_runs{harness="claude",account="a@x.io"} 1`,
+		`vibemon_runs{harness="claude",account="b@x.io"} 0`,
+		`vibemon_account_usable{harness="claude",account="a@x.io"} 1`,
+		`vibemon_account_usable{harness="claude",account="b@x.io"} 0`,
+		`vibemon_account_usable{harness="claude",account="c@x.io"} 0`,
+		`vibemon_account_usable{harness="codex",account="k"} 1`,
+		`vibemon_account_needs_login{harness="claude",account="a@x.io"} 0`,
+		`vibemon_account_needs_login{harness="claude",account="b@x.io"} 1`,
+		`vibemon_account_needs_login{harness="claude",account="c@x.io"} 1`,
+		`vibemon_account_needs_login{harness="codex",account="k"} 0`,
+		`vibemon_account_window_percent{harness="claude",account="a@x.io",window="session"} 12.5`,
+		`vibemon_account_window_percent{harness="claude",account="a@x.io",window="weekly"} 40`,
+		`vibemon_usage_unreported_runs 1`,
+		`vibemon_holo_grants_age_seconds 90`,
 	} {
 		if !strings.Contains(out, want+"\n") {
 			t.Errorf("missing %s in\n%s", want, out)
 		}
 	}
-	for _, secret := range []string{testWorker, claudeToken(), claudeSecret} {
+	for _, secret := range []string{testWorker, claudeToken(), claudeSecret, "sk-x", "u-a@x.io", claudeKeyID} {
 		if strings.Contains(out, secret) {
 			t.Errorf("the metrics carry %q", secret)
 		}
+	}
+
+	// A grants read that answered resets the age; an account that left the vault leaves the gauges.
+	s.mu.Lock()
+	s.grantsAt[s.cfg.endpointOf[claudeKeyID]] = serveNow.Add(-5 * time.Second)
+	s.mu.Unlock()
+	delete(v, "u-c@x.io")
+	if err := saveVault(v); err != nil {
+		t.Fatal(err)
+	}
+	s.dropRankings()
+	w = httptest.NewRecorder()
+	s.opsHandler().ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+	if out := w.Body.String(); !strings.Contains(out, "vibemon_holo_grants_age_seconds 5\n") || strings.Contains(out, "c@x.io") {
+		t.Errorf("after a grants read and a removal:\n%s", out)
 	}
 }

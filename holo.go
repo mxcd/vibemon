@@ -134,6 +134,9 @@ func (s *server) readGrants(ctx context.Context) {
 		outcome := outcomeOf(status, err)
 		s.mu.Lock()
 		s.grantsOK[h.EndpointID] = outcome == "ok"
+		if outcome == "ok" {
+			s.grantsAt[h.EndpointID] = s.now()
+		}
 		s.mu.Unlock()
 		switch {
 		case outcome == "ok":
