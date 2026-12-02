@@ -460,7 +460,7 @@ var chartCache struct {
 func cachedCharts(state panelState, charted []string, r chartRange, now time.Time, server bool) []chartRow {
 	asOf := chartTime(state, now)
 	accounts, _ := json.Marshal(state.Accounts)
-	key := fmt.Sprintf("%s|%d|%s|%v|%v|", historyPath(), asOf.UnixNano(), r.ID, charted, server)
+	key := fmt.Sprintf("%s|%d|%s|%v|%v|%d|", historyPath(), asOf.UnixNano(), r.ID, charted, server, historyVersion.Load())
 	if info, err := os.Stat(historyPath()); err == nil {
 		key += fmt.Sprintf("%d|%d|", info.Size(), info.ModTime().UnixNano())
 	}

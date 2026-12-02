@@ -3,9 +3,13 @@ package core
 import (
 	"bufio"
 	"encoding/json"
+	"log"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
+
+	"github.com/mxcd/vibemon/internal/model"
 )
 
 // The usage history feeds the dashboard's rundown charts: one JSON line per account per poll,
@@ -28,11 +32,58 @@ const (
 
 func historyPath() string { return filepath.Join(stateDir(), "history.jsonl") }
 
+// HistoryStore keeps the samples somewhere else than history.jsonl: vibemon serve's database, so a
+// handed-over history and every poll after it are in one place (plan, scope 3).
+type HistoryStore interface {
+	Append(samples []model.UsageSample) error
+	Since(since time.Time) ([]model.UsageSample, error)
+}
+
+// historyStore is serve's store; nil keeps the file (the desktop, a CLI poll).
+var historyStore atomic.Pointer[HistoryStore]
+
+// historyVersion grows with every append to the store: the chart cache's key, as the file's size and
+// mtime are without one.
+var historyVersion atomic.Int64
+
+// UseHistory makes serve keep its history in store; a history.jsonl from before is moved into it
+// once and renamed history.jsonl.imported.
+func (s *Serve) UseHistory(store HistoryStore) error {
+	if old := readHistory(time.Now().Add(-historyKeep)); len(old) > 0 {
+		if err := store.Append(modelSamples(old)); err != nil {
+			return err
+		}
+		if err := os.Rename(historyPath(), historyPath()+".imported"); err != nil {
+			return err
+		}
+		log.Printf("vibemon serve: %d samples of %s moved into the database", len(old), historyPath())
+	}
+	historyStore.Store(&store)
+	historyVersion.Add(1)
+	return nil
+}
+
+func modelSamples(samples []sample) []model.UsageSample {
+	out := make([]model.UsageSample, 0, len(samples))
+	for _, s := range samples {
+		out = append(out, model.UsageSample{Account: s.Account, At: s.At, Gauges: s.Gauges})
+	}
+	return out
+}
+
 // recordHistory appends one sample per polled account. Lines are far below PIPE_BUF, so O_APPEND
 // keeps the monitor and a concurrent CLI poll from interleaving without a lock.
 func recordHistory(polled map[string]Usage, now time.Time) error {
 	if len(polled) == 0 {
 		return nil
+	}
+	if store := historyStore.Load(); store != nil {
+		var samples []model.UsageSample
+		for key, u := range polled {
+			samples = append(samples, model.UsageSample{Account: key, At: now, Gauges: gaugesOf(u)})
+		}
+		defer historyVersion.Add(1)
+		return (*store).Append(samples)
 	}
 	if err := os.MkdirAll(stateDir(), 0o700); err != nil {
 		return err
@@ -73,6 +124,18 @@ func gaugesOf(u Usage) map[string]float64 {
 // readHistory returns every sample taken at or after since, in file order. The monitor and the
 // CLI may append out of order by a few seconds; chart builders sort per series.
 func readHistory(since time.Time) []sample {
+	if store := historyStore.Load(); store != nil {
+		stored, err := (*store).Since(since)
+		if err != nil {
+			log.Printf("vibemon: the usage history: %v", err)
+			return nil
+		}
+		out := make([]sample, 0, len(stored))
+		for _, s := range stored {
+			out = append(out, sample{At: s.At, Account: s.Account, Gauges: s.Gauges})
+		}
+		return out
+	}
 	f, err := os.Open(historyPath())
 	if err != nil {
 		return nil

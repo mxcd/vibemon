@@ -27,6 +27,8 @@ type Pool interface {
 	Order(kind string) []string
 	SetOrder(kind string, keys []string) error
 	SetReserve(key string, percent float64) error
+	ParseHandover(raw []byte) (*model.Handover, error)
+	ImportHandover(handover *model.Handover) ([]string, error)
 }
 
 // PoolServiceOptions configures the PoolService; every field but Clock is required.

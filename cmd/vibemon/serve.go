@@ -118,6 +118,10 @@ func runServe(args []string) error {
 		engine.MountApp(app.router)
 		engine.AdmitKeys(keyAdmission(app.services))
 		engine.AddReadiness(app.database.Ping)
+		if err := engine.UseHistory(&databaseHistory{repository: app.repositories.history}); err != nil {
+			engine.Close()
+			return err
+		}
 		engine.AddMetrics(func(writer io.Writer) error { return writeMetrics(writer, app.metrics) })
 		pumpPoolChanges(ctx, app.database)
 		log.Printf("vibemon serve: dashboard at %s (database: %s)", configuration.PublicURL, app.database.Dialect())
@@ -150,12 +154,13 @@ type applicationOptions struct {
 
 // application is the dashboard and its API: what serve mounts and the tests drive.
 type application struct {
-	database *database.Database
-	engine   *livewire.Engine
-	router   http.Handler
-	metrics  *prometheus.Registry
-	services *serviceSet
-	done     chan struct{}
+	database     *database.Database
+	engine       *livewire.Engine
+	router       http.Handler
+	metrics      *prometheus.Registry
+	services     *serviceSet
+	repositories *repositorySet
+	done         chan struct{}
 }
 
 func (a *application) close() {
@@ -219,12 +224,17 @@ func wireApplication(ctx context.Context, options *applicationOptions, db *datab
 	if err != nil {
 		return nil, err
 	}
-	router, err := server.NewRouter(&server.Options{Engine: liveEngine, Authentication: identities, Emitter: emitter,
-		Metrics: metrics, Dashboard: web.Handler()})
+	handover, err := controller.NewHandoverController(services.handovers)
 	if err != nil {
 		return nil, err
 	}
-	return &application{database: db, engine: liveEngine, router: router, metrics: metrics, services: services, done: make(chan struct{})}, nil
+	router, err := server.NewRouter(&server.Options{Engine: liveEngine, Authentication: identities, Emitter: emitter,
+		Metrics: metrics, Dashboard: web.Handler(), Handover: handover})
+	if err != nil {
+		return nil, err
+	}
+	return &application{database: db, engine: liveEngine, router: router, metrics: metrics, services: services,
+		repositories: repositories, done: make(chan struct{})}, nil
 }
 
 func openDatabase(ctx context.Context, databaseURL, sqlitePath string) (*database.Database, error) {
@@ -244,29 +254,34 @@ type repositorySet struct {
 	keys     *repository.APIKeyRepository
 	accounts *repository.AccountRepository
 	audit    *repository.AuditRepository
+	history  *repository.HistoryRepository
 }
 
 func newRepositories(db *database.Database) (*repositorySet, error) {
 	options := &repository.Options{Database: db}
 	var set repositorySet
-	var failures [4]error
+	var failures [5]error
 	set.users, failures[0] = repository.NewUserRepository(options)
 	set.keys, failures[1] = repository.NewAPIKeyRepository(options)
 	set.accounts, failures[2] = repository.NewAccountRepository(options)
 	set.audit, failures[3] = repository.NewAuditRepository(options)
+	set.history, failures[4] = repository.NewHistoryRepository(options)
 	return &set, errors.Join(failures[:]...)
 }
 
 type serviceSet struct {
-	users *service.UserService
-	keys  *service.APIKeyService
-	pool  *service.PoolService
-	audit *service.AuditService
+	users     *service.UserService
+	keys      *service.APIKeyService
+	pool      *service.PoolService
+	audit     *service.AuditService
+	handovers *service.HandoverService
 }
 
 func newServices(c *configuration, db *database.Database, repositories *repositorySet, options *applicationOptions) (*serviceSet, error) {
 	var set serviceSet
-	var failures [4]error
+	var failures [5]error
+	set.handovers, failures[4] = service.NewHandoverService(&service.HandoverServiceOptions{Pool: options.Pool,
+		AccountRepository: repositories.accounts, HistoryRepository: repositories.history, AuditRepository: repositories.audit})
 	set.users, failures[0] = service.NewUserService(&service.UserServiceOptions{UserRepository: repositories.users,
 		AuditRepository: repositories.audit, UnitOfWork: db, AdminEmails: c.AdminEmails})
 	set.keys, failures[1] = service.NewAPIKeyService(&service.APIKeyServiceOptions{APIKeyRepository: repositories.keys,
@@ -308,6 +323,34 @@ func keyAdmission(services *serviceSet) *core.KeyAdmission {
 		},
 		Usable: services.pool.UsableAccounts,
 	}
+}
+
+// databaseHistory is core's history store on the database: serve's polls and a handed-over history
+// in one place, kept historyRetention (plan, scope 3).
+type databaseHistory struct {
+	repository *repository.HistoryRepository
+	sweptAt    time.Time
+}
+
+// historyRetention is how long samples stay: twice the rundown's longest range.
+const historyRetention = 28 * 24 * time.Hour
+
+func (h *databaseHistory) Append(samples []model.UsageSample) error {
+	ctx := context.Background()
+	if _, err := h.repository.Append(ctx, samples); err != nil {
+		return err
+	}
+	if now := time.Now(); now.Sub(h.sweptAt) > time.Hour { // the monitor's one goroutine appends
+		h.sweptAt = now
+		if _, err := h.repository.DeleteBefore(ctx, now.Add(-historyRetention)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (h *databaseHistory) Since(since time.Time) ([]model.UsageSample, error) {
+	return h.repository.Since(context.Background(), since)
 }
 
 // pumpPoolChanges publishes the virtual table pool when the engine's state changed, at most twice a

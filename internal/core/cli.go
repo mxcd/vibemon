@@ -71,6 +71,10 @@ func Main() {
 		err = cmdCodexAdd(os.Args[3:])
 	case "add-key":
 		err = cmdAddKey(os.Args[2:])
+	case "remote":
+		err = cmdRemote(os.Args[2:])
+	case "handover":
+		err = cmdHandover(os.Args[2:])
 	case "run-token":
 		err = cmdRunToken(os.Args[2:])
 	case "order":
@@ -148,6 +152,15 @@ func usageText() {
                            $VIBEMON_STATE/server.json)
   vibemon run-token --key <keyId> --worker <uuid> [--ttl 1h] [--config <file>]
                            print a run token made with a configured secret, for checks
+  vibemon handover --server <url> [--yes] [<email>...]
+                           hand this Mac's accounts (all but Claude Code's login, or the ones
+                           named), their history and reserves to a vibemon serve, which becomes their
+                           only refresher; they are forgotten here once it stored them (the API key,
+                           scope write, in VIBEMON_SERVER_KEY; quit the menu bar app first)
+  vibemon remote status | env
+                           a vibemon serve as seen from here (VIBEMON_SERVER, VIBEMON_SERVER_KEY):
+                           its accounts you may use, or the exports that send Claude Code and
+                           codex through it
   vibemon version          print the version of this build`)
 }
 

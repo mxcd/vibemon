@@ -250,3 +250,34 @@ func TestChangesPublishOnCommitOnly(t *testing.T) {
 		}
 	})
 }
+
+func TestUsageHistory(t *testing.T) {
+	testdatabase.ForEachDialect(t, func(t *testing.T, db *database.Database) {
+		ctx := context.Background()
+		history, err := NewHistoryRepository(&Options{Database: db})
+		if err != nil {
+			t.Fatal(err)
+		}
+		samples := []model.UsageSample{
+			{Account: "a", At: at.Add(-48 * time.Hour), Gauges: map[string]float64{"Session": 10}},
+			{Account: "a", At: at, Gauges: map[string]float64{"Session": 42, "Weekly": 61.5}},
+			{Account: "b", At: at, Gauges: map[string]float64{"Weekly": 3}},
+		}
+		if added, err := history.Append(ctx, samples); err != nil || added != 3 {
+			t.Fatalf("Append = %d, %v", added, err)
+		}
+		if added, err := history.Append(ctx, samples); err != nil || added != 0 {
+			t.Fatalf("a second Append of the same samples = %d, %v", added, err)
+		}
+		recent, err := history.Since(ctx, at.Add(-time.Hour))
+		if err != nil || len(recent) != 2 || recent[0].Gauges["Weekly"] != 61.5 || !recent[0].At.Equal(at) {
+			t.Fatalf("Since = %+v, %v", recent, err)
+		}
+		if dropped, err := history.DeleteBefore(ctx, at.Add(-time.Hour)); err != nil || dropped != 1 {
+			t.Fatalf("DeleteBefore = %d, %v", dropped, err)
+		}
+		if count, err := history.Count(ctx); err != nil || count != 2 {
+			t.Fatalf("Count = %d, %v", count, err)
+		}
+	})
+}

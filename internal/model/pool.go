@@ -125,3 +125,28 @@ type Overview struct {
 	Order      []string
 	CodexOrder []string
 }
+
+// UsageSample is one account's windows at one poll: the percents by gauge label (Session, Weekly,
+// the model names), as the rundown charts read them.
+type UsageSample struct {
+	Account string
+	At      time.Time
+	Gauges  map[string]float64
+}
+
+// Handover is what a Mac hands a server (plan, scope 3): its accounts with their credentials, opaque
+// to everything but core, which wrote them and reads them back; their usage history and reserves.
+type Handover struct {
+	Version   int
+	CreatedAt time.Time
+	Accounts  []HandoverAccount
+	History   []UsageSample
+	Reserves  map[string]float64
+}
+
+// HandoverAccount is one account of a handover: the vault entry as core stores it and, for a pooled
+// ChatGPT login, its auth.json.
+type HandoverAccount struct {
+	Entry     []byte
+	CodexAuth []byte
+}

@@ -47,6 +47,12 @@ type AuditLog struct {
 	DurationMs int64
 }
 
+type UsageSample struct {
+	AccountKey string
+	At         time.Time
+	Gauges     string
+}
+
 type User struct {
 	ID          string
 	Issuer      string

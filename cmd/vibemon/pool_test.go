@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -8,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mxcd/vibemon/internal/core"
 	"github.com/mxcd/vibemon/internal/model"
 )
 
@@ -175,4 +177,29 @@ func (p *fakePool) SetReserve(key string, percent float64) error {
 		}
 	}
 	return errors.New("no such account")
+}
+
+func (p *fakePool) ParseHandover(raw []byte) (*model.Handover, error) { return core.ParseHandover(raw) }
+
+func (p *fakePool) ImportHandover(handover *model.Handover) ([]string, error) {
+	var keys []string
+	for _, imported := range handover.Accounts {
+		var entry struct {
+			UUID  string `json:"uuid"`
+			Email string `json:"email"`
+			Kind  string `json:"kind"`
+		}
+		if err := json.Unmarshal(imported.Entry, &entry); err != nil {
+			return nil, err
+		}
+		kind := entry.Kind
+		if kind == "" {
+			kind = model.KindClaude
+		}
+		if _, err := p.add(model.PoolAccount{Key: entry.UUID, Kind: kind, Email: entry.Email, HasLogin: true}); err != nil {
+			return nil, err
+		}
+		keys = append(keys, entry.UUID)
+	}
+	return keys, nil
 }
