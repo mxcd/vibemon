@@ -217,10 +217,10 @@ mode") is the hosted service of holo's factory. Its rules on top of the six abov
   exactly one refresher. The server never calls `switchTo`, `takeOver`, `moveOffLimit`,
   `activeCreds` or `ccOAuth`, and never reads or writes Claude Code's credentials.
 - **Lock order:** `monitor.mu` (the poll), then `vault.lock` (`vaultLock`, which fails closed:
-  without the lock nothing is refreshed), then `fleet.json.lock`, and a Codex home's
+  without the lock nothing is refreshed), then `fleet.json.lock` (also taken alone, as by a bench on the request path), and a Codex home's
   `.vibemon-refresh.lock` alone or under `vault.lock`, never with `vault.lock` taken after it.
-  `server.mu` is a leaf: nothing else is taken while it is held, and no file or network call
-  happens under it.
+  `server.mu` is a leaf but for `metrics.mu`, itself a leaf, taken under it to count: nothing
+  else is taken while it is held, and no file or network call happens under it.
 - **holo's contract** (plan section 6, holo's phase 2 C7.6 and C8): grants at
   `GET /api/v1/vibemon-endpoints/{endpointId}/grants`, usage at `POST /api/v1/vibemon/usage`, both
   with the endpoint's key; `holo.url` carries no path. Totals, never increments.

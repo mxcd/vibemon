@@ -234,9 +234,14 @@ deploy/vibemon --` or `docker exec -i vibemon`.
 | Account | Procedure |
 |---------|-----------|
 | Claude setup-token | `claude setup-token` on any machine with a browser; then `<prefix> vibemon add-token you@example.com < token.txt`; delete the file |
-| Claude login | on a Linux machine or container with `claude`: `CLAUDE_CONFIG_DIR=$(mktemp -d) claude auth login`; then `<prefix> vibemon capture --stdin < "$CLAUDE_CONFIG_DIR/.credentials.json"`; then delete that directory. Never log out there and never use it again. On macOS the login goes to the keychain, so do this on Linux |
-| ChatGPT login | `CODEX_HOME=$(mktemp -d) codex login`; then `<prefix> vibemon codex add --auth-stdin < "$CODEX_HOME/auth.json"`; delete the directory |
+| Claude login | on a Linux machine or container with `claude`: `d=$(mktemp -d); CLAUDE_CONFIG_DIR=$d claude auth login; <prefix> vibemon capture --stdin < "$d/.credentials.json"; rm -rf "$d"`. Never log out there and never use the directory again. On macOS the login goes to the keychain, so do this on Linux |
+| ChatGPT login | `d=$(mktemp -d); CODEX_HOME=$d codex login; <prefix> vibemon codex add --auth-stdin < "$d/auth.json"; rm -rf "$d"` |
 | API key | `<prefix> vibemon add-key [--kind codex] [--budget 200] <name> < key.txt` (`--budget`: US dollars per month, counted by vibemon) |
+
+The directory goes into a variable of its own on purpose: `CLAUDE_CONFIG_DIR=$(mktemp -d) claude
+...` sets it for that one command only, so a later `$CLAUDE_CONFIG_DIR` is your shell's own value,
+your live login when you have one exported: piped into the server, it would be refreshed there and
+log you out.
 
 Then `<prefix> vibemon order auto <name of a key>` (the order; an order without a Claude account
 reads as `auto`, and a key the order does not name goes after every subscription account) and
@@ -287,8 +292,10 @@ Adjust before the first deploy:
   package. Make it public in the package settings, or give the cluster a pull secret. The package's
   first push must come from that workflow, never from a laptop, or the workflow can never write it.
 
-An upgrade is a new image tag: the pod stops, and the next one starts 10 to 20 s later. Sessions
-retry meanwhile. A rotation of a token secret takes three steps:
+An upgrade is a new image tag. With `Recreate`, the old pod closes its public listener at SIGTERM
+and drains the streams in flight for up to `drainSeconds` (100 s), then the next pod starts (10 to
+20 s). So new requests get no answer for up to about two minutes. Claude Code retries for about
+three; lower `drainSeconds` for a shorter gap at the cost of cutting long streams. A rotation of a token secret takes three steps:
 1. Add the new key id and secret to the Secret and to `server.json`, and let the pod restart.
 2. Activate the new secret in holo.
 3. Remove the old pair once the longest `maxRunSeconds` of the endpoint's roles plus one hour has
@@ -345,32 +352,27 @@ retry meanwhile. A rotation of a token secret takes three steps:
 | `vibemon_holo_grants_age_seconds` | gauge | age of the oldest endpoint's last answered grants read (from the start until the first) |
 | `vibemon_state_reset_total{file}` | counter | state files set aside at start because they did not parse |
 
-Alert rules worth having:
+Alert rules: [`deploy/prometheus/rules.yml`](deploy/prometheus/rules.yml), tested by
+`rules_test.yml` with promtool (`just rules-test`, needs Docker).
+- **`VibemonCredentialDead`:** `needs_login`, any dead credential.
+- **`VibemonNoUsableAccount`:** no account of a harness usable for any model for 5 minutes.
+- **`VibemonNoAccount`:** a harness without accounts at all. There is one rule per harness; delete
+  the codex one on a server without a codex endpoint.
+- **`VibemonHoloGrantsStale`:** the grants age is above 120 s.
+- **`VibemonHoloConfigError`:** `refused` calls (before holo's release 2b the usage 404s count here
+  too).
+- **`VibemonUsageUnreported`:** totals are waiting and holo acknowledged no usage call for an hour,
+  for 15 minutes.
+- **`VibemonUnpricedModel`:** the unpriced tokens grew in the last hour, or their series appeared.
+- **`VibemonStateReset`:** `vibemon_state_reset_total > 0`, until the next restart.
 
-```yaml
-groups:
-  - name: vibemon
-    rules:
-      - alert: VibemonCredentialDead          # renew it: capture --stdin, add-token, add-key, codex add --auth-stdin
-        expr: vibemon_account_needs_login == 1
-      - alert: VibemonNoUsableAccount         # every account of a harness is benched, full on every model, or dead
-        expr: max by (harness) (vibemon_account_usable) == 0
-        for: 5m
-      - alert: VibemonHoloGrantsStale         # ended runs' tokens stay valid while this grows
-        expr: vibemon_holo_grants_age_seconds > 120
-      - alert: VibemonHoloConfigError         # a wrong holo.endpointId or keyFile; before holo's release 2b, usage 404s count here too
-        expr: increase(vibemon_holo_calls_total{outcome="refused"}[15m]) > 0
-      - alert: VibemonUsageUnreported         # holo does not acknowledge usage: the backlog grows
-        expr: vibemon_usage_unreported_runs > 0 and delta(vibemon_usage_unreported_runs[1h]) > 0
-        for: 1h
-      - alert: VibemonUnpricedModel           # a model the price table lacks: costs are upper bounds; update pricesFile
-        expr: increase(vibemon_usage_unpriced_tokens_total[1h]) > 0
-      - alert: VibemonStateReset              # runs.json was torn and set aside: check the log for lost spend
-        expr: increase(vibemon_state_reset_total[1h]) > 0
-```
+The server's counters start again at every restart, and a counter whose first sample is already
+above 0 shows no `increase()`. The rules on rare counters are written for that.
 
-**Logs** go to stderr. Each request whose token was valid gets one line: method, the escaped path
-cut at 200 bytes, status, worker id, account, and a refusal's reason. A token, an `Authorization` or
+**Logs** go to stderr. A request gets one line when it is admitted, or refused after its token
+checked out (rows 9 to 14 of plan 8.1: harness, websocket, path, body, run-busy, no-account): method,
+the escaped path cut at 200 bytes, status, worker id, account, and a refusal's reason. An ended
+run's refusal is counted only. A token, an `Authorization` or
 `x-api-key` value, a body or a query string never appears in the log. Requests refused before their
 token checked out are counted, not logged.
 
@@ -379,7 +381,9 @@ token checked out are counted, not logged.
 Everything below `serve`'s admission ran against local stand-ins and an `httptest` holo at holo's
 exact paths. The image was built for amd64 and arm64 and run as above, read-only with every
 capability dropped. It answered `/healthz`, refused a request without a token, admitted one from
-`vibemon run-token`, took a key over `docker exec -i`, and set aside a torn `runs.json`. None of the
+`vibemon run-token`, and took a key over `docker exec -i`. An image built from the tree of a954ecb
+also started on a volume holding a torn `runs.json` and logged the set-aside (`TestCorruptRunsAreSetAside`
+covers it in the tests). None of the
 checks that need a real upstream, a real session or a cluster has run yet:
 
 | Check | Open: what settles it |

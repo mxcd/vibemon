@@ -27,6 +27,10 @@ check: test
 image:
     docker build --build-arg VERSION={{version}} -t vibemon:{{version}} .
 
+# The alert rules of deploy/prometheus against their tests: promtool in a container (needs Docker).
+rules-test:
+    docker run --rm -v "$PWD/deploy/prometheus":/r:ro -w /r --entrypoint promtool prom/prometheus:v3.5.0 test rules rules_test.yml
+
 run: build
     ./{{bin}}
 

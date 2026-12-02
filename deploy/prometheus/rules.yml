@@ -1,0 +1,56 @@
+# Alert rules for vibemon serve (README, "Dashboard, health, metrics, alerts"). Tested by
+# rules_test.yml: `just rules-test` (promtool in a container).
+#
+# The server's counters live in memory: a restart starts them again, and the first sample of a
+# counter that is already above 0 shows no increase(). Rules on a rare counter therefore also fire
+# when the series is above 0 and did not exist an hour before.
+groups:
+  - name: vibemon
+    rules:
+      # Renew it: capture --stdin, add-token, add-key, codex add --auth-stdin. Any dead credential:
+      # a login, or a login, setup-token or key upstream rejected.
+      - alert: VibemonCredentialDead
+        expr: vibemon_account_needs_login == 1
+
+      # Every account of a harness is benched, full on every model, or dead.
+      - alert: VibemonNoUsableAccount
+        expr: max by (harness) (vibemon_account_usable) == 0
+        for: 5m
+
+      # A harness without any account has no series for the rule above. One rule per harness the
+      # server serves: delete the codex one for a server without a codex endpoint.
+      - alert: VibemonNoAccount
+        expr: absent(vibemon_account_usable{harness="claude"})
+        for: 5m
+        labels: {harness: claude}
+      - alert: VibemonNoAccount
+        expr: absent(vibemon_account_usable{harness="codex"})
+        for: 5m
+        labels: {harness: codex}
+
+      # Ended runs' tokens stay valid while this grows.
+      - alert: VibemonHoloGrantsStale
+        expr: vibemon_holo_grants_age_seconds > 120
+
+      # A wrong holo.endpointId or keyFile. Before holo's release 2b, usage 404s count here too.
+      - alert: VibemonHoloConfigError
+        expr: increase(vibemon_holo_calls_total{outcome="refused"}[15m]) > 0
+
+      # Totals are waiting and holo acknowledged no usage call for an hour. Before holo's release 2b
+      # the usage 404 counts as acknowledged, so nothing waits and this stays quiet.
+      - alert: VibemonUsageUnreported
+        expr: vibemon_usage_unreported_runs > 0 unless on() increase(vibemon_holo_calls_total{call="usage",outcome="ok"}[1h]) > 0
+        for: 15m
+
+      # A model the price table lacks: its costs are upper bounds. Update pricesFile. Fires for an
+      # hour after the tokens last grew, or after the series appeared (the first unpriced answer
+      # after a restart).
+      - alert: VibemonUnpricedModel
+        expr: |
+          increase(vibemon_usage_unpriced_tokens_total[1h]) > 0
+          or (vibemon_usage_unpriced_tokens_total > 0 unless vibemon_usage_unpriced_tokens_total offset 1h)
+
+      # runs.json did not parse and was set aside at start: the log names the file and the key
+      # accounts whose month's spend restarted at 0. Fires until the next restart.
+      - alert: VibemonStateReset
+        expr: vibemon_state_reset_total > 0
