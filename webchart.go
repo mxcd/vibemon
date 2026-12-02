@@ -115,6 +115,39 @@ func (n paceNote) Label() string {
 	return n.Text + " · " + n.Word
 }
 
+// lines are the heights of every line the template draws across the plot: the grid at 0, 50 and
+// 100, the severity lines it shows, the reserve's and the pool's.
+func (c chart) lines() []float64 {
+	out := []float64{yOf(0), yOf(50), yOf(100)}
+	for _, pct := range []float64{80, 95} {
+		if c.Below(pct) {
+			out = append(out, yOf(pct))
+		}
+	}
+	if c.Reserve > 0 {
+		out = append(out, c.KeepY)
+	}
+	if c.Stop > 0 {
+		out = append(out, c.StopY)
+	}
+	return out
+}
+
+// clearBaseline is the first baseline at or under from whose text (about 11 units above the
+// baseline, 4 under it) no line in lines runs through.
+func clearBaseline(from float64, lines []float64) float64 {
+	y := from
+	for moved := true; moved; {
+		moved = false
+		for _, l := range lines {
+			if l >= y-11 && l <= y+4 {
+				y, moved = l+15, true
+			}
+		}
+	}
+	return y
+}
+
 // KeptHeight is the height of the band above the reserve's line.
 func (c chart) KeptHeight() float64 { return c.KeepY - plotY0 }
 
@@ -392,10 +425,7 @@ func buildCharts(state panelState, samples []sample, charted map[string]bool, r 
 			// The ceiling, not the reserve, sets the budget: a plain line where the pool stops.
 			if budgetPct < 100-a.Reserve {
 				c.Stop, c.StopY = budgetPct, yOf(budgetPct)
-				c.StopLabelY = c.StopY - 4
-				if c.StopY-plotY0 < 14 {
-					c.StopLabelY = c.StopY + 13
-				}
+				c.StopLabelY = clearBaseline(c.StopY-4, c.lines())
 			}
 			if c.Schedule = schedule(g.Gauge, g.length, budgetPct, since, asOf); c.Schedule != nil {
 				c.Pace = paceOf(window{&g.Gauge, g.length}.pace(budgetPct, asOf))

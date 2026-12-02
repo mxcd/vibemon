@@ -649,6 +649,15 @@ func TestChartsJudgeLikeThePool(t *testing.T) {
 	}
 	server = false
 
+	// The label keeps clear of every line drawn across the plot: its text box, about 11 units above
+	// the baseline and 4 below, holds none of them.
+	if got := weekly("c@x.io"); true {
+		for _, line := range got.lines() {
+			if line >= got.StopLabelY-11 && line <= got.StopLabelY+4 {
+				t.Errorf("the stop label at %.1f runs into the line at %.1f", got.StopLabelY, line)
+			}
+		}
+	}
 	// A reserve below the ceiling sets the budget: the band, no second line.
 	c.Reserve = 25
 	if got := weekly("c@x.io"); got.Reserve != 25 || got.Stop != 0 || got.KeepY != yOf(75) {

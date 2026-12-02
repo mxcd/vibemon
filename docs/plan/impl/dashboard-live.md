@@ -28,7 +28,9 @@ Each chart (one account, one gauge) gets, besides the usage line:
   limits (`Extra`) never gate and get none.
 - **Where the pool stops**, when the ceiling rather than the reserve sets the budget (a Codex
   account without a reserve, or with one under 10 %): a plain line at the ceiling labelled "pool
-  stops at 90%", no band. Neither a reserve nor a ceiling under 100: no line.
+  stops at 90%", no band. Neither a reserve nor a ceiling under 100: no line. Its label takes the
+  first place at or under the line whose text no drawn line runs through (fix round 2: at 90 % it
+  sat on the dashed 80 % line).
 - **Schedule line**, thin and dashed: from 0 % at the current window's start (`reset - length`) to
   the budget at the reset, clipped to the visible range. Length: 5 h for a session, 7 days for a
   week or a Claude per-model window, `Gauge.WindowSeconds` when the API names one; an `Extra`
