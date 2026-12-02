@@ -60,8 +60,7 @@ func TestAssignSession(t *testing.T) {
 // a is Claude Code's login (OLD-ACCESS in the keychain, a stale copy in the vault), b and c are
 // parked with tokens good for a day, nothing has usage numbers. Upstream records every request as
 // token:body, refuses the refused tokens for their weekly limit the way the real 429 of 31.10.2026
-// did, answers the rejected ones 401 and echoes the rest. moved counts the switches of the login,
-// held is what the monitor would report as switched to by hand.
+// did, answers the rejected ones 401 and echoes the rest. moved counts the switches of the login.
 type sessionRig struct {
 	base string
 	v    Vault
@@ -70,7 +69,6 @@ type sessionRig struct {
 	mu                         sync.Mutex
 	requests                   []string
 	moved                      int
-	held                       string
 	notices, refused, rejected []string
 }
 
@@ -142,11 +140,6 @@ func sessionProxy(t *testing.T, refused ...string) *sessionRig {
 		moveOn: func(limited proxyCreds, earlier []proxyCreds, until time.Time, reason string) error {
 			r.set(func(r *sessionRig) { r.moved++ })
 			return moveOnLimit(limited, earlier, until, reason)
-		},
-		held: func(key string) bool {
-			r.mu.Lock()
-			defer r.mu.Unlock()
-			return key == r.held
 		},
 		notify: func(msg string) { r.set(func(r *sessionRig) { r.notices = append(r.notices, msg) }) },
 	}
@@ -552,11 +545,11 @@ func TestSessionReserveIsHard(t *testing.T) {
 		t.Errorf("one notice for the panel: %q", n)
 	}
 
-	r.set(func(r *sessionRig) { r.held = "uuid-a" })
+	recordLogin("uuid-a", true) // what vibemon switch, the panel or the tray write
 	if status, _ := post("s1"); status != 200 || strings.Join(r.seen(), " ") != "OLD-ACCESS:s1" {
 		t.Errorf("a login held by hand runs to its real limit: %d, upstream %v", status, r.seen())
 	}
-	r.set(func(r *sessionRig) { r.held = "" })
+	releaseHold()
 	at(100, 0)
 	if post("s2"); strings.Join(r.seen()[1:], " ") != "OLD-ACCESS:s2" {
 		t.Errorf("no reserve involved: the request goes upstream as before, upstream saw %v", r.seen())

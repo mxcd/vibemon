@@ -596,6 +596,7 @@ func takeOver(v Vault, from string, cands []candidate) (*Account, error) {
 		if err := switchTo(v, a.UUID); err != nil {
 			return nil, err
 		}
+		recordLogin(a.UUID, false)
 		return a, nil
 	}
 	return nil, errNoClaudeAccount

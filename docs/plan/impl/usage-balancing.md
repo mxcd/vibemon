@@ -69,11 +69,16 @@ run (review round 2: it was refused only with nothing runnable, and a login miss
 was never seen as over its reserve). The same answer goes back when the replay after a limit finds
 only the login left, held back by its reserve, instead of the refused account's 429 (review round
 2). No reserve involved (the accounts simply at 100%): the request goes upstream as before and
-its 429 passes through. A login held by hand runs to its real limit; the monitor shares `held` with
-the proxy (`proxyHooks.held`).
+its 429 passes through. A login held by hand runs to its real limit.
 
-Exception: the account Claude Code was switched to by hand (the monitor's `held`) stays until its
-real limit, not its budget. MaPa working on a reserve account himself is the reserve's purpose.
+Exception: the account Claude Code was switched to by hand stays until its real limit, not its
+budget. MaPa working on a reserve account himself is the reserve's purpose. The hold is recorded in
+`fleet.json` (`loginRecord`: account, by hand or not, since when), written by every switch:
+`vibemon switch`, the panel and the tray by hand, `takeOver` (auto-switch, a limit) not, a login
+vibemon did not make by hand once a poll sees it (`noteLogin`); arming auto-switch releases it. The
+monitor and the proxy, in the app or a separate process, read it there (review round 2: it lived in
+the app's memory, was known only after the next poll, was lost at a restart and never reached a
+separate `vibemon proxy`).
 
 `migrateAccountKey` moves a reserve entry with its key. An entry whose account left the vault is
 dropped the next time a reserve is saved (`vibemon reserve`, the settings window): `savePrefs` is

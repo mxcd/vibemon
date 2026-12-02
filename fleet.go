@@ -41,7 +41,44 @@ type fleetState struct {
 	Usage   map[string]Usage      `json:"usage,omitempty"` // by vault key, written by the monitor
 	Turns   []turn                `json:"turns,omitempty"`
 	Bench   map[string]benchEntry `json:"bench,omitempty"`
+	Login   *loginRecord          `json:"login,omitempty"`
 	Updated time.Time             `json:"updated"`
+}
+
+// loginRecord is who last made an account Claude Code's login. One made by hand (the panel, the tray,
+// vibemon switch, or a login vibemon did not make) holds: auto-switch leaves it while it is usable,
+// and the auth proxy lets it run past its reserve to its real limit. Kept here, the hold survives a
+// restart and a separate vibemon proxy reads it as the app does.
+type loginRecord struct {
+	Account string    `json:"account"`
+	ByHand  bool      `json:"byHand,omitempty"`
+	Since   time.Time `json:"since"`
+}
+
+func (st *fleetState) heldByHand(key string) bool {
+	return st.Login != nil && st.Login.ByHand && st.Login.Account == key
+}
+
+// recordLogin notes that key became Claude Code's login, by hand or not. Callers hold vault.lock
+// across the switch and this, as a poll holds it across its read, so a poll never sees the one
+// without the other.
+func recordLogin(key string, byHand bool) *loginRecord {
+	rec := &loginRecord{Account: key, ByHand: byHand, Since: time.Now()}
+	if _, err := updateFleet(func(st *fleetState) { st.Login = rec }); err != nil {
+		fmt.Fprintln(os.Stderr, "vibemon: could not record the login:", err)
+	}
+	return rec
+}
+
+// releaseHold ends a hold by hand: arming auto-switch hands the choice back to the order.
+func releaseHold() {
+	if _, err := updateFleet(func(st *fleetState) {
+		if st.Login != nil {
+			st.Login.ByHand = false
+		}
+	}); err != nil {
+		fmt.Fprintln(os.Stderr, "vibemon: could not release the hold:", err)
+	}
 }
 
 func fleetPath() string { return filepath.Join(stateDir(), "fleet.json") }

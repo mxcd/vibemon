@@ -150,12 +150,10 @@ type authProxy struct {
 }
 
 // proxyHooks is what the auth proxy asks of a monitor in the same process: what a limit on the login
-// does (moveOn), where a notice goes, and which account Claude Code was switched to by hand. Each
-// may be nil.
+// does (moveOn) and where a notice goes. Either may be nil.
 type proxyHooks struct {
 	moveOn moveOnFunc
 	notify func(string)
-	held   func(key string) bool
 }
 
 // newAuthProxy forwards everything to upstream unchanged except the credentials: Authorization
@@ -318,7 +316,7 @@ func (p *authProxy) creds(session string) (proxyCreds, error) {
 // the 429 that comes back moves it.
 func (p *authProxy) loginCreds(active proxyCreds, activeKey string, view poolView) (proxyCreds, error) {
 	login, reserved := view.reserveOnly(activeKey)
-	if reserved && (p.hooks.held == nil || !p.hooks.held(activeKey)) {
+	if reserved && !view.st.heldByHand(activeKey) {
 		until, claim := firstReturn(append(slices.Clone(view.skipped), login), time.Now())
 		return proxyCreds{}, &allReservedError{until: until, claim: claim}
 	}

@@ -441,9 +441,9 @@ least 5 minutes after the last switch, a switch that only balances 15. The login
 sessions off the proxy and for requests without a session id; a session on the proxy keeps its own
 account. A switch you make by hand (panel, tray or `vibemon switch`) holds until that
 account is no longer usable, listed in the order or not, up to its real limit even past a reserve;
-turning auto-switch on hands the choice back to the order. (Any switch the app did not make counts as
-one by hand, including one by a separate `vibemon proxy`, which only happens when the app's own
-proxy could not take the port.)
+turning auto-switch on hands the choice back to the order. Every switch records who made it in
+`fleet.json`, so a hold survives a restart of the app and a separate `vibemon proxy` honours it too;
+a login vibemon did not make (`claude auth login`) counts as one by hand once a poll has seen it.
 
 The hard case, an account refused mid-session, does not wait for a poll: the auth proxy handles it
 on the spot, auto-switch or not. A session off the proxy keeps its account until it restarts.

@@ -526,8 +526,8 @@ func TestMonitorMoveOnLimit(t *testing.T) {
 		t.Fatal("m.mu is still held")
 	}
 	m.mu.Unlock()
-	if m.lastActive != "uuid-b" || !strings.Contains(m.state.Notice, "switched to b@x.io") || len(m.switched) != 1 {
-		t.Errorf("lastActive %q, notice %q, re-poll asked %d", m.lastActive, m.state.Notice, len(m.switched))
+	if l := readFleet().Login; l == nil || l.Account != "uuid-b" || l.ByHand || !strings.Contains(m.state.Notice, "switched to b@x.io") || len(m.switched) != 1 {
+		t.Errorf("login %+v, notice %q, re-poll asked %d", l, m.state.Notice, len(m.switched))
 	}
 
 	// b is refused too and nothing is left: an error, a notice, and the lock free again.

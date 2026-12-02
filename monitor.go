@@ -98,11 +98,6 @@ type monitor struct {
 	density        density
 	autoSwitch     bool
 	lastAutoSwitch time.Time
-	// lastActive is the account this monitor last saw active or made active. When the next poll
-	// finds another one, a switch was made by hand (panel, tray, vibemon switch), and held keeps
-	// auto-switch off it until it is no longer usable: an explicit choice outranks the order.
-	lastActive string
-	held       heldAccount
 	// switched wakes the poll loop for a re-poll after the auth proxy moved accounts. nil in a
 	// monitor no loop runs for (tests), where the wake-up is dropped.
 	switched chan struct{}
@@ -120,17 +115,6 @@ type backoffState struct {
 	failures int
 	reason   string
 }
-
-// heldAccount is the account switched to by hand. The auth proxy reads it without m.mu, which a poll
-// holds across its HTTP calls.
-type heldAccount struct{ v atomic.Value }
-
-func (h *heldAccount) get() string {
-	s, _ := h.v.Load().(string)
-	return s
-}
-
-func (h *heldAccount) set(key string) { h.v.Store(key) }
 
 // penalise records a failed fetch and returns how long that account is now benched. The server's
 // own Retry-After wins over our guess whenever it sends one.
@@ -191,8 +175,7 @@ func newMonitor() *monitor {
 // one server, not the app.
 func (m *monitor) run() {
 	go m.serveWeb()
-	hooks := proxyHooks{moveOn: m.moveOnLimit, held: func(key string) bool { return m.held.get() == key },
-		notify: func(msg string) { go m.notify(msg) }}
+	hooks := proxyHooks{moveOn: m.moveOnLimit, notify: func(msg string) { go m.notify(msg) }}
 	claude := func() error {
 		err := serveProxy(hooks, m.sessions)
 		m.proxyElsewhere.Store(true)
@@ -246,9 +229,8 @@ func (m *monitor) repoll() {
 
 // moveOnLimit is what the auth proxy in this process does about a usage limit: moveOffLimit, with
 // the notice in the panel (or the journal) at once and a re-poll after a switch. It runs whatever
-// the auto-switch toggle says: a refused account is of no use to anyone until its reset.
-//
-// m.mu is held across the move, so the next poll cannot mistake the switch for one made by hand.
+// the auto-switch toggle says: a refused account is of no use to anyone until its reset. m.mu is
+// held across the move, so the poll's notice and the switch's do not cross.
 func (m *monitor) moveOnLimit(limited proxyCreds, earlier []proxyCreds, until time.Time, reason string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock() // a panic in here must not leave every poll and every later limit waiting
@@ -258,7 +240,7 @@ func (m *monitor) moveOnLimit(limited proxyCreds, earlier []proxyCreds, until ti
 		m.publish()
 	}
 	if to != nil {
-		m.lastAutoSwitch, m.lastActive = time.Now(), to.UUID
+		m.lastAutoSwitch = time.Now()
 		select {
 		case m.switched <- struct{}{}: // the loop re-polls
 		default:
@@ -386,7 +368,7 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 		m.state.Notice = "vault save failed: " + err.Error()
 	}
 	usable := func(uuid string) bool { return usableByHand(v, &fleet, uuid) }
-	switched = m.autoRotate(active, ranked, usable)
+	switched = m.autoRotate(active, noteLogin(active, fleet.Login), ranked, usable)
 	m.publish()
 	return switched
 }
@@ -410,20 +392,13 @@ func usableByHand(v Vault, st *fleetState, uuid string) bool {
 // out, being benched or reaching its reserve, one listed ahead of it coming back, and another in the
 // auto slot falling clearly further behind its schedule (stayPut), which is what balances the
 // accounts. Leaving an account that cannot go on waits autoSwitchCooldown after the last switch, a
-// balance switch balanceDwell. A switch made by hand holds until that account is no longer usable
-// (usable: usableByHand, up to its real limit, its reserve included). Caller must hold m.mu.
+// balance switch balanceDwell. A login made by hand (login, the record in fleet.json) holds until that
+// account is no longer usable (usable: usableByHand, up to its real limit, its reserve included).
+// Caller must hold m.mu.
 //
 // Requests without a session id follow at once and sessions off the proxy when they restart;
 // sessions on the proxy keep their own accounts.
-//
-// ponytail: "made by hand" is every switch this monitor did not make, so a switch by a separate
-// `vibemon proxy` (only when the app's own proxy could not take the port) is held too. Upgrade path:
-// record each switch's origin in fleet.json.
-func (m *monitor) autoRotate(active string, ranked []candidate, usable func(uuid string) bool) bool {
-	if m.lastActive != "" && active != m.lastActive {
-		m.held.set(active)
-	}
-	m.lastActive = active
+func (m *monitor) autoRotate(active string, login *loginRecord, ranked []candidate, usable func(uuid string) bool) bool {
 	// An account vibemon has not captured is never switched away from: its login exists nowhere else.
 	if !m.autoSwitch || active == "" {
 		return false
@@ -435,10 +410,12 @@ func (m *monitor) autoRotate(active string, ranked []candidate, usable func(uuid
 	if time.Since(m.lastAutoSwitch) < wait {
 		return false
 	}
-	if m.held.get() == active && usable(active) {
-		return false
+	if held := login != nil && login.ByHand && login.Account == active; held {
+		if usable(active) {
+			return false
+		}
+		releaseHold()
 	}
-	m.held.set("")
 	if len(ranked) == 0 {
 		m.state.Notice = "No Claude account is usable: each one is benched, spent or needs a login."
 		return false
@@ -451,9 +428,19 @@ func (m *monitor) autoRotate(active string, ranked []candidate, usable func(uuid
 	if to == nil {
 		return false
 	}
-	m.lastAutoSwitch, m.lastActive = time.Now(), to.UUID
+	m.lastAutoSwitch = time.Now()
 	m.state.Notice = fmt.Sprintf("Auto-switched to %s, first in the order. %s", to.Email, switchHint)
 	return true
+}
+
+// noteLogin keeps the login record current. A login no vibemon switch recorded was made outside it
+// (claude auth login) and counts as made by hand; the first one ever seen holds nothing. Caller holds
+// vault.lock, as every switch that records itself does.
+func noteLogin(active string, login *loginRecord) *loginRecord {
+	if active == "" || login != nil && login.Account == active {
+		return login
+	}
+	return recordLogin(active, login != nil)
 }
 
 // notify shows msg in the panel (the journal on Linux) until the next poll.

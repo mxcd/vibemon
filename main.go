@@ -307,7 +307,8 @@ func cmdSwitch(email string) error {
 		return err
 	}
 	if target.UUID == activeUUID(v) {
-		fmt.Printf("%s is already active\n", target.Email)
+		recordLogin(target.UUID, true)
+		fmt.Printf("%s is already active, now held by hand\n", target.Email)
 		return nil
 	}
 	if n := claudeSessionsRunning(); n > 0 {
@@ -316,6 +317,7 @@ func cmdSwitch(email string) error {
 	if err := switchTo(v, target.UUID); err != nil {
 		return err
 	}
+	recordLogin(target.UUID, true)
 	fmt.Printf("switched to %s: sessions off the auth proxy use it after a restart, sessions on it keep their own accounts\n", target.Email)
 	return nil
 }

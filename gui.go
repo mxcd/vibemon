@@ -135,9 +135,11 @@ func firstString(data any) (string, bool) {
 // made by hand earlier no longer holds.
 func (m *monitor) setAutoSwitch(on bool) {
 	m.mu.Lock()
-	m.autoSwitch, m.lastActive = on, ""
-	m.held.set("")
+	m.autoSwitch = on
 	m.mu.Unlock()
+	if on {
+		releaseHold()
+	}
 	if err := updatePrefs(func(p *prefs) error { p.AutoSwitch = on; return nil }); err != nil {
 		m.notify("could not save preference: " + err.Error())
 		return
@@ -179,7 +181,9 @@ func (m *monitor) switchTo(uuid string) {
 		return
 	}
 	running := claudeSessionsRunning()
-	err = switchTo(v, uuid) // the next poll sees a switch it did not make and holds it (autoRotate)
+	if err = switchTo(v, uuid); err == nil {
+		recordLogin(uuid, true)
+	}
 	unlock()
 	m.mu.Unlock()
 
