@@ -74,19 +74,20 @@ account key (and gauge label), so no email or uuid ends up as an id.
 ### The stream
 
 `GET /events` (behind `guard`) renders the sections and sends what the client does not have yet as
-one `swap` event: the whole section when its skeleton changed (or on connect, when the client has
+one `swap` event, a JSON list of fragments: the whole section when its skeleton changed (or on connect, when the client has
 nothing), otherwise only the parts and leaf sections whose HTML changed. The comparison ignores the
 text of `<time>` elements, which the browser ticks itself (countdowns, "seen 12 s ago"), so a render
 a minute later does not count as a change. Each client is woken by `webWake` (every `publish`, every
 proxy event, a saved pref), and its sends are at least 250 ms apart (at most four a second); a wake
 in between is folded into the next send. A 10 s tick re-renders too, for sessions read from
-`sessions.json` and sessions ageing out of the hour; it sends nothing when nothing changed. The 60 s
-poll of the old page is gone.
+`sessions.json` and sessions changing state with time (awake to idle at 5 minutes, idle to resting
+at an hour); it sends nothing when nothing changed. The 60 s poll of the old page is gone.
 
-The page applies a `swap` event by replacing each element with the same id. Focus inside a replaced
-element moves to the element with the same id in the new one, an open `<details>` menu is never
-inside a fragment (the header is not swapped), and a chart under the pointer shows its value again
-after it is replaced. The connection state shows in the header: live, reconnecting, offline with
+The page applies a `swap` event by parsing each fragment on its own (a `<tr>` parsed together with a
+section after it would put the section in table context) and replacing the element with the same
+id. Focus inside a replaced element moves to the element with the same id in the new one, an open
+`<details>` inside it stays open (the session detail), the header's menus are never inside a
+fragment, and a chart under the pointer shows its value again after it is replaced. The connection state shows in the header: live, reconnecting, offline with
 the next try. Reconnects back off from 1 s doubling to 30 s; every connect starts with a full sync.
 
 POSTs (`/view`, `/range`, `/refresh`) answer 204 and wake every stream, so every open tab converges
@@ -102,14 +103,44 @@ Building the charts reads up to 14 days of history. They are cached on the poll 
 file's size and mtime, the prefs and the accounts' numbers, so a proxy event re-renders the table
 and the sessions only.
 
-### Sessions
+### Sessions: a crew of mascots on each row
 
-A "Sessions" section between the accounts and the charts, one table with a group per account
-(session, last answer, last seen; the in-flight mark sits on the session): per account, the sessions
-placed on it and seen in the last hour (the idle gap after which a session may move), each with the first 8
-characters of its id (never the full id, never a token), when it was last seen, a mark while a
-request is in flight and the status of its last response. Requests without a session id show as one
-line of their own. The data:
+Addition from MaPa (02.12.2026): how many sessions run through which account, and whether they are
+active, at first glance. The primary view is on the account rows at the top of the page: under each
+account's email, one small pixel mascot per session placed on that account (the account cell, not
+the Sessions column, which a column set saved before 02.12. lacks).
+
+- **States**, each its own pose so none rests on colour alone:
+  - working: a request of the session is in flight; the mascot hops (CSS `steps()`) with typing dots
+    above it;
+  - awake: last request under 5 minutes ago, nothing in flight: standing still, full colour;
+  - idle: last request 5 to 60 minutes ago: sitting with closed eyes, dimmed, a pixel "z";
+  - resting: older (the book keeps a session a day): not drawn, counted in the detail ("+2 resting").
+
+  Borders: 5:00 is idle, 60:00 is resting (`sessionState`, table-driven test). Working comes from
+  the watch's in-flight counter alone, which `wrap` decrements in a `defer`, so a finished, failed or
+  aborted request (the ReverseProxy aborts a broken copy with a panic) never leaves a mascot working.
+- **The mascot** is our own drawing, 10 by 11 pixels at 2 px each (20 by 22 px): an orange block with
+  eyes, side arms and four legs. Each pose is ASCII art in `mascot.go`, turned into one SVG symbol
+  (`#m-working`, `#m-awake`, `#m-idle`) once in the page and reused with `<use>`; colours come from
+  page tokens, so dark mode recolours it. No image file, nothing downloaded.
+- **Count and text alternative**: beside the crew "3 sessions, 1 working"; the crew's `aria-label`
+  says every state ("3 sessions, 1 working, 1 awake, 1 idle, 2 resting"); each mascot's title gives
+  its short id, state and last seen (`HH:mm` today, `dd.MM.yyyy HH:mm` before).
+- **Cap**: 12 mascots per row, then "+N". No sessions: an empty dashed spot with "no sessions", so
+  rows keep their height.
+- **Live**: the row is a fragment, so a request starting or ending swaps that row (coalesced like
+  every send); a session placed on another account moves its mascot there, because the crew is
+  built from the book's assignment.
+- **Codex accounts**: the Codex proxy has no sessions, so the sticky account's row shows one mascot
+  from its in-flight count and the end of its last exchange (`codexProxy.live`), in the same states;
+  every other Codex row says "not in use".
+- **`prefers-reduced-motion`**: no hop; the pose and the badge pixels still say the state.
+- **The detail**: the old Sessions section is now a collapsed "Session detail" (per account the
+  sessions by short id with in-flight mark, last answer and last seen; resting ones counted; the
+  requests without a session id; the Codex proxy). A crew is a link that opens it at its account.
+
+The data:
 
 - **In-process book**: `m.sessions`, the book the app's own proxy places sessions with.
 - **Traffic**: `sessionWatch` (new, `sessionwatch.go`) wraps the auth proxy's handler after its Host
@@ -117,10 +148,10 @@ line of their own. The data:
   byte of the response, streams included; its status is recorded when the header is written,
   including the proxy's own 429 and 502. Each change wakes the streams.
 - **Proxy elsewhere** (`m.proxyElsewhere`, a separate `vibemon proxy` holds the port): the book is
-  read from `sessions.json`, which knows account and last seen (up to 10 minutes behind) and nothing
-  in flight; the section says so.
-- **Codex proxy**: when it runs in this process, its sticky account and the exchanges in flight
-  (`codexProxy.live`, a handful of lines in `codexproxy.go`).
+  read from `sessions.json`, which knows account and last seen (up to 10 minutes behind, so an awake
+  session can read as idle) and nothing in flight; the detail says so.
+- **Codex proxy**: when it runs in this process, its sticky account, the exchanges in flight and the
+  end of the last one (`codexProxy.live`, a handful of lines in `codexproxy.go`).
 
 Changes outside the new files are additive: `proxyHooks.watch` and its wrap in `newAuthProxy`;
 `monitor.watch`, `monitor.published` and one line in `publish`; the codex proxy's activity hook and
@@ -128,8 +159,13 @@ sticky account.
 
 ### Polish
 
-Accounts first, then sessions, then charts. One type scale (12 caps labels, 13 meta, 15 body, 20
-numbers; 11 for chart axes and tags), tabular numbers, fixed-width countdowns, the table scrolls
+Accounts with their crews first, then the session detail, then charts. One type scale (12 caps
+labels, chips and chart axes, 13 meta and buttons, 14 hints and the session detail, 15 body, 20
+numbers); nothing renders under 12 px at 390 px (the chart text is 12 in a 320-wide viewBox, about
+12.5 px there; the browser test measures it). Padding at least 8 px inside buttons, the range
+control's segments, menus, the tooltip, table cells and cards; the status chips ("active", "in
+flight", "needs login") keep 1 px by 8 px on purpose, since they sit inside a line of text. Tabular
+numbers, fixed-width countdowns, the table scrolls
 inside its card at 390 px with the account column held in view,
 focus rings, `prefers-reduced-motion` stops the in-flight pulse and every transition, menus close
 on Escape and an outside click. Empty and error states: no history in the range, an account that
@@ -164,6 +200,7 @@ Dates and times go through one helper each side: `localTime` with the German lay
 - On connect a stream sends everything once rather than diffing against the page it was loaded
   with: one swap right after load, and the same path a reconnect takes.
 - A pace that has run out reads "budget spent" rather than "pace 0".
-- The chart axes' text went from 10 to 11 viewBox units, about 11 px on a phone.
+- The chart axes' text went from 10 to 12 viewBox units, with the viewBox 6 units taller so the
+  tick labels clear the axis.
 - The Codex proxy view is its sticky account and the exchanges in flight; it has no per-session
   traffic to show, and nothing at all when it runs in another process (it keeps no file).

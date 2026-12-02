@@ -44,12 +44,17 @@ While the menu bar app runs it also serves a dashboard at <http://127.0.0.1:6660
 
 - **Accounts**: every account as a table, with a column picker for what to show (plan, status,
   session and weekly windows with their reset countdowns and reserve markers, per-model limits,
-  headless turns, sessions, credentials, fetch time, errors).
-- **Sessions**: what the auth proxy is doing right now, per account the sessions on it in the last
-  hour (the first 8 characters of their id), a mark while a request is in flight, the last answer's
-  status and when each was last seen; requests without a session id, and the Codex proxy's sticky
-  account. When a separate `vibemon proxy` holds the port, the section shows what its
-  `sessions.json` says, which knows nothing in flight.
+  headless turns, sessions, credentials, fetch time, errors). Under each account sits its crew: one
+  small pixel mascot per session the auth proxy runs on it, hopping while a request is in flight,
+  standing when the last request is under 5 minutes old, dozing (dimmed, with a "z") up to an
+  hour; older sessions are only counted. Beside the crew, how many there are ("3 sessions, 1
+  working"); point at a mascot for its session's short id, state and last request. The Codex proxy's
+  sticky account gets one mascot while it is in use.
+- **Session detail** (collapsed; a crew opens it): per account the sessions by the first 8
+  characters of their id, a mark while a request is in flight, the last answer's status and when
+  each was last seen; requests without a session id, and the Codex proxy's sticky account. When a
+  separate `vibemon proxy` holds the port, it shows what that proxy's `sessions.json` says, which
+  knows nothing in flight.
 - **Rundown**: a chart of each limit over the last 1 hour to 14 days (the switch above the charts),
   so you can see a window climb and reset rather than only its current number. An account's reserve
   is the line labelled "keep", with the share above it shaded; the dashed line is the current
