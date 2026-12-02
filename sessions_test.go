@@ -1116,3 +1116,60 @@ func TestSessionRejectedTokenIsRenewedFirst(t *testing.T) {
 		}
 	})
 }
+
+// A session that has an account never goes out on another one unrecorded. When the vault or the
+// keychain cannot be read, it gets the proxy's 503 and runs on its account again afterwards; a new
+// session goes out as before. (Review of session-stays-put, round 1.)
+func TestSessionWaitsForAnUnreadableAccount(t *testing.T) {
+	r := sessionProxy(t)
+	if err := savePrefs(prefs{Order: []string{"uuid-b", "uuid-c"}}); err != nil {
+		t.Fatal(err)
+	}
+	postSession(t, r.base, "s1")
+	t.Cleanup(func() { poolReader = readPoolView })
+	poolReader = func() (poolView, error) { return poolView{}, errors.New("keychain busy") }
+	status, _, body := postFull(t, r.base, "s1")
+	postSession(t, r.base, "s2") // new: goes out as the login, as before
+	poolReader = readPoolView
+	if status != http.StatusServiceUnavailable || !strings.Contains(body, `"api_error"`) || !strings.Contains(body, "keychain busy") {
+		t.Errorf("unreadable vault: %d %s", status, body)
+	}
+	postSession(t, r.base, "s1")
+	if got := strings.Join(r.seen(), " "); got != "B-ACCESS:s1 OLD-ACCESS:s2 B-ACCESS:s1" {
+		t.Errorf("upstream saw %s", got)
+	}
+
+	if err := secrets.write(ccService, "not json"); err != nil {
+		t.Fatal(err)
+	}
+	if status, _, body := postFull(t, r.base, "s1"); status != http.StatusServiceUnavailable {
+		t.Errorf("unreadable keychain: %d %s", status, body)
+	}
+	if st := readFleet(); len(st.Bench) != 0 {
+		t.Errorf("a 503 of the proxy's own benched %v", st.Bench)
+	}
+}
+
+// With nothing in the pool to place it on, a session goes out on the login, and that is a move like
+// any other: recorded, and the session stays on the login once its old account is back. (Review of
+// session-stays-put, round 1: it returned, two unrecorded changes of account.)
+func TestSessionOnTheLoginStaysThere(t *testing.T) {
+	r := sessionProxy(t)
+	if err := savePrefs(prefs{Order: []string{"uuid-b"}}); err != nil {
+		t.Fatal(err)
+	}
+	postSession(t, r.base, "s1")
+	benchAccount("uuid-b", time.Now().Add(time.Hour), "5h limit")
+	postSession(t, r.base, "s1")
+	if _, err := updateFleet(func(st *fleetState) { delete(st.Bench, "uuid-b") }); err != nil {
+		t.Fatal(err)
+	}
+	postSession(t, r.base, "s1")
+	postSession(t, r.base, "s2")
+	if got := strings.Join(r.seen(), " "); got != "B-ACCESS:s1 OLD-ACCESS:s1 OLD-ACCESS:s1 B-ACCESS:s2" {
+		t.Errorf("upstream saw %s", got)
+	}
+	if n := r.book.counts(time.Now().Add(-time.Minute)); n["uuid-a"] != 1 {
+		t.Errorf("s1 must be recorded on the login: %v", n)
+	}
+}

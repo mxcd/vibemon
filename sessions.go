@@ -124,6 +124,26 @@ func (b *sessionBook) place(id string, runnable []candidate, exclude []string, n
 	return key
 }
 
+// has reports whether session id has an account.
+func (b *sessionBook) has(id string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, ok := b.entries[id]
+	return ok
+}
+
+// assign records that session id runs on key from now on: a move place did not make, onto the login
+// with nothing else to place it on.
+func (b *sessionBook) assign(id, key string, now time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	e, known := b.entries[id]
+	b.entries[id] = sessionEntry{Account: key, Seen: now, written: e.written}
+	if !known || e.Account != key {
+		b.saveLocked(now)
+	}
+}
+
 // counts is how many sessions each account served since then, by account key.
 func (b *sessionBook) counts(since time.Time) map[string]int {
 	if b == nil {
@@ -224,6 +244,29 @@ func readPoolView() (poolView, error) {
 	return view, nil
 }
 
+// loginServes is the login as one more account a session may be placed on when the pool has no place
+// for it: not ranked (an order that does not name it, or its reserve's budget reached), yet able to
+// serve, runnable by itself under its budget, or held by hand and usable up to its real limit. Placed
+// last and named, it is only taken when nothing in the pool can run, and a session placed on it
+// stays there while it can serve.
+func (view poolView) loginServes(key string) (candidate, bool) {
+	a, ok := view.v[key]
+	if !ok || slices.ContainsFunc(view.runnable, func(c candidate) bool { return c.Account.UUID == key }) {
+		return candidate{}, false
+	}
+	o := switchPick
+	o.Only = a.Email
+	if run, _, _ := rank(view.v, view.p, &view.st, o); len(run) == 1 {
+		return run[0], true
+	}
+	if view.st.heldByHand(key) {
+		if run, _, _ := rank(view.v, prefs{}, &view.st, o); len(run) == 1 {
+			return run[0], true
+		}
+	}
+	return candidate{}, false
+}
+
 // reserveOnly reports whether key, listed in the order or not, is kept from running by its reserve
 // alone: over its budget, yet usable by hand up to its real limit. login is its verdict under the
 // budget.
@@ -242,20 +285,29 @@ func (view poolView) reserveOnly(key string) (login candidate, reserved bool) {
 
 // sessionCreds returns the credentials of the account session id runs on (place), never one in
 // exclude: Claude Code's own token when that account is the active login, the vault's otherwise.
-// With nothing to place the session on, it goes out as the active login, as a request without a
-// session does, unless the reserve forbids that (loginCreds). When the keychain cannot be read,
-// which account is active is unknown, so nothing is placed and nothing refreshed: the client's own
-// credentials go out.
+// The login is one more account a session may be placed on when the pool has no place for it
+// (loginServes); with nothing to place the session on at all, it goes out as the login, unless the
+// reserve forbids that (loginCreds), and that move is recorded, so the session stays there. When the
+// keychain or the vault cannot be read, which account is which is unknown: nothing is placed and
+// nothing refreshed. A session that has an account then gets the proxy's 503, since going out on
+// another one would move it unrecorded; a new one goes out with the client's own credentials, or as
+// the login, as a request without a session does.
 func (p *authProxy) sessionCreds(id string, exclude []string) (proxyCreds, error) {
 	exclude = slices.Clone(exclude)
 	retried, rereads := false, 0
 	for {
 		active, err := p.cache.get()
 		if err != nil {
+			if p.sessions.has(id) {
+				return proxyCreds{}, &sessionUnavailableError{err}
+			}
 			return proxyCreds{}, err
 		}
 		view, err := p.pool.get()
 		if err != nil {
+			if p.sessions.has(id) {
+				return proxyCreds{}, &sessionUnavailableError{err}
+			}
 			log.Printf("vibemon proxy: session %s goes out as the active login: %v", shortID(id), err)
 			return active, nil
 		}
@@ -266,9 +318,17 @@ func (p *authProxy) sessionCreds(id string, exclude []string) (proxyCreds, error
 			p.pool.invalidate()
 			continue
 		}
-		key := p.sessions.place(id, view.runnable, append(slices.Clone(exclude), p.unplaceable(view, activeKey)...), time.Now())
+		runnable := view.runnable
+		if login, ok := view.loginServes(activeKey); ok {
+			runnable = append(slices.Clone(runnable), login)
+		}
+		key := p.sessions.place(id, runnable, append(slices.Clone(exclude), p.unplaceable(view, activeKey)...), time.Now())
 		if key == "" {
-			return p.loginCreds(active, activeKey, view)
+			c, err := p.loginCreds(active, activeKey, view)
+			if err == nil && activeKey != "" {
+				p.sessions.assign(id, activeKey, time.Now())
+			}
+			return c, err
 		}
 		if key == activeKey {
 			active.uuid = key

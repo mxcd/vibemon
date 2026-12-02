@@ -185,7 +185,10 @@ claude
    ([preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking)).
 3. It leaves that account only when the account cannot run: refused for a usage limit (below),
    benched, needs a login, or at its reserve's budget (the reserve is hard, so a running session
-   moves too). It stays on the account it moved to, also once the old one is back.
+   moves too). It stays on the account it moved to, also once the old one is back. With nothing in
+   the order to move to, it runs on Claude Code's login, and stays there too. When the vault or the
+   keychain cannot be read for a moment, a session that has an account gets a 503 from the proxy,
+   which Claude Code retries, rather than going out on another account.
 4. A request without a session id goes out as Claude Code's own login, as before.
 
 Assignments survive a restart (`sessions.json` beside `prefs.json`, written when one changes and at

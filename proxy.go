@@ -168,11 +168,13 @@ func newAuthProxy(upstream *url.URL, read func() (proxyCreds, error), hooks prox
 		Rewrite:       func(pr *httputil.ProxyRequest) { pr.SetURL(upstream) },
 		Transport:     p,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			var full *allReservedError
-			if errors.As(err, &full) {
-				log.Printf("vibemon proxy: %s %s %d (%v)", r.Method, r.URL.Path, http.StatusTooManyRequests, err)
-				p.notice(full.Error())
-				full.write(w)
+			var ans proxyAnswer
+			if errors.As(err, &ans) {
+				log.Printf("vibemon proxy: %s %s %d (%v)", r.Method, r.URL.Path, ans.status(), err)
+				if _, full := ans.(*allReservedError); full {
+					p.notice(err.Error())
+				}
+				ans.write(w)
 				return
 			}
 			log.Printf("vibemon proxy: %s %s %d (%v)", r.Method, r.URL.Path, http.StatusBadGateway, err)
@@ -215,7 +217,8 @@ func (p *authProxy) RoundTrip(req *http.Request) (*http.Response, error) {
 		id = sessionID(req)
 	}
 	c, readErr := p.creds(id)
-	if _, full := readErr.(*allReservedError); full {
+	var ans proxyAnswer
+	if errors.As(readErr, &ans) {
 		return nil, readErr
 	}
 	resp, err := p.send(req, body, replay, c)
@@ -254,10 +257,9 @@ attempts:
 			break attempts
 		}
 		refused = append(refused, c)
-		var full *allReservedError
-		if errors.As(err, &full) {
-			// What is left is the login, held back by its reserve: the proxy's own refusal says so,
-			// not the 429 of the account refused before.
+		if errors.As(err, &ans) {
+			// The proxy answers itself (the login held back by its reserve, or the session's account
+			// out of sight for a moment), not with the 429 of the account refused before.
 			resp.Body.Close()
 			log.Printf("vibemon proxy: %s %s: %s", req.Method, req.URL.Path, strings.TrimPrefix(note, "; "))
 			return nil, err
@@ -355,6 +357,32 @@ func firstReturn(skipped []candidate, now time.Time) (until time.Time, claim str
 	return first.Until, claim
 }
 
+// proxyAnswer is an error the proxy answers itself, in Anthropic's error shape, instead of sending the
+// request.
+type proxyAnswer interface {
+	error
+	status() int
+	write(w http.ResponseWriter)
+}
+
+// sessionUnavailableError: the account a session runs on cannot be told just now (the vault or the
+// keychain could not be read). Sending the request on another account would move the session and
+// take its reasoning, so the proxy answers 503, which Claude Code retries.
+type sessionUnavailableError struct{ err error }
+
+func (e *sessionUnavailableError) Error() string {
+	return "vibemon: the account this session runs on cannot be read just now (" + e.err.Error() + "); try again"
+}
+
+func (e *sessionUnavailableError) status() int { return http.StatusServiceUnavailable }
+
+func (e *sessionUnavailableError) write(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusServiceUnavailable)
+	_ = json.NewEncoder(w).Encode(map[string]any{"type": "error",
+		"error": map[string]string{"type": "api_error", "message": e.Error()}})
+}
+
 // allReservedError: every account is at its limit or its reserve, and the login is held back by its
 // reserve. claim is the window of the first return.
 type allReservedError struct {
@@ -369,6 +397,8 @@ func (e *allReservedError) Error() string {
 	}
 	return msg
 }
+
+func (e *allReservedError) status() int { return http.StatusTooManyRequests }
 
 // write answers the way Anthropic refuses an account for a usage limit, so Claude Code shows the
 // refusal instead of retrying it as a throttle (claudeLimit is how it tells them apart): 429, status
