@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -419,6 +420,53 @@ func TestWebEventsStream(t *testing.T) {
 	}
 	if got := strings.Join(topIDs(s.next()), " "); got != "menus accounts" {
 		t.Errorf("a toggled column sends the menu and the table, got %q", got)
+	}
+}
+
+// brokenStream accepts the first writes, then fails every one, as a tab that stopped reading does
+// once its write deadline passes.
+type brokenStream struct {
+	header http.Header
+	ok     int
+}
+
+func (b *brokenStream) Header() http.Header { return b.header }
+func (b *brokenStream) WriteHeader(int)     {}
+func (b *brokenStream) Flush()              {}
+func (b *brokenStream) Write(p []byte) (int, error) {
+	if b.ok == 0 {
+		return 0, errors.New("write: i/o timeout")
+	}
+	b.ok--
+	return len(p), nil
+}
+
+// A failed write ends the stream: the handler returns and its client is gone, though the request
+// itself was never cancelled.
+func TestWebEventsEndOnAFailedWrite(t *testing.T) {
+	m := webFixture(t)
+	req := httptest.NewRequest(http.MethodGet, "/events", nil)
+	req.Host = "127.0.0.1:6660"
+	done := make(chan struct{})
+	go func() { m.webHandler().ServeHTTP(&brokenStream{header: http.Header{}, ok: 2}, req); close(done) }()
+	waitFor(t, func() bool {
+		webClients.Lock()
+		defer webClients.Unlock()
+		return len(webClients.m) == 1
+	})
+	m.mu.Lock()
+	m.state.Notice = "something changed"
+	m.mu.Unlock()
+	webWake()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the stream kept going after a failed write")
+	}
+	webClients.Lock()
+	defer webClients.Unlock()
+	if len(webClients.m) != 0 {
+		t.Error("a broken stream must unregister its client")
 	}
 }
 

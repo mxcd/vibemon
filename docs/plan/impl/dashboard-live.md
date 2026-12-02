@@ -93,7 +93,9 @@ nothing), otherwise only the parts and leaf sections whose HTML changed. The com
 text of `<time>` elements, which the browser ticks itself (countdowns, "seen 12 s ago"), so a render
 a minute later does not count as a change. Each client is woken by `webWake` (every `publish`, every
 proxy event, a saved pref), and its sends are at least 250 ms apart (at most four a second); a wake
-in between is folded into the next send. A 10 s tick re-renders too, for sessions read from
+in between is folded into the next send. Every write has a 10 s deadline
+(`http.ResponseController.SetWriteDeadline`) and a failed write ends the stream, so a tab that
+stopped reading does not keep its handler (fix round 1). A 10 s tick re-renders too, for sessions read from
 `sessions.json` and sessions changing state with time (awake to idle at 5 minutes, idle to resting
 at an hour); it sends nothing when nothing changed. The 60 s poll of the old page is gone.
 

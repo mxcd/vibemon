@@ -454,13 +454,14 @@ const (
 	// leaving the hour. Nothing goes out when nothing changed.
 	webRefresh  = 10 * time.Second
 	webKeepOpen = 30 * time.Second
+	// webWriteTimeout is how long one write to a stream may take before the stream is given up.
+	webWriteTimeout = 10 * time.Second
 )
 
 // webEvents streams the page's changes as "swap" events, each a JSON list of the elements to replace
 // by id (sentFragments.update). The first one after a connect carries every section.
 func (m *monitor) webEvents(w http.ResponseWriter, r *http.Request) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if _, ok := w.(http.Flusher); !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
@@ -475,60 +476,77 @@ func (m *monitor) webEvents(w http.ResponseWriter, r *http.Request) {
 	}()
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
+	// Every write has webWriteTimeout to land: a tab that stopped reading ends its stream, and with
+	// it the handler and what it holds, instead of waiting for the socket to close.
+	rc := http.NewResponseController(w)
+	write := func(text string) error {
+		if err := rc.SetWriteDeadline(time.Now().Add(webWriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return err
+		}
+		if _, err := io.WriteString(w, text); err != nil {
+			return err
+		}
+		return rc.Flush()
+	}
 	sent := newSentFragments()
-	send := func() {
+	send := func() error {
 		sections, err := m.page(time.Now()).sections()
 		if err != nil {
 			log.Printf("vibemon: dashboard render: %v", err)
-			return
+			return nil
 		}
-		if fragments := sent.update(sections); len(fragments) > 0 {
-			// One JSON list per event: the page parses each fragment on its own, since a table row
-			// read in one go with a section after it would put the section in table context.
-			data, _ := json.Marshal(fragments)
-			writeEvent(w, "swap", string(data))
+		fragments := sent.update(sections)
+		if len(fragments) == 0 {
+			return nil
 		}
-		flusher.Flush()
+		// One JSON list per event: the page parses each fragment on its own, since a table row read
+		// in one go with a section after it would put the section in table context.
+		data, _ := json.Marshal(fragments)
+		return write(sseEvent("swap", string(data)))
 	}
-	fmt.Fprint(w, ": connected\n\n")
-	send()
+	if write(": connected\n\n") != nil || send() != nil {
+		return
+	}
 	refresh, keepalive := time.NewTicker(webRefresh), time.NewTicker(webKeepOpen)
 	defer refresh.Stop()
 	defer keepalive.Stop()
 	var gap <-chan time.Time
 	pending := false
-	wake := func() {
+	wake := func() error {
 		if gap != nil {
 			pending = true
-			return
+			return nil
 		}
-		send()
 		gap = time.After(webMinGap)
+		return send()
 	}
 	for {
+		var err error
 		select {
 		case <-r.Context().Done():
 			return
 		case <-ch:
-			wake()
+			err = wake()
 		case <-refresh.C:
-			wake()
+			err = wake()
 		case <-gap:
 			gap = nil
 			if pending {
 				pending = false
-				wake()
+				err = wake()
 			}
 		case <-keepalive.C:
-			fmt.Fprint(w, ": ping\n\n")
-			flusher.Flush()
+			err = write(": ping\n\n")
+		}
+		if err != nil {
+			return
 		}
 	}
 }
 
-// writeEvent writes one SSE event; every line of data becomes a data line, and a lone CR, which
-// would end a line for the browser, becomes a newline first.
-func writeEvent(w io.Writer, event, data string) {
+// sseEvent is one SSE event; every line of data becomes a data line, and a lone CR, which would end
+// a line for the browser, becomes a newline first.
+func sseEvent(event, data string) string {
 	data = strings.ReplaceAll(strings.ReplaceAll(data, "\r\n", "\n"), "\r", "\n")
 	var b strings.Builder
 	fmt.Fprintf(&b, "event: %s\n", event)
@@ -536,7 +554,7 @@ func writeEvent(w io.Writer, event, data string) {
 		fmt.Fprintf(&b, "data: %s\n", line)
 	}
 	b.WriteString("\n")
-	_, _ = io.WriteString(w, b.String())
+	return b.String()
 }
 
 // guard is the trust boundary of a loopback server that any page in the browser can reach: a
