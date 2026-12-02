@@ -500,12 +500,12 @@ func TestBuildChartsWithReserve(t *testing.T) {
 		}
 	}
 	for _, name := range []string{"a@x.io/5h window", "a@x.io/Weekly", "a@x.io/Fable"} {
-		if c := byTitle[name]; c.Reserve != 25 || c.BudgetY != yOf(75) || c.KeptHeight() != yOf(75)-plotY0 {
+		if c := byTitle[name]; c.Reserve != 25 || c.KeepY != yOf(75) || c.KeptHeight() != yOf(75)-plotY0 {
 			t.Errorf("%s: budget line %+v", name, c)
 		}
 		// The label sits in the band's top-left corner, 8 units clear of the line.
-		if c := byTitle[name]; c.KeepLabelY != plotY0+12 || c.BudgetY-c.KeepLabelY < 8 {
-			t.Errorf("%s: label at %.1f, line at %.1f", name, c.KeepLabelY, c.BudgetY)
+		if c := byTitle[name]; c.KeepLabelY != plotY0+12 || c.KeepY-c.KeepLabelY < 8 {
+			t.Errorf("%s: label at %.1f, line at %.1f", name, c.KeepLabelY, c.KeepY)
 		}
 	}
 	if c := byTitle["c@x.io/gpt-5"]; c.Reserve != 0 || c.Schedule == nil {
@@ -518,8 +518,8 @@ func TestBuildChartsWithReserve(t *testing.T) {
 	// A 5% reserve leaves no room for the label above the line; it goes under it.
 	m.state.Accounts[0].Reserve = 5
 	rows = buildCharts(m.state, samples, setOf([]string{"weekly"}), rangeOf("24h"), now)
-	if c := rows[0].Charts[0]; c.KeepLabelY <= c.BudgetY {
-		t.Errorf("label at %.1f, line at %.1f", c.KeepLabelY, c.BudgetY)
+	if c := rows[0].Charts[0]; c.KeepLabelY <= c.KeepY {
+		t.Errorf("label at %.1f, line at %.1f", c.KeepLabelY, c.KeepY)
 	}
 	for _, s := range samples {
 		if err := recordHistory(map[string]Usage{s.Account: {Weekly: Gauge{Label: "Weekly", Percent: s.Gauges["Weekly"]}}}, s.At); err != nil {
@@ -529,6 +529,54 @@ func TestBuildChartsWithReserve(t *testing.T) {
 	body := get(t, m.webHandler(), "/")
 	if !strings.Contains(body, `<text class="keep"`) || !strings.Contains(body, "keep 5%") || !strings.Contains(body, `class="kept"`) {
 		t.Error("the page must draw the kept band and its label")
+	}
+}
+
+// A chart judges a window against the budget its pool uses: the Codex proxy stops at exec's ceiling,
+// so a Codex week at 91 % is spent there, and the chart says so where the pool does.
+func TestChartsJudgeLikeThePool(t *testing.T) {
+	m := webFixture(t)
+	now := time.Now()
+	reset := now.Add(84 * time.Hour)
+	c := &m.state.Accounts[2]
+	c.Usage.Weekly = Gauge{Label: "Weekly", Percent: 91, ResetsAt: &reset}
+	c.Usage.Extra = nil
+	samples := []sample{{At: now.Add(-time.Hour), Account: c.UUID, Gauges: map[string]float64{"Weekly": 91}},
+		{At: now.Add(-time.Hour), Account: "a", Gauges: map[string]float64{"Weekly": 63}}}
+	weekly := func(email string) chart {
+		t.Helper()
+		for _, row := range buildCharts(m.state, samples, setOf([]string{"weekly"}), rangeOf("24h"), now) {
+			if row.Email == email {
+				return row.Charts[0]
+			}
+		}
+		t.Fatalf("no chart for %s", email)
+		return chart{}
+	}
+	if reason, g := spentGauge(c.Usage, "", codexPick.Ceiling, 0, now); g == nil {
+		t.Fatal("the Codex pool must judge the week spent at 91 %")
+	} else if got := weekly("c@x.io"); got.Pace.Word != "budget spent" || got.Stop != defaultCeiling || got.StopY != yOf(defaultCeiling) || got.Reserve != 0 {
+		t.Errorf("the pool says %q, the chart %+v", reason, got)
+	}
+	if got := weekly("a@x.io"); got.Stop != 0 || got.Reserve != 0 {
+		t.Errorf("a Claude account without a reserve stops at 100: no line, got %+v", got)
+	}
+
+	// A reserve below the ceiling sets the budget: the band, no second line.
+	c.Reserve = 25
+	if got := weekly("c@x.io"); got.Reserve != 25 || got.Stop != 0 || got.KeepY != yOf(75) {
+		t.Errorf("reserve 25 under a ceiling of 90: %+v", got)
+	}
+	// A reserve above it: the band for the reserve, the line where the pool stops.
+	c.Reserve = 5
+	if got := weekly("c@x.io"); got.Reserve != 5 || got.Stop != 90 || got.KeepLabelY == got.StopLabelY {
+		t.Errorf("reserve 5 over a ceiling of 90: %+v", got)
+	}
+	if err := recordHistory(map[string]Usage{c.UUID: *c.Usage}, now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if body := get(t, m.webHandler(), "/"); !strings.Contains(body, "pool stops at 90%") || !strings.Contains(body, "keep 5%") {
+		t.Error("the page labels both the stop and the reserve")
 	}
 }
 

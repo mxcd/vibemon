@@ -74,10 +74,14 @@ type chart struct {
 	Lines      []string // polylines, one per stretch without a gap
 	EndX, EndY float64
 	Ticks      []tick
-	// Reserve is the percent the account keeps back, drawn as the budget line at BudgetY with the
-	// band above it shaded; 0 draws neither.
-	Reserve             float64
-	BudgetY, KeepLabelY float64
+	// Reserve is the percent the account keeps back: the band above the line at KeepY is shaded and
+	// labelled "keep N%" at KeepLabelY; 0 draws neither.
+	Reserve           float64
+	KeepY, KeepLabelY float64
+	// Stop is where the pool stops when its ceiling, not the reserve, sets the budget (the Codex
+	// pool's 90): a plain line at StopY, labelled at StopLabelY; 0 draws none.
+	Stop              float64
+	StopY, StopLabelY float64
 	// Schedule is where usage would be had the current window been spent evenly up to its budget;
 	// nil without a reset ahead.
 	Schedule *segment
@@ -111,8 +115,18 @@ func (n paceNote) Label() string {
 	return n.Text + " · " + n.Word
 }
 
-// KeptHeight is the height of the band above the budget line.
-func (c chart) KeptHeight() float64 { return c.BudgetY - plotY0 }
+// KeptHeight is the height of the band above the reserve's line.
+func (c chart) KeptHeight() float64 { return c.KeepY - plotY0 }
+
+// poolCeiling is the usage percent the pool of an account's kind stops at before any reserve: the
+// switch pick's for Claude (the auth proxy and auto-switch), the Codex proxy's for Codex. The chart
+// judges against the same budget, so its schedule and pace are the pool's.
+func poolCeiling(kind string) float64 {
+	if kind == kindCodex {
+		return codexPick.Ceiling
+	}
+	return switchPick.Ceiling
+}
 
 func yOf(pct float64) float64 { return plotY1 - min(max(pct, 0), 100)/100*(plotY1-plotY0) }
 
@@ -343,19 +357,30 @@ func buildCharts(state panelState, samples []sample, charted map[string]bool, r 
 			}
 			last := pts[len(pts)-1]
 			c.EndX, c.EndY = xOf(last.at, since, asOf), yOf(last.pct)
-			budget := 100.0
+			// Codex's per-model limits (Extra) never gate, so no pool stops at them.
+			budgetPct := 100.0
+			if g.gating {
+				budgetPct = budget(poolCeiling(a.Kind), a.Reserve)
+			}
 			if g.gating && a.Reserve > 0 {
-				budget = 100 - a.Reserve
-				c.Reserve, c.BudgetY = a.Reserve, yOf(budget)
+				c.Reserve, c.KeepY = a.Reserve, yOf(100-a.Reserve)
 				// The label sits in the kept band's top-left corner, clear of the line, or under the
 				// line when the band is too thin for a line of text with room around it.
 				c.KeepLabelY = plotY0 + 12
-				if c.BudgetY-plotY0 < 16 {
-					c.KeepLabelY = c.BudgetY + 13
+				if c.KeepY-plotY0 < 16 {
+					c.KeepLabelY = c.KeepY + 13
 				}
 			}
-			if c.Schedule = schedule(g.Gauge, g.length, budget, since, asOf); c.Schedule != nil {
-				c.Pace = paceOf(window{&g.Gauge, g.length}.pace(budget, asOf))
+			// The ceiling, not the reserve, sets the budget: a plain line where the pool stops.
+			if budgetPct < 100-a.Reserve {
+				c.Stop, c.StopY = budgetPct, yOf(budgetPct)
+				c.StopLabelY = c.StopY - 4
+				if c.StopY-plotY0 < 14 {
+					c.StopLabelY = c.StopY + 13
+				}
+			}
+			if c.Schedule = schedule(g.Gauge, g.length, budgetPct, since, asOf); c.Schedule != nil {
+				c.Pace = paceOf(window{&g.Gauge, g.length}.pace(budgetPct, asOf))
 			}
 			row.Charts = append(row.Charts, c)
 		}

@@ -551,11 +551,14 @@
       {{if .Below 80}}<line class="warn" x1="28" x2="312" y1="{{y 80}}" y2="{{y 80}}"/>{{end}}
       {{if .Below 95}}<line class="crit" x1="28" x2="312" y1="{{y 95}}" y2="{{y 95}}"/>{{end}}
       <text x="23" y="{{y 100}}" dy="4" text-anchor="end">100</text><text x="23" y="{{y 50}}" dy="4" text-anchor="end">50</text><text x="23" y="{{y 0}}" text-anchor="end">0</text>
-      {{if .Reserve}}<line class="budget" x1="28" x2="312" y1="{{.BudgetY}}" y2="{{.BudgetY}}"/><text class="keep" x="32" y="{{.KeepLabelY}}">keep {{pct .Reserve}}</text>{{end}}
+      {{if .Reserve}}<line class="budget" x1="28" x2="312" y1="{{.KeepY}}" y2="{{.KeepY}}"/>{{end}}
+      {{if .Stop}}<line class="budget" x1="28" x2="312" y1="{{.StopY}}" y2="{{.StopY}}"/>{{end}}
       {{with .Schedule}}<line class="sched" x1="{{.X1}}" y1="{{.Y1}}" x2="{{.X2}}" y2="{{.Y2}}"/>{{end}}
       {{range .Ticks}}<line class="grid" x1="{{.X}}" x2="{{.X}}" y1="86" y2="90"/><text x="{{.X}}" y="103" text-anchor="middle">{{.Label}}</text>{{end}}
       {{range .Lines}}<polyline points="{{.}}"/>{{end}}
       <circle class="end" cx="{{.EndX}}" cy="{{.EndY}}" r="3"/>
+      {{if .Reserve}}<text class="keep" x="32" y="{{.KeepLabelY}}">keep {{pct .Reserve}}</text>{{end}}
+      {{if .Stop}}<text class="keep" x="309" y="{{.StopLabelY}}" text-anchor="end">pool stops at {{pct .Stop}}</text>{{end}}
     </svg>
   </div>{{end}}
 
