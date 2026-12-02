@@ -10,8 +10,11 @@
 #   kubectl -n vibemon exec deploy/vibemon -- vibemon list
 # Dashboard: kubectl -n vibemon port-forward deploy/vibemon 6660:6660, then http://localhost:6660.
 #
-# A file on the volume that must go (a corrupt vault.json or runs.json: the message names the path)
-# needs a shell the image does not have: scale to 0, then mount the claim in a throwaway pod:
+# A runs.json that does not parse is set aside by serve itself (runs.json.corrupt-<time>, logged,
+# vibemon_state_reset_total) and the server starts with an empty run table; the ended runs are read
+# from holo before the first request. A vault.json that does not parse refuses the start, since it
+# holds every login: the pod crash-loops and the message names the file. Mending or removing it needs
+# a shell the image does not have: scale to 0, then mount the claim in a throwaway pod:
 #   kubectl -n vibemon scale deploy/vibemon --replicas 0
 #   kubectl -n vibemon run fix --rm -it --restart Never --image busybox:1.37 --overrides \
 #     '{"spec":{"securityContext":{"runAsUser":65532},"volumes":[{"name":"d","persistentVolumeClaim":{"claimName":"vibemon-data"}}],
@@ -33,6 +36,8 @@ spec:
       labels:
         app.kubernetes.io/name: vibemon
     spec:
+      # vibemon never calls the Kubernetes API: no token in the pod that holds every login.
+      automountServiceAccountToken: false
       # SIGTERM drains streams for drainSeconds (100) before it closes them.
       terminationGracePeriodSeconds: 120
       securityContext:

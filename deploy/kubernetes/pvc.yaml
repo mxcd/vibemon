@@ -1,9 +1,13 @@
 # The vault, the run table, fleet.json and the Codex homes. A block or local volume: every lock is
-# flock, so no NFS. ReadWriteOncePod where the storage class has it, else ReadWriteOnce.
+# flock, so no NFS. ReadWriteOncePod is enforced only for CSI volumes; on a non-CSI class (k3s
+# local-path) use ReadWriteOnce.
+# ArgoCD never prunes or deletes it: it holds every login, and a login does not come back (plan 9.3).
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: vibemon-data
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
 spec:
   accessModes: [ReadWriteOncePod]
   resources:
