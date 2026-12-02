@@ -17,6 +17,7 @@ jobs:
           go-version-file: go.mod
       - uses: extractions/setup-just@v4
       - run: just check
+      - run: just rules-test   # the alert rules against their promtool tests, so they cannot drift
       - run: go test -race ./...
 
   # Both platforms, never pushed: the build stage cross-compiles, so no emulation is needed.

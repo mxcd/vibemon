@@ -187,13 +187,42 @@ func cmdCapture(args []string) error {
 	return nil
 }
 
+// serverNoAccounts is the empty vault's message where no Claude Code runs to capture from: a server
+// takes its accounts on stdin.
+const serverNoAccounts = "no accounts stored — pipe one in: vibemon add-token <email> < token.txt, " +
+	"vibemon capture --stdin < .credentials.json, vibemon codex add --auth-stdin < auth.json, or vibemon add-key <name> < key.txt"
+
+// serverHere says the verbs run beside a server: VIBEMON_CONFIG is set (the image sets it), a
+// server.json lies in the state directory, or serve ran there (serve.lock stays). A desktop has none.
+// ponytail: a serve started only with --config elsewhere and never in this state directory before its
+// first run is missed; the message is then the desktop's, nothing else changes.
+func serverHere() bool {
+	if os.Getenv("VIBEMON_CONFIG") != "" {
+		return true
+	}
+	for _, p := range []string{serverConfigPath(""), filepath.Join(stateDir(), "serve.lock")} {
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// noAccounts is desktop's message, or the server's beside a server.
+func noAccounts(desktop string) string {
+	if serverHere() {
+		return serverNoAccounts
+	}
+	return desktop
+}
+
 func cmdList() error {
 	v, err := loadVault()
 	if err != nil {
 		return err
 	}
 	if len(v) == 0 {
-		fmt.Println("no accounts stored — run `vibemon capture` while Claude Code is logged in")
+		fmt.Println(noAccounts("no accounts stored — run `vibemon capture` while Claude Code is logged in"))
 		return nil
 	}
 	active := activeUUID(v)
@@ -403,7 +432,7 @@ func cmdUsage() error {
 		return err
 	}
 	if len(v) == 0 {
-		fmt.Println("no accounts stored — run `vibemon capture` first")
+		fmt.Println(noAccounts("no accounts stored — run `vibemon capture` first"))
 		return nil
 	}
 	active := activeUUID(v)
@@ -478,7 +507,9 @@ func cmdAddToken(email string, rest []string) error {
 	if len(rest) > 0 {
 		token = rest[0]
 	} else {
-		fmt.Fprintln(os.Stderr, "paste the token from `claude setup-token`, then Enter:")
+		if fi, err := os.Stdin.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
+			fmt.Fprintln(os.Stderr, "paste the token from `claude setup-token`, then Enter:")
+		}
 		line, err := bufio.NewReader(io.LimitReader(os.Stdin, 4096)).ReadString('\n')
 		if err != nil && err != io.EOF {
 			return err
@@ -496,7 +527,11 @@ func cmdAddToken(email string, rest []string) error {
 		return err
 	}
 	fmt.Printf("stored headless token for %s\n", a.Email)
-	if a.OAuth.AccessToken == "" {
+	switch {
+	case a.OAuth.AccessToken != "":
+	case serverHere():
+		fmt.Println("note: no login for this email: the server reads its usage from the answers' headers")
+	default:
 		fmt.Println("note: no login captured for this email, so vibemon cannot show its usage; " +
 			"`claude auth login` as this account and `vibemon capture` to add that")
 	}
