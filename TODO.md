@@ -138,3 +138,116 @@ shared with exec, whose fallback down the model list works per attempt.
 
 Fix: give `benchEntry` the model its refusal named (from the claim, mapped with `modelFamily`), and
 let `judgeAll` skip a model's bench for a request asking for another model.
+
+## A session that uses two models flaps between two accounts
+
+From the review of "sessions never move for balance", round 2 (02.12.2026), item 2 (sessions.go:251).
+
+Accounts are judged by the request's model. When b's Fable window and c's Sonnet window are both
+full, a session that asks for Fable and Sonnet in turn moves with every change of model: each request
+finds its account unable to take that model, and each move is recorded. Proven: four requests, three
+moves, each losing the reasoning bound to the account it leaves.
+
+Why it waited: it needs two accounts with different per-model windows full at once and one session
+switching models; the usual case is one full window, which the round's fix handles.
+
+Fix: move a session for a per-model reason only when the model is the family it was placed with;
+for another model, send the request on an account that can take it without recording a move, or
+refuse it with the proxy's own 429 for that model.
+
+## A session on an unlisted login moves when the login moves
+
+From the same review, item 4 (sessions.go:351).
+
+A session placed on the login as the last resort (nothing in the order could run) keeps that
+account only while it is the login: `loginServes` only offers the active login. When the login moves
+to c, the session's account a is parked, healthy and still able to run, but it is not in the pool
+(the order does not name it) and no longer the login, so the session moves too.
+
+Why it waited: it needs the last-resort case first and then a switch of the login.
+
+Fix: judge a session's recorded account by itself (as `runsAlone` does), listed in the order or not,
+before placing it afresh; offer it as the last resort for that session alone.
+
+## A rejected account that became the login gets its stale vault token again
+
+From the same review, item 5 (sessions.go:519).
+
+On a 401 for a parked account, `renewRejected` refreshes it under vault.lock. When that account has
+become the login meanwhile, the refresh refuses (rule 3) and the same, stale vault token is sent
+once more; its 401 then moves the session, although the keychain holds a good token for that
+account.
+
+Why it waited: it needs a switch of the login to that very account between the request and its 401.
+
+Fix: on `errBecameActive`, send the keychain's token (the active creds) for the resend instead of
+the vault's.
+
+## Upstream rejecting fresh tokens costs a refresh-token rotation per session
+
+From the same review, item 7 (sessions.go:506).
+
+When upstream answers 401 to every token of an account, also to freshly issued ones, each session
+placed on it triggers one refresh (a rotation of its refresh token) before it moves, and the account
+stays first for the next session. Proven: five sessions, five rotations.
+
+Why it waited: it needs upstream to reject tokens the token endpoint has just issued, which a dead
+login does not do (its refresh fails) and nothing seen so far does.
+
+Fix: bench the account for a few minutes once a freshly issued token is rejected, so the next
+sessions are placed elsewhere and no further rotation is spent on it.
+
+## The "renewed meanwhile" return clears the refresh backoff
+
+From the same review, item 8 (sessions.go:488).
+
+`refreshForSession` returns early when the vault already holds a token other than the rejected one,
+and its deferred bookkeeping deletes the account's refresh backoff as if a refresh had worked,
+although none happened here.
+
+Why it waited: the backoff it clears belongs to a refresh that failed earlier, and a newer token in
+the vault means someone refreshed since; the cost is at most one early refresh attempt.
+
+Fix: clear the backoff only after a refresh that happened in this call.
+
+## A limit on the login for one model is ranked without the model
+
+From the same review, item 9 (proxy.go:485).
+
+A per-model refusal on the login goes through `moveOn`, which ranks the accounts without the
+request's model. When every other account has that model's window full (or the ranking finds nothing
+for another reason), nothing is switched, and the request is not replayed on an account that could
+take another model, or this one.
+
+Why it waited: the login path predates the per-model judgement, and the case needs a per-model
+refusal on the login with nothing else free for that model.
+
+Fix: pass the request's model into `moveOffLimit`'s ranking; and when the login cannot be switched,
+still place the session by model and replay on that account.
+
+## Paths of the session placement with no test
+
+From the same review, item 10 (sessions.go:487).
+
+Nothing fails when any of these is removed: the "renewed meanwhile" check in `refreshForSession`,
+the backoff checked before a 401 refresh, the reserve in `goesOn` (`runsAlone` under prefs), the
+record of a move onto the login, the model for a request without a session id and in `loginServes`,
+and a held login serving its sessions.
+
+Why it waited: the round allowed only three fixes before the merge; the paths work as read.
+
+Fix: adopt `proofs-2/zz_r2b_test.go` from the review (ten parallel 401s on one account: one refresh,
+no move) and add one test per remaining path.
+
+## Idea: wait instead of moving when a token cannot be renewed for a passing reason
+
+From the same review, the reviewer's follow-up.
+
+A 401 whose refresh is held back or fails for a passing reason is resent once with the same token;
+a second 401 moves the session. The same holds for `unplaceable` (sessions.go:404): an account whose
+expired token waits for its refresh backoff is left. Either way the session loses its reasoning over
+a token problem that may clear within minutes.
+
+Trade-off: answering the proxy's 503 instead keeps the session on its account, and Claude Code
+retries, but a token that stays bad keeps the session failing until the backoff ends (up to 30
+minutes) instead of moving it on at once.
