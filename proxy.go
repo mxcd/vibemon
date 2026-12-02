@@ -154,6 +154,8 @@ type authProxy struct {
 type proxyHooks struct {
 	moveOn moveOnFunc
 	notify func(string)
+	// watch sees every request pass, for the dashboard's live sessions; nil watches nothing.
+	watch *sessionWatch
 }
 
 // newAuthProxy forwards everything to upstream unchanged except the credentials: Authorization
@@ -181,6 +183,7 @@ func newAuthProxy(upstream *url.URL, read func() (proxyCreds, error), hooks prox
 			w.WriteHeader(http.StatusBadGateway)
 		},
 	}
+	watched := hooks.watch.wrap(rp)
 	// Any page in the browser can reach a loopback port, and this one spends a subscription: a Host
 	// that is not ours is DNS rebinding.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -188,7 +191,7 @@ func newAuthProxy(upstream *url.URL, read func() (proxyCreds, error), hooks prox
 			http.Error(w, "unexpected Host", http.StatusForbidden)
 			return
 		}
-		rp.ServeHTTP(w, r)
+		watched.ServeHTTP(w, r)
 	})
 }
 

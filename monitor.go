@@ -105,6 +105,10 @@ type monitor struct {
 	// disk is read instead.
 	sessions       *sessionBook
 	proxyElsewhere atomic.Bool
+	// watch is the traffic of the auth proxy in this process, published the state publish showed last:
+	// the dashboard renders from both, so it never waits for a poll to release mu.
+	watch     *sessionWatch
+	published atomic.Pointer[panelState]
 	// Per-account "do not call before" state, so one failing account cannot keep hammering the API.
 	backoff backoffs
 	// server is vibemon serve's monitor: no account is active (Claude Code's login is never read), the
@@ -192,7 +196,7 @@ func (b backoffs) waiting(key string, now time.Time) (backoffState, bool) {
 func newMonitor() *monitor {
 	saved := loadPrefs()
 	return &monitor{density: saved.Density, autoSwitch: saved.AutoSwitch, switched: make(chan struct{}, 1),
-		sessions: loadSessionBook(sessionsPath(), time.Now())}
+		sessions: loadSessionBook(sessionsPath(), time.Now()), watch: newSessionWatch(webWake)}
 }
 
 // run is everything the app does besides showing itself: the dashboard, both auth proxies and the
@@ -200,7 +204,7 @@ func newMonitor() *monitor {
 // one server, not the app.
 func (m *monitor) run() {
 	go m.serveWeb()
-	hooks := proxyHooks{moveOn: m.moveOnLimit, notify: func(msg string) { go m.notify(msg) }}
+	hooks := proxyHooks{moveOn: m.moveOnLimit, notify: func(msg string) { go m.notify(msg) }, watch: m.watch}
 	claude := func() error {
 		err := serveProxy(hooks, m.sessions)
 		m.proxyElsewhere.Store(true)
@@ -540,5 +544,7 @@ func (m *monitor) publish() {
 	if m.onPublish != nil {
 		m.onPublish()
 	}
+	shown := m.state
+	m.published.Store(&shown)
 	webWake()
 }

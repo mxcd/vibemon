@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -102,6 +103,30 @@ type codexProxy struct {
 	activity sync.Mutex
 	inFlight int
 	lastEnd  time.Time
+
+	// For the dashboard: the sticky account's email, readable while mu is held for a refresh, and
+	// what to call when an exchange starts or ends.
+	sticky     atomic.Pointer[string]
+	onActivity func()
+}
+
+// runningCodexProxy is the Codex proxy this process serves, nil while none listens.
+var runningCodexProxy atomic.Pointer[codexProxy]
+
+// live is the sticky account, "" before the first pick or after a bench, and the exchanges in flight.
+func (p *codexProxy) live() (email string, inFlight int) {
+	if e := p.sticky.Load(); e != nil {
+		email = *e
+	}
+	p.activity.Lock()
+	defer p.activity.Unlock()
+	return email, p.inFlight
+}
+
+// setCurrent makes c the sticky account. Caller holds mu.
+func (p *codexProxy) setCurrent(c codexCreds) {
+	p.current = c
+	p.sticky.Store(&c.Email)
 }
 
 // newCodexProxy forwards to upstream with the path unchanged and swaps Authorization and
@@ -169,12 +194,20 @@ func (p *codexProxy) claim(now time.Time) (idle bool, end func()) {
 	defer p.activity.Unlock()
 	idle = p.inFlight == 0 && !p.lastEnd.IsZero() && now.Sub(p.lastEnd) >= codexIdleRepick
 	p.inFlight++
+	p.active()
 	return idle, sync.OnceFunc(func() {
 		p.activity.Lock()
 		defer p.activity.Unlock()
 		p.inFlight--
 		p.lastEnd = p.now()
+		p.active()
 	})
+}
+
+func (p *codexProxy) active() {
+	if p.onActivity != nil {
+		p.onActivity()
+	}
 }
 
 // closeHook runs done when the body is closed.
@@ -290,7 +323,8 @@ func (p *codexProxy) credsLocked(rejected codexCreds, repick bool, now time.Time
 		if repick && p.current.Key != "" && p.current.Key != a.Key {
 			log.Printf("vibemon codex proxy: idle for %s, moving from %s to %s", codexIdleRepick, p.current.Email, a.Email)
 		}
-		p.current, p.at = c, now
+		p.setCurrent(c)
+		p.at = now
 		return c, nil
 	}
 	return codexCreds{}, errNoCodexAccount
@@ -341,7 +375,7 @@ func (p *codexProxy) benchLocked(a codexAccount, until time.Time, reason string)
 	p.benched[a.Key] = until
 	benchAccount(a.Key, until, reason)
 	if p.current.Key == a.Key {
-		p.current = codexCreds{}
+		p.setCurrent(codexCreds{})
 	}
 }
 
@@ -393,7 +427,11 @@ func serveCodexProxy() error {
 		return fmt.Errorf("codex auth proxy not started: %w", err)
 	}
 	log.Printf("vibemon: codex auth proxy on http://%s", ln.Addr())
-	if err := http.Serve(ln, newCodexProxy(chatgptAPI, codexPool, time.Now)); err != nil {
+	h, p := codexProxyWith(chatgptAPI, codexPool, time.Now)
+	p.onActivity = webWake
+	runningCodexProxy.Store(p)
+	defer runningCodexProxy.Store(nil)
+	if err := http.Serve(ln, h); err != nil {
 		return fmt.Errorf("codex auth proxy stopped: %w", err)
 	}
 	return nil
