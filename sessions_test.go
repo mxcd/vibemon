@@ -389,8 +389,8 @@ func TestSessionRefreshesOnlyAParkedToken(t *testing.T) {
 	}
 }
 
-// Assignments survive a restart, counting as seen at the restart, are written only when one changes,
-// and go once not seen for a day.
+// Assignments survive a restart with the time each session was last seen, written when an
+// assignment changes and at most every sessionSeenWrite otherwise, and go once not seen for a day.
 func TestSessionBookPersists(t *testing.T) {
 	sandbox(t)
 	now := time.Now()
@@ -404,12 +404,12 @@ func TestSessionBookPersists(t *testing.T) {
 	}
 	book.place("s2", run, nil, now.Add(time.Minute))
 	if _, err := os.Stat(sessionsPath()); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("a request that changes no assignment must not write")
+		t.Fatal("a request within sessionSeenWrite of the last write must not write")
 	}
 	book.place("s3", run, nil, now.Add(time.Minute))
 
 	again := loadSessionBook(sessionsPath(), now.Add(time.Hour))
-	if e := again.entries["s1"]; e.Account != "a" || !e.Seen.Equal(now.Add(time.Hour)) {
+	if e := again.entries["s1"]; e.Account != "a" || !e.Seen.Equal(now.Add(-10*time.Minute)) {
 		t.Errorf("s1 after the restart: %+v", e)
 	}
 	if again.entries["s2"].Account != "b" || again.entries["s3"].Account == "" {
@@ -425,6 +425,39 @@ func TestSessionBookPersists(t *testing.T) {
 	book.place("s4", run, nil, now.Add(2*time.Minute))
 	if _, ok := loadSessionBook(sessionsPath(), now.Add(3*time.Minute)).entries["s1"]; ok {
 		t.Error("s1 must be dropped after a day unseen")
+	}
+}
+
+// A restart does not make remembered sessions live: six sessions last seen 20 hours ago neither
+// count as serving nor push new ones off their account. And a session that has run for more than a
+// day without any other change survives a restart. (Review round 1.)
+func TestSessionBookRestartKeepsTheirAge(t *testing.T) {
+	sandbox(t)
+	now := time.Now()
+	run := []candidate{{Account: &Account{UUID: "a"}, Pooled: true, standing: standing{Pace: 1}}, {Account: &Account{UUID: "b"}, Pooled: true, standing: standing{Pace: 1}}}
+	book := loadSessionBook(sessionsPath(), now.Add(-20*time.Hour))
+	for i, id := range []string{"s1", "s2", "s3", "s4", "s5", "s6"} {
+		book.place(id, run[:1], nil, now.Add(-20*time.Hour).Add(time.Duration(i)*time.Second))
+	}
+	again := loadSessionBook(sessionsPath(), now)
+	if n := again.counts(now.Add(-activePollInterval)); len(n) != 0 {
+		t.Errorf("serving after the restart: %v", n)
+	}
+	var got []string
+	for _, id := range []string{"n1", "n2", "n3"} {
+		got = append(got, again.place(id, run, nil, now))
+	}
+	if strings.Join(got, "") != "aba" {
+		t.Errorf("three new sessions went to %v, want a, b, a", got)
+	}
+
+	long := loadSessionBook(sessionsPath(), now)
+	for at := now; at.Before(now.Add(25 * time.Hour)); at = at.Add(30 * time.Minute) {
+		long.place("marathon", run, nil, at)
+	}
+	end := now.Add(25 * time.Hour)
+	if e, ok := loadSessionBook(sessionsPath(), end).entries["marathon"]; !ok || end.Sub(e.Seen) > sessionSeenWrite+30*time.Minute {
+		t.Errorf("a session running for 25 hours must survive a restart: %+v, %v", e, ok)
 	}
 }
 

@@ -182,8 +182,9 @@ claude
    anyway; then it is assigned afresh, still favouring the account it had.
 4. A request without a session id goes out as Claude Code's own login, as before.
 
-Assignments survive a restart (`sessions.json` beside `prefs.json`, written only when one changes)
-and are forgotten a day after the session was last seen. The panel and the dashboard show how many
+Assignments survive a restart (`sessions.json` beside `prefs.json`, written when one changes and at
+most every 10 minutes per session otherwise) and are forgotten a day after the session was last
+seen. The panel and the dashboard show how many
 sessions each account served in the last hour, and an account serving sessions is polled every 3
 minutes like the active one.
 

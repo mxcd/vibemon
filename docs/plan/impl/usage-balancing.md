@@ -175,9 +175,12 @@ moves every session at once and each loses its prompt cache.
 5. The keychain login is switched by a limit only when the refused account is the active one
    (`moveOn`, as today: sessions off the proxy and requests without a session id depend on it). A
    limit on any other account benches it and re-assigns.
-6. Assignments survive a restart in `stateDir()/sessions.json`, written only when an assignment
-   changes, never per request; entries not seen for 24 h are dropped. After a restart "last seen"
-   starts at the restart.
+6. Assignments survive a restart in `stateDir()/sessions.json`, written when an assignment changes
+   and when a session's "last seen" has moved `sessionSeenWrite = 10 * time.Minute` past what was
+   written, never on every request; entries not seen for 24 h are dropped. After a restart the
+   stored "last seen" holds (review round 1: the first version restarted it, which made every
+   remembered session live for an hour, and dropped a session running for a day without any other
+   change).
 7. An account that served a proxied session within the last `activePollInterval` is polled like the
    active one, not on the 20 min parked interval: its numbers move and drive pace and budget.
    `monitor.penalise` backoff holds as for any poll.

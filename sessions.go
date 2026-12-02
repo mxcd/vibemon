@@ -27,12 +27,16 @@ const (
 	sessionIdleRepick = 60 * time.Minute
 	// sessionForget is how long an assignment is kept for a session that is not seen again.
 	sessionForget = 24 * time.Hour
+	// sessionSeenWrite is the most a session's last request may be ahead of what is on disk: a
+	// request writes the book only when an assignment changes or Seen is this much ahead.
+	sessionSeenWrite = 10 * time.Minute
 )
 
 func sessionsPath() string { return filepath.Join(stateDir(), "sessions.json") }
 
 // sessionBook is which account each session runs on. It is written to path when an assignment
-// changes, never per request, so Seen on disk is when that happened.
+// changes and when a session's Seen has moved sessionSeenWrite past what was written, never on every
+// request, so Seen on disk is at most that far behind.
 type sessionBook struct {
 	path    string
 	mu      sync.Mutex
@@ -42,10 +46,12 @@ type sessionBook struct {
 type sessionEntry struct {
 	Account string    `json:"account"`
 	Seen    time.Time `json:"seen"`
+	written time.Time // the Seen on disk
 }
 
-// loadSessionBook reads the assignments kept at path, without those not seen for sessionForget. The
-// rest count as seen now: a restart says nothing about how long a session has been silent.
+// loadSessionBook reads the assignments kept at path, without those not seen for sessionForget. Seen
+// is trusted as written: a restart neither makes a remembered session live nor forgets one that ran
+// right up to it, up to sessionSeenWrite.
 func loadSessionBook(path string, now time.Time) *sessionBook {
 	b := &sessionBook{path: path, entries: map[string]sessionEntry{}}
 	raw, err := os.ReadFile(path)
@@ -58,7 +64,7 @@ func loadSessionBook(path string, now time.Time) *sessionBook {
 	}
 	for id, e := range stored {
 		if now.Sub(e.Seen) < sessionForget {
-			b.entries[id] = sessionEntry{Account: e.Account, Seen: now}
+			b.entries[id] = sessionEntry{Account: e.Account, Seen: e.Seen, written: e.Seen}
 		}
 	}
 	return b
@@ -76,7 +82,11 @@ func (b *sessionBook) place(id string, runnable []candidate, exclude []string, n
 	e, known := b.entries[id]
 	inPool := known && slices.ContainsFunc(pool, func(c candidate) bool { return c.Account.UUID == e.Account })
 	if inPool && now.Sub(e.Seen) < sessionIdleRepick {
-		b.entries[id] = sessionEntry{Account: e.Account, Seen: now}
+		e.Seen = now
+		b.entries[id] = e
+		if now.Sub(e.written) >= sessionSeenWrite {
+			b.saveLocked(now)
+		}
 		return e.Account
 	}
 	old := ""
@@ -87,8 +97,8 @@ func (b *sessionBook) place(id string, runnable []candidate, exclude []string, n
 	if key == "" {
 		return ""
 	}
-	b.entries[id] = sessionEntry{Account: key, Seen: now}
-	if !known || key != e.Account {
+	b.entries[id] = sessionEntry{Account: key, Seen: now, written: e.written}
+	if !known || key != e.Account || now.Sub(e.written) >= sessionSeenWrite {
 		b.saveLocked(now)
 	}
 	return key
@@ -120,7 +130,10 @@ func (b *sessionBook) saveLocked(now time.Time) {
 	for id, e := range b.entries {
 		if now.Sub(e.Seen) >= sessionForget {
 			delete(b.entries, id)
+			continue
 		}
+		e.written = e.Seen
+		b.entries[id] = e
 	}
 	raw, err := json.Marshal(b.entries)
 	if err == nil {
