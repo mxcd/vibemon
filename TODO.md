@@ -36,3 +36,89 @@ after the rereads the token decides, as in `moveOffLimit`.
 
 Fix: remember the token and identity pair that stayed unsettled after its rereads, and settle on the
 token at once while the keychain still holds that token.
+
+## The refusal for a request without a session id names every account
+
+From review round 3 of the usage balancing (02.12.2026), finding 1 (proxy.go:357).
+
+A request without a session id runs on Claude Code's login, and since round 2 it is refused when the
+login is past its reserve and not held by hand, even when other accounts could run. The refusal
+reuses the text of the case where nothing can run: "every Claude account is at its limit or its
+reserve". With two accounts runnable that is wrong, and with auto-switch off nothing moves the login,
+so it stays wrong until a switch.
+
+Why it waited: Claude Code 2.1.334 sends a session id on every `/v1/messages` request, so the case
+needs a client that does not. The refusal itself is right (the login's reserve is hard), only its
+words mislead.
+
+Fix: give `allReservedError` a second message for this case, saying the login is at its reserve and
+naming the way out (`vibemon switch`, or arming auto-switch). The alternative, sending the request on
+a runnable account, would break rule 1 of the session affinity (no session id: the login) and is not
+the better fix.
+
+## A hold by hand ends only by another switch or by arming auto-switch
+
+From review round 3, finding 3 (fleet.go:58).
+
+A login chosen by hand runs past its reserve to its real limit. The hold ends when another switch is
+recorded, when auto-switch is armed in the tray, or when auto-switch finds the account unusable. With
+auto-switch off, and on Linux, where there is no tray, nothing ends it: the reserve of that login
+stays soft across window resets and restarts, long after the work it was chosen for.
+
+Why it waited: it is what a hold means as built, and it needs auto-switch off for good. A limit on the
+held login already moves Claude Code off it through the proxy, which records that switch as not by
+hand; only the case where nothing could be switched to keeps the hold.
+
+Fix: end the hold in `moveOffLimit` whenever its account hits a real limit, whether or not a switch
+follows (`releaseHold` under vault.lock); and a CLI way to release it without a switch, for example
+`vibemon switch --release` or `vibemon hold off`.
+
+## A switch that fails after the keychain write is not recorded
+
+From review round 3, finding 4 (accounts.go:596).
+
+`takeOver` records the login only when `switchTo` returns without an error. `switchTo` writes the
+keychain first and then patches `~/.claude.json` and saves the vault; when one of those later steps
+fails, Claude Code is already on the new account, but no record says so. The next poll sees a login
+that differs from the record and notes it as made by hand, so an automatic switch then holds as if
+MaPa had chosen it.
+
+Why it waited: it needs a failed `~/.claude.json` patch or vault save right after a good keychain
+write, which `switchTo` already reports as an error.
+
+Fix: record the login (not by hand) as soon as the keychain write has gone through, also when a later
+step of `switchTo` fails: let `switchTo` tell the caller whether the keychain changed, and record on
+that, not on its error.
+
+## Three paths of the login record have no test
+
+From review round 3, finding 5 (monitor.go:371, main.go:310, monitor.go:417).
+
+Nothing in the suite fails when `pollOnce` stops calling `noteLogin` (a login made outside vibemon
+would no longer hold), when `cmdSwitch` on the account that is already active stops recording the
+hold, or when `autoRotate` stops releasing a hold whose account is no longer usable.
+
+Why it waited: round 3 allowed no more code changes; the paths work, as read and as exercised by the
+reviewer's runs.
+
+Fix: adopt `TestReview3UpgradeFirstPoll` from the review's `proofs-3/zz_review3_test.go` (a first poll
+on a ledger without the record notes the login as not by hand and switches nothing) and extend it
+with a second poll after a switch vibemon did not make, which must note it as by hand. Add a
+`cmdSwitch` test on the active account that checks `heldByHand`, and an `autoRotate` test where the
+held account turns unusable and no other can take over, which must leave the record not by hand.
+
+## The dwell counts only this process's own switches
+
+From review round 3, finding 6 (monitor.go:401).
+
+`autoRotate` waits `autoSwitchCooldown` or `balanceDwell` from `m.lastAutoSwitch`, the time of the
+last switch this monitor made. A switch made by a separate `vibemon proxy` (on a limit) is recorded
+in `fleet.json` with its time (`loginRecord.Since`), which nothing reads, so the app may balance away
+from the new login minutes after another process moved it there, and the sessions off the proxy lose
+their prompt cache twice.
+
+Why it waited: it needs a separate `vibemon proxy` beside the app, which only happens when the app's
+own proxy could not take the port.
+
+Fix: count the dwell from the later of `m.lastAutoSwitch` and the record's `Since` when the record is
+not by hand.

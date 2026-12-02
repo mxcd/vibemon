@@ -70,6 +70,9 @@ just install      # builds and copies to ~/.local/bin
 vibemon           # run the menu bar app
 ```
 
+Install while no `vibemon exec` turn is running: a turn started by the old binary rewrites
+`fleet.json` in its own format when it ends, which drops what the new one keeps there.
+
 To start it at login:
 
 ```sh
