@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,25 @@ import (
 // writes any of those paths calls sandbox(t) for a home of its own.
 
 var testRoot string
+
+const (
+	deadHost = "127.0.0.1:0"
+	deadURL  = "http://" + deadHost
+)
+
+// The guard behind every test that talks HTTP: under TestMain no endpoint vibemon calls by itself
+// and no upstream it proxies to is a real one.
+func TestNoTestReachesARealEndpoint(t *testing.T) {
+	for name, u := range map[string]string{
+		"tokenURL": tokenURL, "usageURL": usageURL, "profileURL": profileURL,
+		"codexUsageURL": codexUsageURL, "codexTokenURL": codexTokenURL,
+		"anthropicAPI": anthropicAPI.String(), "chatgptAPI": chatgptAPI.String(),
+	} {
+		if !strings.HasPrefix(u, deadURL) {
+			t.Errorf("%s is %s, not the dead address %s", name, u, deadURL)
+		}
+	}
+}
 
 func TestMain(m *testing.M) {
 	root, err := os.MkdirTemp("", "vibemon-test-")
@@ -30,11 +50,16 @@ func TestMain(m *testing.M) {
 		secrets = fileSecrets{path: sandboxSecretPath}
 	}
 	// A parked token in a fixture that expired by the calendar would otherwise be refreshed at the
-	// real endpoint, and a poll would ask the real usage endpoint. A test that wants either points
-	// tokenURL or usageURL at a server of its own.
-	tokenURL = "http://127.0.0.1:0/no-token-endpoint-in-tests"
-	usageURL = "http://127.0.0.1:0/no-usage-endpoint-in-tests"
-	profileURL = "http://127.0.0.1:0/no-profile-endpoint-in-tests"
+	// real endpoint, and a poll would ask the real usage endpoint. Every endpoint vibemon calls by
+	// itself and every upstream points at a dead address; a test that wants one brings a server of
+	// its own (TestNoTestReachesARealEndpoint).
+	tokenURL = deadURL + "/no-token-endpoint-in-tests"
+	usageURL = deadURL + "/no-usage-endpoint-in-tests"
+	profileURL = deadURL + "/no-profile-endpoint-in-tests"
+	codexUsageURL = deadURL + "/no-codex-usage-endpoint-in-tests"
+	codexTokenURL = deadURL + "/no-codex-token-endpoint-in-tests"
+	anthropicAPI = &url.URL{Scheme: "http", Host: deadHost}
+	chatgptAPI = &url.URL{Scheme: "http", Host: deadHost}
 	code := m.Run()
 	os.RemoveAll(root)
 	os.Exit(code)
@@ -49,6 +74,7 @@ func sandboxEnv(home string) map[string]string {
 		"XDG_CONFIG_HOME":     filepath.Join(home, ".config"),
 		"VIBEMON_STATE":       filepath.Join(home, "state"),
 		"VIBEMON_CODEX_HOMES": "",
+		"VIBEMON_CONFIG":      "",
 	}
 }
 
@@ -84,6 +110,7 @@ func TestEveryPathResolvesInsideTheSandbox(t *testing.T) {
 			"credentials": store.path(ccService), "vault": store.path(vaultService),
 			".claude.json": claudeJSONPath(), "state": stateDir(), "prefs": prefs,
 			"fleet": fleetPath(), "history": historyPath(), "codex homes": codexHomesDir(), "sessions": sessionsPath(),
+			"server config": serverConfigPath(""),
 		} {
 			if rel, err := filepath.Rel(root, p); err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
 				t.Errorf("%s resolves to %s, outside %s", name, p, root)

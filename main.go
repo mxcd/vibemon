@@ -66,6 +66,10 @@ func main() {
 		err = cmdCodexAdd(os.Args[3:])
 	case "add-key":
 		err = cmdAddKey(os.Args[2:])
+	case "serve":
+		err = cmdServe(os.Args[2:])
+	case "run-token":
+		err = cmdRunToken(os.Args[2:])
 	case "order":
 		err = cmdOrder(os.Args[2:])
 	case "reserve":
@@ -96,6 +100,8 @@ func usageText() {
                            both auth proxies, the usage monitor and the dashboard (127.0.0.1:6660)
   vibemon capture          store the account Claude Code is currently logged into
   vibemon capture --stdin  store the login of a .credentials.json read from stdin (for a server)
+  vibemon capture --pending
+                           store the logins a capture --stdin refreshed but could not store
   vibemon list             list stored accounts (* marks the active one)
   vibemon switch <email>   make an account Claude Code's login: sessions off the auth proxy use it
                            from their next start, sessions on it keep their own accounts
@@ -133,6 +139,12 @@ func usageText() {
                            session id use Claude Code's login;
                            codex -c openai_base_url=http://127.0.0.1:6662/backend-api/codex
                            runs on the pooled ChatGPT accounts, moving on when a limit hits
+  vibemon serve [--config <file>]
+                           the hosted service: sessions reach it with a run token instead of a
+                           login (configuration: --config, else VIBEMON_CONFIG, else
+                           $VIBEMON_STATE/server.json)
+  vibemon run-token --key <keyId> --worker <uuid> [--ttl 1h] [--config <file>]
+                           print a run token made with a configured secret, for checks
   vibemon version          print the version of this build`)
 }
 
@@ -159,8 +171,14 @@ func cmdCapture(args []string) error {
 		if raw, err = readStdin(1 << 20); err == nil {
 			a, err = captureFrom(raw)
 		}
+	case len(args) == 1 && args[0] == "--pending":
+		filed, err := capturePending()
+		for _, a := range filed {
+			fmt.Printf("captured %s (%s, %s)\n", a.Email, a.Plan, a.RateTier)
+		}
+		return err
 	default:
-		return errors.New("usage: vibemon capture [--stdin]")
+		return errors.New("usage: vibemon capture [--stdin | --pending]")
 	}
 	if err != nil {
 		return err

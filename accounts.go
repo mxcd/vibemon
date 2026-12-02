@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -494,8 +496,17 @@ func captureFrom(raw []byte) (*Account, error) {
 		if p, err = fetchProfile(o.AccessToken); err != nil {
 			return nil, fmt.Errorf("identify the login: %w", err)
 		}
+		// A copy of a login the vault already holds in a later state (a pending file piped in twice,
+		// say) would replace the live login with a spent one.
+		v, err := loadVault()
+		if err != nil {
+			return nil, err
+		}
+		if held := v[p.Account.UUID]; held != nil && held.OAuth.ExpiresAt > o.ExpiresAt {
+			return nil, fmt.Errorf("the vault holds a newer login of %s than this one; nothing was filed", held.Email)
+		}
 	}
-	refreshed := false
+	incoming, refreshed := o.RefreshToken, false
 	if o.expiresSoon() {
 		next, err := refreshToken(o.RefreshToken)
 		if err != nil {
@@ -517,24 +528,101 @@ func captureFrom(raw []byte) (*Account, error) {
 		return nil, err
 	}
 	liftBench(a.UUID, "login rejected")
+	dropPending(incoming, a.OAuth.RefreshToken)
 	return a, nil
 }
 
+// errKeptPending: a refreshed login could not be filed and went into a pending file of its own.
+var errKeptPending = errors.New("kept for vibemon capture --pending")
+
+// pendingFiles lists the pending logins, the one that expires first first, so that filing them in
+// order leaves the newest of an account in the vault.
+func pendingFiles() []string {
+	files, _ := filepath.Glob(filepath.Join(stateDir(), "capture-pending-*.json"))
+	expires := map[string]int64{}
+	for _, path := range files {
+		if o, err := readPending(path); err == nil {
+			expires[path] = o.ExpiresAt
+		}
+	}
+	slices.SortStableFunc(files, func(a, b string) int { return cmp.Compare(expires[a], expires[b]) })
+	return files
+}
+
+func readPending(path string) (OAuth, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return OAuth{}, err
+	}
+	var blob struct {
+		O OAuth `json:"claudeAiOauth"`
+	}
+	err = json.Unmarshal(raw, &blob)
+	return blob.O, err
+}
+
 // keepPending saves a refreshed login that could not be filed, so the spent refresh token's
-// successor is not lost: it goes into capture --stdin again once the cause is gone.
+// successor is not lost. Each gets a file of its own: every one of them spent a refresh token.
 func keepPending(o OAuth, cause error) error {
-	path := filepath.Join(stateDir(), "capture-pending.json")
 	blob, err := json.Marshal(map[string]OAuth{oauthKey: o})
 	if err == nil {
 		err = os.MkdirAll(stateDir(), 0o700)
 	}
+	var f *os.File
 	if err == nil {
-		err = writeFileAtomic(path, blob, 0o600)
+		f, err = os.CreateTemp(stateDir(), "capture-pending-*.json") // 0600
+	}
+	if err == nil {
+		_, err = f.Write(blob)
+		if err == nil {
+			err = f.Sync()
+		}
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("%w; the refreshed login could not be kept either (%v): log in again", cause, err)
 	}
-	return fmt.Errorf("%w; the login was refreshed and is kept in %s: vibemon capture --stdin < %s, then delete it", cause, path, path)
+	return fmt.Errorf("%w; the login was refreshed and is %w in %s", cause, errKeptPending, f.Name())
+}
+
+// dropPending deletes the pending files that hold one of these refresh tokens: their login is filed.
+func dropPending(refreshTokens ...string) {
+	for _, path := range pendingFiles() {
+		if o, err := readPending(path); err == nil && o.RefreshToken != "" && slices.Contains(refreshTokens, o.RefreshToken) {
+			os.Remove(path)
+		}
+	}
+}
+
+// capturePending files every pending login (vibemon capture --pending): the way back in for a server
+// whose image has no shell to pipe a file with. A file whose login was filed is deleted; one whose
+// login was refreshed again into a new pending file is deleted too, its refresh token is spent.
+func capturePending() (filed []*Account, err error) {
+	files := pendingFiles()
+	if len(files) == 0 {
+		return nil, errors.New("no pending login")
+	}
+	var errs []error
+	for _, path := range files {
+		raw, readErr := os.ReadFile(path)
+		if readErr != nil {
+			errs = append(errs, readErr)
+			continue
+		}
+		a, err := captureFrom(raw)
+		switch {
+		case err == nil:
+			filed = append(filed, a)
+		case errors.Is(err, errKeptPending):
+			os.Remove(path)
+			errs = append(errs, err)
+		default:
+			errs = append(errs, fmt.Errorf("%s: %w", path, err))
+		}
+	}
+	return filed, errors.Join(errs...)
 }
 
 // liftBench drops key's bench when its reason starts with prefix: a new credential ends the bench

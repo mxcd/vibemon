@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -386,12 +385,17 @@ func TestCaptureFromStdin(t *testing.T) {
 	calls := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
-		fmt.Fprint(w, `{"access_token":"FRESH","refresh_token":"R2","expires_in":28800}`)
+		// Each later login expires a second later, so "newer" never ties within a millisecond.
+		fmt.Fprintf(w, `{"access_token":"FRESH%d","refresh_token":"R%d","expires_in":%d}`, calls, calls+1, 28800+calls)
 	}))
 	defer srv.Close()
 	old := tokenURL
 	tokenURL = srv.URL
 	defer func() { tokenURL = old }()
+	login := func(access, refresh string, expires time.Time) []byte {
+		return []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":%q,"refreshToken":%q,"expiresAt":%d,"scopes":["user:inference"]}}`,
+			access, refresh, expires.UnixMilli()))
+	}
 
 	if _, err := captureFrom([]byte(`not json`)); err == nil {
 		t.Error("garbage must be refused")
@@ -410,13 +414,15 @@ func TestCaptureFromStdin(t *testing.T) {
 		st.Bench["u-1"] = benchEntry{Until: time.Now().Add(time.Hour), Reason: "login rejected: vibemon capture --stdin"}
 	})
 
-	far := time.Now().Add(6 * time.Hour).UnixMilli()
-	a, err := captureFrom([]byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"A1","refreshToken":"R1","expiresAt":%d}}`, far)))
+	// An expiring login is identified with the token it has, then refreshed once before it is filed;
+	// the stub's token and the identity ~/.claude.json gets on a switch are kept.
+	a, err := captureFrom(login("A1", "R1", time.Now().Add(time.Minute)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if calls != 0 || a.OAuth.AccessToken != "A1" || (*seen)[len(*seen)-1] != "Bearer A1" {
-		t.Errorf("a fresh login must be filed as it is: calls %d, %+v", calls, a.OAuth)
+	if calls != 1 || a.OAuth.AccessToken != "FRESH1" || a.OAuth.RefreshToken != "R2" || len(a.OAuth.Scopes) != 1 ||
+		(*seen)[len(*seen)-1] != "Bearer A1" {
+		t.Errorf("an expiring login must be identified, then refreshed: calls %d, %+v", calls, a.OAuth)
 	}
 	saved, _ := loadVault()
 	got := saved["u-1"]
@@ -432,36 +438,56 @@ func TestCaptureFromStdin(t *testing.T) {
 		t.Error("capture --stdin must never write Claude Code's credentials")
 	}
 
-	// An expiring login is identified with the token it has, then refreshed once before it is filed;
-	// the identity ~/.claude.json gets on a switch is kept.
-	soon := time.Now().Add(time.Minute).UnixMilli()
-	expiring := []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"A2","refreshToken":"R1","expiresAt":%d,"scopes":["user:inference"]}}`, soon))
-	a, err = captureFrom(expiring)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if calls != 1 || a.OAuth.AccessToken != "FRESH" || a.OAuth.RefreshToken != "R2" || len(a.OAuth.Scopes) != 1 ||
-		(*seen)[len(*seen)-1] != "Bearer A2" || a.UserID != "user-1" {
-		t.Errorf("an expiring login must be identified, then refreshed: calls %d, %+v", calls, a)
+	// A login older than the vault's copy of the same account is not filed over it.
+	if _, err := captureFrom(login("A0", "R0", time.Now().Add(6*time.Hour))); err == nil || !strings.Contains(err.Error(), "newer login") {
+		t.Errorf("an older login must be refused: %v", err)
 	}
 
 	// The profile fails while the token still works: nothing is spent.
 	*profileStatus = http.StatusServiceUnavailable
-	if _, err := captureFrom(expiring); err == nil || calls != 1 {
+	if _, err := captureFrom(login("A3", "R9", time.Now().Add(time.Minute))); err == nil || calls != 1 {
 		t.Errorf("a failed identification must not refresh: calls %d, %v", calls, err)
 	}
-	// The token has expired, so the refresh comes first; when the profile then fails, the refreshed
-	// login is kept for the next try instead of being lost with the spent refresh token.
-	past := time.Now().Add(-time.Minute).UnixMilli()
-	_, err = captureFrom([]byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"A3","refreshToken":"R2","expiresAt":%d}}`, past)))
-	pending := filepath.Join(stateDir(), "capture-pending.json")
-	if err == nil || calls != 2 || !strings.Contains(err.Error(), pending) {
-		t.Fatalf("calls %d, %v", calls, err)
+	// Expired tokens are refreshed first; when the profile then fails, each refreshed login is kept
+	// in a file of its own instead of being lost with its spent refresh token.
+	past := time.Now().Add(-time.Minute)
+	for _, rt := range []string{"R10", "R11"} {
+		if _, err := captureFrom(login("A4", rt, past)); !errors.Is(err, errKeptPending) {
+			t.Fatalf("want a kept login, got %v", err)
+		}
 	}
-	raw, _ := os.ReadFile(pending)
+	files := pendingFiles()
+	if calls != 3 || len(files) != 2 {
+		t.Fatalf("calls %d, pending %v", calls, files)
+	}
+	firstPending, _ := os.ReadFile(files[0])
+	if info, _ := os.Stat(files[0]); info.Mode().Perm() != 0o600 {
+		t.Errorf("a pending login is a secret: mode %v", info.Mode().Perm())
+	}
+	// capture --pending files both, oldest first, and deletes them.
 	*profileStatus = http.StatusOK
-	if a, err = captureFrom(raw); err != nil || a.OAuth.AccessToken != "FRESH" {
-		t.Errorf("the kept login must file: %+v %v", a, err)
+	filed, err := capturePending()
+	if err != nil || len(filed) != 2 || len(pendingFiles()) != 0 {
+		t.Fatalf("capture --pending: %d filed, %v, left %v", len(filed), err, pendingFiles())
+	}
+	if saved, _ := loadVault(); saved["u-1"].OAuth.AccessToken != "FRESH3" {
+		t.Errorf("the newest pending login must end in the vault: %+v", saved["u-1"].OAuth)
+	}
+	// A pending file piped in again after it was filed would replace the live login with a spent one.
+	if _, err := captureFrom(firstPending); err == nil {
+		t.Error("a pending login filed already must not be filed over a newer one")
+	}
+	if _, err := capturePending(); err == nil {
+		t.Error("capture --pending without a pending login must say so")
+	}
+	// A fresh login of the same account is filed as it is, without a refresh.
+	if a, err = captureFrom(login("A2", "R9", time.Now().Add(9*time.Hour))); err != nil || calls != 3 || a.OAuth.AccessToken != "A2" {
+		t.Errorf("a fresh login must be filed as it is: calls %d, %+v %v", calls, a, err)
+	}
+	// A filed login drops the pending file that holds it.
+	keepPending(OAuth{AccessToken: "A5", RefreshToken: "R20", ExpiresAt: time.Now().Add(10 * time.Hour).UnixMilli()}, errors.New("x"))
+	if _, err := captureFrom(login("A5", "R20", time.Now().Add(10*time.Hour))); err != nil || len(pendingFiles()) != 0 {
+		t.Errorf("filing a pending login by stdin must drop its file: %v, left %v", err, pendingFiles())
 	}
 
 	// Claude Code's own login on this machine is refused before anything is asked.
@@ -469,7 +495,7 @@ func TestCaptureFromStdin(t *testing.T) {
 		t.Fatal(err)
 	}
 	asked := len(*seen)
-	if _, err := captureFrom(expiring); err == nil || calls != 2 || len(*seen) != asked {
+	if _, err := captureFrom(login("A6", "R1", time.Now().Add(time.Minute))); err == nil || calls != 3 || len(*seen) != asked {
 		t.Errorf("Claude Code's own grant must be refused untouched: calls %d, %v", calls, err)
 	}
 }
