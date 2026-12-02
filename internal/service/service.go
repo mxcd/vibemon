@@ -18,7 +18,6 @@ import (
 type UnitOfWork interface {
 	InTransaction(ctx context.Context, operation func(ctx context.Context) error) error
 	AfterCommit(ctx context.Context, work func())
-	WithConnection(ctx context.Context, operation func(ctx context.Context) error) error
 	Exclusive(ctx context.Context, operation func(ctx context.Context) error) error
 }
 

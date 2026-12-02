@@ -301,7 +301,9 @@ func TestRecordLoginLeavesTheRole(t *testing.T) {
 
 // A Mac's history.jsonl loaded by SQL (README, "Moving accounts to a server"): the lines go into a
 // staging table as they are (account, at as written, gauges as JSON), and one INSERT per dialect
-// files them. On SQLite at is text compared as text, so it must be UTC in the driver's layout; the
+// files them. The README's staging table is TEMP, which lives in its one psql or sqlite3 session;
+// here the pool may run each statement on another connection, so it is a table of the test's
+// database. On SQLite at is text compared as text, so it must be UTC in the driver's layout; the
 // three fraction digits strftime gives compare correctly against the bounds the reads bind. A
 // second load adds nothing.
 func TestUsageSamplesLoadedBySQL(t *testing.T) {
@@ -324,25 +326,19 @@ ON CONFLICT (account_key, at) DO NOTHING`,
 			{"u-moved", "2026-12-02T13:30:15.123456789+01:00", `{"Session":42,"Weekly":61.5}`},
 			{"codex:moved@example.com", "2026-12-02T12:30:15Z", `{"Weekly":3}`},
 		}
-		err = db.WithConnection(ctx, func(ctx context.Context) error {
-			executor := db.Executor(ctx)
-			if _, err := executor.ExecContext(ctx, `CREATE TEMP TABLE mac_history (account_key text, at text, gauges text)`); err != nil {
-				return err
-			}
-			for _, line := range lines {
-				if _, err := executor.ExecContext(ctx, `INSERT INTO mac_history VALUES (?, ?, ?)`, line[0], line[1], line[2]); err != nil {
-					return err
-				}
-			}
-			for range 2 {
-				if _, err := executor.ExecContext(ctx, load[db.Dialect()]); err != nil {
-					return err
-				}
-			}
-			return nil
-		})
-		if err != nil {
+		executor := db.Executor(ctx)
+		if _, err := executor.ExecContext(ctx, `CREATE TABLE mac_history (account_key text, at text, gauges text)`); err != nil {
 			t.Fatal(err)
+		}
+		for _, line := range lines {
+			if _, err := executor.ExecContext(ctx, `INSERT INTO mac_history VALUES (?, ?, ?)`, line[0], line[1], line[2]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for range 2 {
+			if _, err := executor.ExecContext(ctx, load[db.Dialect()]); err != nil {
+				t.Fatal(err)
+			}
 		}
 		moved := time.Date(2026, 12, 2, 12, 30, 15, 123000000, time.UTC) // SQLite keeps milliseconds
 		if db.Dialect() == database.Postgres {
