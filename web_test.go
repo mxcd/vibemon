@@ -782,6 +782,49 @@ func TestRangesTicks(t *testing.T) {
 	}
 }
 
+// On a DST night the hourly marks follow the hours that happen: none at the 02:00 that does not
+// exist in spring, two at the 02:00 that happens twice in autumn, each an hour from the last.
+func TestTicksOnDSTNights(t *testing.T) {
+	berlin, err := time.LoadLocation("Europe/Berlin")
+	if err != nil {
+		t.Skip("no tz database:", err)
+	}
+	local := time.Local
+	time.Local = berlin
+	defer func() { time.Local = local }()
+	for _, tc := range []struct {
+		name                  string
+		until                 time.Time
+		twos, threes, ticksIn int
+	}{
+		{"spring, 28.03.2027", time.Date(2027, 3, 28, 6, 30, 0, 0, berlin), 0, 1, 6}, // midnight, 01, 03 to 06
+		{"autumn, 25.10.2026", time.Date(2026, 10, 25, 5, 30, 0, 0, berlin), 2, 1, 6},
+	} {
+		since := tc.until.Add(-6 * time.Hour)
+		ts := ticks(since, tc.until, rangeOf("6h"))
+		var labels []string
+		for i, k := range ts {
+			labels = append(labels, k.Label)
+			if i > 0 && abs((k.X-ts[i-1].X)-(plotX1-plotX0)/6) > 1e-9 {
+				t.Errorf("%s: ticks %d and %d are not an hour apart: %v", tc.name, i-1, i, ts)
+			}
+		}
+		if len(ts) != tc.ticksIn || countOf(labels, "02:00") != tc.twos || countOf(labels, "03:00") != tc.threes {
+			t.Errorf("%s: %v", tc.name, labels)
+		}
+	}
+}
+
+func countOf(labels []string, s string) int {
+	n := 0
+	for _, l := range labels {
+		if l == s {
+			n++
+		}
+	}
+	return n
+}
+
 func TestDownsampleKeepsShape(t *testing.T) {
 	asOf := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 	since := asOf.Add(-14 * 24 * time.Hour)

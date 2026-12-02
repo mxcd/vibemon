@@ -134,13 +134,16 @@ func xOf(t, since, until time.Time) float64 {
 	return plotX0 + float64(t.Sub(since))/float64(until.Sub(since))*(plotX1-plotX0)
 }
 
-// ticks are wall-clock marks from local midnight of the range's first day, built with time.Date so
-// a DST change shifts no mark off its hour. A sub-day step labels midnight with the date.
+// ticks are marks from local midnight of each day in the range, a day's built with time.Date so a
+// DST change shifts no day mark off midnight. A sub-day step labels midnight with the date.
 func ticks(since, until time.Time, r chartRange) []tick {
 	var out []tick
 	add := func(t time.Time, day bool) {
 		if t.Before(since) || t.After(until) {
 			return
+		}
+		if n := len(out); n > 0 && out[n-1].X == xOf(t, since, until) {
+			return // one instant, one mark
 		}
 		label := localTime(t, layoutClock)
 		if day {
@@ -150,7 +153,6 @@ func ticks(since, until time.Time, r chartRange) []tick {
 	}
 	y, m, d := since.Local().Date()
 	days := max(1, int(r.Step/(24*time.Hour)))
-	minutes := int(r.Step / time.Minute)
 	for day := 0; ; day += days {
 		midnight := time.Date(y, m, d+day, 0, 0, 0, 0, time.Local)
 		if midnight.After(until) {
@@ -160,8 +162,12 @@ func ticks(since, until time.Time, r chartRange) []tick {
 			add(midnight, true)
 			continue
 		}
-		for k := 0; k*minutes < 24*60; k++ {
-			add(time.Date(y, m, d+day, 0, k*minutes, 0, 0, time.Local), k == 0)
+		// Stepped in elapsed time from midnight, not built from the wall clock: on a DST night a
+		// wall-clock 02:00 either does not exist (it would land on 03:00 twice) or exists twice
+		// (one of them would get no mark).
+		next := time.Date(y, m, d+day+1, 0, 0, 0, 0, time.Local)
+		for t := midnight; t.Before(next); t = t.Add(r.Step) {
+			add(t, t.Equal(midnight))
 		}
 	}
 	return out
