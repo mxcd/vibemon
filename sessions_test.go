@@ -65,6 +65,7 @@ type sessionRig struct {
 	requests                   []string
 	moved                      int
 	notices, refused, rejected []string
+	rejectOnce                 bool // a rejected token is answered 401 once, then served again
 }
 
 func (r *sessionRig) seen() []string {
@@ -113,6 +114,9 @@ func sessionProxy(t *testing.T, refused ...string) *sessionRig {
 		r.mu.Lock()
 		r.requests = append(r.requests, tok+":"+string(b))
 		limited, rejected := slices.Contains(r.refused, tok), slices.Contains(r.rejected, tok)
+		if rejected && r.rejectOnce {
+			r.rejected = slices.DeleteFunc(r.rejected, func(x string) bool { return x == tok })
+		}
 		r.mu.Unlock()
 		switch {
 		case limited:
@@ -715,7 +719,8 @@ func TestSessionRefreshesNothingWithoutTheKeychain(t *testing.T) {
 	}
 }
 
-// A 401 on a parked account's token moves the request on once, to the next account, without a
+// A 401 on a parked account's token, which no refresh renews (the token endpoint is out of reach), is
+// tried once more on the same account, then moves the request on once, to the next account, without a
 // bench: a rejected token says nothing about the account's quota.
 func TestSessionRejectedParkedTokenMovesOnce(t *testing.T) {
 	r := sessionProxy(t)
@@ -726,8 +731,8 @@ func TestSessionRejectedParkedTokenMovesOnce(t *testing.T) {
 	if status := postSession(t, r.base, "s1"); status != http.StatusUnauthorized {
 		t.Errorf("status %d: the second 401 must go back, not be chased", status)
 	}
-	if got := strings.Join(r.seen(), " "); got != "B-ACCESS:s1 C-ACCESS:s1" {
-		t.Errorf("upstream saw %s, want b, then c once", got)
+	if got := strings.Join(r.seen(), " "); got != "B-ACCESS:s1 B-ACCESS:s1 C-ACCESS:s1" {
+		t.Errorf("upstream saw %s, want b twice, then c once", got)
 	}
 	if st := readFleet(); len(st.Bench) != 0 {
 		t.Errorf("a rejected token benched %v", st.Bench)
@@ -736,7 +741,7 @@ func TestSessionRejectedParkedTokenMovesOnce(t *testing.T) {
 	if status := postSession(t, r.base, "s2"); status != 200 {
 		t.Errorf("s2: status %d", status)
 	}
-	if got := r.seen()[3]; got != "C-ACCESS:s2" {
+	if got := strings.Join(r.seen()[3:], " "); got != "B-ACCESS:s2 B-ACCESS:s2 C-ACCESS:s2" {
 		t.Errorf("s2 after the 401 on b: %s", got)
 	}
 }
@@ -1083,6 +1088,19 @@ func TestSessionRejectedTokenIsRenewedFirst(t *testing.T) {
 		postSession(t, r.base, "s2")
 		if got := strings.Join(r.seen(), " "); got != "B-ACCESS:s1 B-ACCESS:s1 B-FRESH:s1 B-FRESH:s1 B-FRESH:s2" {
 			t.Errorf("upstream saw %s", got)
+		}
+	})
+	t.Run("a 401 that passes", func(t *testing.T) {
+		r := sessionProxy(t) // the token endpoint is out of reach: nothing renews the token
+		if err := savePrefs(prefs{Order: []string{"uuid-b", "uuid-c"}}); err != nil {
+			t.Fatal(err)
+		}
+		postSession(t, r.base, "s1")
+		r.set(func(r *sessionRig) { r.rejected, r.rejectOnce = []string{"B-ACCESS"}, true })
+		postSession(t, r.base, "s1")
+		postSession(t, r.base, "s2")
+		if got := strings.Join(r.seen(), " "); got != "B-ACCESS:s1 B-ACCESS:s1 B-ACCESS:s1 B-ACCESS:s2" {
+			t.Errorf("upstream saw %s, want s1 kept on b", got)
 		}
 	})
 	t.Run("rejected again", func(t *testing.T) {

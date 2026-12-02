@@ -498,22 +498,26 @@ func (p *authProxy) refreshForSession(a *Account, rejected string) (o OAuth, err
 	return fresh.OAuth, err
 }
 
-// renewRejected is a new token for c's account after upstream answered 401 to c's token: the one the
-// vault holds by now, or one refreshed under vault.lock with the refresh backoff (refreshForSession).
-// ok is false when none came of it: the login is dead (refreshParked flags it), or the refresh is
-// held back or failed.
+// renewRejected is what to send again with on c's account after upstream answered 401 to c's token:
+// the token the vault holds by now, or one refreshed under vault.lock with the refresh backoff
+// (refreshForSession), and when neither comes of it (the refresh held back or failed for a passing
+// reason) the same token once more, since a 401 can pass too. ok is false only for a login the
+// refresh found dead (refreshParked flags it): then the session has to move.
 func (p *authProxy) renewRejected(c proxyCreds) (next proxyCreds, ok bool) {
 	view, err := p.pool.get()
 	if err != nil {
-		return proxyCreds{}, false
+		return c, true
 	}
 	a, found := view.v[c.uuid]
 	if !found {
 		return proxyCreds{}, false
 	}
 	o, err := p.refreshForSession(a, c.token)
-	if err != nil || o.AccessToken == "" || o.AccessToken == c.token || o.expired() {
+	switch {
+	case errors.Is(err, errNeedsReauth):
 		return proxyCreds{}, false
+	case o.AccessToken == "" || o.AccessToken == c.token || o.expired():
+		return c, true
 	}
 	return proxyCreds{token: o.AccessToken, email: c.email, uuid: c.uuid, parked: true}, true
 }

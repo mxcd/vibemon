@@ -197,9 +197,9 @@ func newAuthProxy(upstream *url.URL, read func() (proxyCreds, error), hooks prox
 // again on the account that replaces it, until one answers or none is left. Every pass benches one
 // account and an account refused once is not tried again, so there are at most as many passes as
 // accounts (moveOffLimit stops at that count as well). A 401 on a parked account's token gets that
-// account a new token once (renewRejected) and the request goes out again on it; only when no new
-// token comes of it, or the new one is rejected too, does the request move on, once, without a
-// bench. The decision is made on the status line, before
+// account a new token once, or the same one again when none comes of it (renewRejected), and the
+// request goes out again on it; only a login the refresh finds dead, or a second 401 on that account,
+// moves the request on, once, without a bench. The decision is made on the status line, before
 // the response goes back to the ReverseProxy, so nothing has reached the session yet. When the
 // keychain read fails, the client's own credentials go out and nothing is retried.
 //
@@ -235,6 +235,7 @@ attempts:
 	for readErr == nil {
 		var next proxyCreds
 		var err error
+		sameAccount := false // a rejected token renewed, the request goes out on the same account again
 		switch until, reason, limited := claudeLimit(resp, time.Now()); {
 		case limited:
 			note += fmt.Sprintf("; %s: %s, benched until %s", c.email, reason, until.Local().Format("02.01. 15:04"))
@@ -243,15 +244,14 @@ attempts:
 			p.cache.invalidate()
 			p.pool.invalidate()
 			note += "; " + c.email + ": token rejected"
-			ok := false
 			if !renewed[c.uuid] {
 				renewed[c.uuid] = true
-				next, ok = p.renewRejected(c)
+				if next, sameAccount = p.renewRejected(c); sameAccount {
+					break // out of the switch: the request goes out again on the same account
+				}
 			}
-			if !ok {
-				moved = true
-				next, err = p.sessionCreds(id, model, keysOf(append(refused, c)))
-			}
+			moved = true
+			next, err = p.sessionCreds(id, model, keysOf(append(refused, c)))
 		case resp.StatusCode == http.StatusUnauthorized:
 			p.cache.invalidate()
 			p.pool.invalidate()
@@ -259,7 +259,9 @@ attempts:
 		default:
 			break attempts
 		}
-		refused = append(refused, c)
+		if !sameAccount {
+			refused = append(refused, c)
+		}
 		if errors.As(err, &ans) {
 			// The proxy answers itself (the login held back by its reserve, or the session's account
 			// out of sight for a moment), not with the 429 of the account refused before.
@@ -267,7 +269,7 @@ attempts:
 			log.Printf("vibemon proxy: %s %s: %s", req.Method, req.URL.Path, strings.TrimPrefix(note, "; "))
 			return nil, err
 		}
-		if err == nil && slices.ContainsFunc(refused, func(r proxyCreds) bool { return r.token == next.token }) {
+		if err == nil && !sameAccount && slices.ContainsFunc(refused, func(r proxyCreds) bool { return r.token == next.token }) {
 			err = fmt.Errorf("%s was refused already", next.email)
 		}
 		var again string

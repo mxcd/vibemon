@@ -275,8 +275,9 @@ path that still moved a session or the login while its account could run:
 - Auto-switch judges the login by itself, listed in the order or not (`runsAlone`); "not ranked" is
   not "cannot go on". The ranking only says where to go.
 - A 401 on a parked token gets that account one refresh under `vault.lock` (the guarded path with its
-  backoff) and a resend on it; the session moves only when the refresh finds the login dead, no new
-  token comes of it, or the new one is rejected too.
+  backoff) and a resend on it, with the new token or, when none comes of the refresh (held back,
+  failed), the same one, since a 401 can pass. The session moves only when the refresh finds the login
+  dead (400, 401 or 403 from the token endpoint) or the resend is rejected too.
 - A session that has an account never goes out on another one unrecorded: when the vault or the
   keychain cannot be read it gets the proxy's 503 (retryable, no bench, no move); with nothing in the
   pool to place it on it runs on the login, which is recorded like any move and kept while the login
