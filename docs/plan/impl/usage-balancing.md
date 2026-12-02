@@ -167,6 +167,11 @@ moves every session at once and each loses its prompt cache.
    Retry-After honoured, else doubling from 2 to 30 minutes); the unexpired token goes out meanwhile,
    an expired one keeps the account from being placed until then. A 400, 401 or 403 from the token
    endpoint flags `NeedsReauth` through `refreshParked`, a 429 or 5xx never does (review round 1).
+   Whether the account is still parked is decided from one keychain read under the lock; when that
+   read fails, or the login is one the vault does not hold, nothing is refreshed. A read a switch
+   may have torn is taken again before the session path matches it (`activeKey`): the token held by
+   one account while ~/.claude.json names another, or a token the vault does not hold, checked once
+   against a fresh view; still torn after two rereads, the token decides.
 5. The keychain login is switched by a limit only when the refused account is the active one
    (`moveOn`, as today: sessions off the proxy and requests without a session id depend on it). A
    limit on any other account benches it and re-assigns.

@@ -45,11 +45,13 @@ concurrently would race the rotation, so usage numbers for picking come from the
 **6. Session affinity never writes Claude Code's credentials and never refreshes the active account.**
 The auth proxy keeps each session on an account (`sessions.go`), mostly one that is not Claude
 Code's login. That account's token comes from the vault and is refreshed through `refreshParked`
-under `vault.lock`, only after checking under that lock that the keychain can be read and the
-account is still parked (`parkedCreds`); when the session's account is the active one, its token is
-read from the keychain exactly as rule 3 says (`activeCreds`). Which account is active is re-read
-through the 5 s cache on every request: a switch can make a session's account the active one or park
-it. The keychain login is switched by a limit only when the refused account is the active one
+under `vault.lock`, only after checking under that lock, from one keychain read, that the account
+is still parked (`refreshForSession`): an unreadable keychain, or a login the vault does not hold,
+refreshes nothing. A failed refresh is not asked again before the shared backoff (`backoffs`). When
+the session's account is the active one, its token is read from the keychain exactly as rule 3 says
+(`activeCreds`). Which account is active is re-read through the 5 s cache on every request, and a
+read a switch may have torn (the token held by one account while ~/.claude.json names another, or a
+token the vault does not hold) is read again before it decides (`activeKey`). The keychain login is switched by a limit only when the refused account is the active one
 (`moveOn`, `moveOffLimit`); a limit on any other account benches it and nothing else, because
 sessions off the proxy and requests without a session id still run on the login. When the keychain
 cannot be read at all, nothing is placed and nothing refreshed: the client's own credentials go out.

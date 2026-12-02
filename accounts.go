@@ -435,6 +435,12 @@ func activeUUID(v Vault) string {
 	if err != nil {
 		return ""
 	}
+	return activeKeyOf(v, o)
+}
+
+// activeKeyOf is activeUUID for Claude Code's credentials o as already read. "" is a login the vault
+// does not hold, or one ~/.claude.json does not name.
+func activeKeyOf(v Vault, o OAuth) string {
 	for uuid, a := range v {
 		if a.OAuth.AccessToken == o.AccessToken {
 			return uuid

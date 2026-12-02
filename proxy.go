@@ -136,6 +136,10 @@ type authProxy struct {
 	// is sent meanwhile, and an expired one keeps its account from being placed until then.
 	refreshMu   sync.Mutex
 	refreshWait backoffs
+	// unknownToken is the last keychain token the vault held for no account, checked once against a
+	// fresh view (activeKey).
+	unknownMu    sync.Mutex
+	unknownToken string
 	// lastNotice keeps a refusal from posting the same notice for every request.
 	noticeMu   sync.Mutex
 	lastNotice string
@@ -160,7 +164,7 @@ type proxyHooks struct {
 // tests replace; sessions turns session affinity on.
 func newAuthProxy(upstream *url.URL, read func() (proxyCreds, error), hooks proxyHooks, sessions *sessionBook) http.Handler {
 	p := &authProxy{cache: &ttlCache[proxyCreds]{read: read}, moveOn: hooks.moveOn, hooks: hooks, next: http.DefaultTransport,
-		sessions: sessions, pool: &ttlCache[poolView]{read: readPoolView}}
+		sessions: sessions, pool: &ttlCache[poolView]{read: func() (poolView, error) { return poolReader() }}}
 	rp := &httputil.ReverseProxy{
 		FlushInterval: -1, // SSE: each event goes out the moment it arrives
 		Rewrite:       func(pr *httputil.ProxyRequest) { pr.SetURL(upstream) },

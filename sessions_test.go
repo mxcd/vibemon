@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -56,16 +57,17 @@ func TestAssignSession(t *testing.T) {
 // sessionRig is the auth proxy with session affinity on the sandbox's files, with no 5 s caching:
 // a is Claude Code's login (OLD-ACCESS in the keychain, a stale copy in the vault), b and c are
 // parked with tokens good for a day, nothing has usage numbers. upstream answers like
-// limitedAccounts, refusing the named tokens. moved counts the switches of the login, held is what
-// the monitor would report as switched to by hand.
+// limitedAccounts, refusing the named tokens, and with a 401 to those in rejected. moved counts the
+// switches of the login, held is what the monitor would report as switched to by hand.
 type sessionRig struct {
-	base    string
-	v       Vault
-	book    *sessionBook
-	seen    func() []string
-	moved   int
-	held    string
-	notices []string
+	base     string
+	v        Vault
+	book     *sessionBook
+	seen     func() []string
+	moved    int
+	held     string
+	notices  []string
+	rejected []string
 }
 
 func sessionProxy(t *testing.T, refused ...string) *sessionRig {
@@ -85,9 +87,14 @@ func sessionProxy(t *testing.T, refused ...string) *sessionRig {
 	if len(refused) == 0 {
 		refused = []string{"nobody"}
 	}
-	upstream, seen := limitedAccounts(t, time.Now().Add(5*time.Hour), refused...)
+	limited, seen := limitedAccounts(t, time.Now().Add(5*time.Hour), refused...)
 	r.seen = seen
-	up := httptest.NewServer(upstream)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if slices.Contains(r.rejected, strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")) {
+			w = &statusOnly{ResponseWriter: w, status: http.StatusUnauthorized}
+		}
+		limited(w, req)
+	}))
 	t.Cleanup(up.Close)
 	u, _ := url.Parse(up.URL)
 	r.book = loadSessionBook(sessionsPath(), time.Now())
@@ -103,6 +110,25 @@ func sessionProxy(t *testing.T, refused ...string) *sessionRig {
 	t.Cleanup(p.Close)
 	r.base = p.URL
 	return r
+}
+
+// statusOnly answers with status whatever the handler writes, keeping the handler's record.
+type statusOnly struct {
+	http.ResponseWriter
+	status int
+	sent   bool
+}
+
+func (s *statusOnly) WriteHeader(int) {
+	if !s.sent {
+		s.sent = true
+		s.ResponseWriter.WriteHeader(s.status)
+	}
+}
+
+func (s *statusOnly) Write(b []byte) (int, error) {
+	s.WriteHeader(0)
+	return len(b), nil
 }
 
 // postSession sends one request of session id, with the id as its body so upstream's record names
@@ -537,5 +563,147 @@ func TestSessionExpiredTokenWaitsOrDies(t *testing.T) {
 				t.Errorf("NeedsReauth = %v, want %v", stored["uuid-b"].NeedsReauth, tc.dead)
 			}
 		})
+	}
+}
+
+// setKeychainToken stands in for Claude Code refreshing its own token: the keychain item's access
+// token changes, everything else in it stays.
+func setKeychainToken(t *testing.T, token string) {
+	t.Helper()
+	blob, err := readCCBlob()
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := swapOAuth(blob, OAuth{AccessToken: token, RefreshToken: token + "-R", ExpiresAt: time.Now().Add(time.Hour).UnixMilli()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := secrets.write(ccService, string(next)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// staleCaches lets the proxy keep what it has read for an hour from here on, as if a switch landed
+// inside its 5 s caches.
+func staleCaches(t *testing.T) {
+	t.Helper()
+	old := proxyTokenTTL
+	proxyTokenTTL = time.Hour
+	t.Cleanup(func() { proxyTokenTTL = old })
+}
+
+// Rule 3 behind a stale cache: a session placed on b, whose vault token is about to expire, after b
+// became Claude Code's login while the proxy still holds a as active. The check under vault.lock
+// finds b active: nothing is refreshed, and the keychain's token goes out.
+func TestSessionNeverRefreshesAnAccountThatBecameActive(t *testing.T) {
+	r := sessionProxy(t)
+	hits := tokenEndpoint(t, http.StatusOK, "")
+	r.v["uuid-b"].OAuth.ExpiresAt = time.Now().Add(4 * time.Minute).UnixMilli()
+	if err := saveVault(r.v); err != nil {
+		t.Fatal(err)
+	}
+	postSession(t, r.base, "s1") // a, and both caches filled
+	staleCaches(t)
+	unlock := lockVault()
+	v, _ := loadVault()
+	if err := switchTo(v, "uuid-b"); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	setKeychainToken(t, "B-LIVE")
+	postSession(t, r.base, "s2") // b by the spread, with a still active in the cache
+	if n := hits.Load(); n != 0 {
+		t.Errorf("the active account's token was refreshed %d times", n)
+	}
+	if got := strings.Join(r.seen(), " "); got != "OLD-ACCESS:s1 B-LIVE:s2" {
+		t.Errorf("upstream saw %s, want b's keychain token for s2", got)
+	}
+}
+
+// Rule 3 with the keychain unreadable: which account is active cannot be told, so nothing is
+// refreshed; the parked token, not yet expired, goes out as it is.
+func TestSessionRefreshesNothingWithoutTheKeychain(t *testing.T) {
+	r := sessionProxy(t)
+	hits := tokenEndpoint(t, http.StatusOK, "")
+	r.v["uuid-b"].OAuth.ExpiresAt = time.Now().Add(4 * time.Minute).UnixMilli()
+	if err := saveVault(r.v); err != nil {
+		t.Fatal(err)
+	}
+	postSession(t, r.base, "s1")
+	staleCaches(t)
+	if err := secrets.write(ccService, "not json"); err != nil {
+		t.Fatal(err)
+	}
+	postSession(t, r.base, "s2")
+	if n := hits.Load(); n != 0 {
+		t.Errorf("%d refreshes with the keychain unreadable", n)
+	}
+	if got := strings.Join(r.seen(), " "); got != "OLD-ACCESS:s1 B-ACCESS:s2" {
+		t.Errorf("upstream saw %s", got)
+	}
+}
+
+// A 401 on a parked account's token moves the request on once, to the next account, without a
+// bench: a rejected token says nothing about the account's quota.
+func TestSessionRejectedParkedTokenMovesOnce(t *testing.T) {
+	r := sessionProxy(t)
+	r.rejected = []string{"B-ACCESS", "C-ACCESS"}
+	if err := savePrefs(prefs{Order: []string{"uuid-b", "uuid-c", "uuid-a"}}); err != nil {
+		t.Fatal(err)
+	}
+	if status := postSession(t, r.base, "s1"); status != http.StatusUnauthorized {
+		t.Errorf("status %d: the second 401 must go back, not be chased", status)
+	}
+	if got := strings.Join(r.seen(), " "); got != "B-ACCESS:s1 C-ACCESS:s1" {
+		t.Errorf("upstream saw %s, want b, then c once", got)
+	}
+	if st := readFleet(); len(st.Bench) != 0 {
+		t.Errorf("a rejected token benched %v", st.Bench)
+	}
+	r.rejected = []string{"B-ACCESS"}
+	if status := postSession(t, r.base, "s2"); status != 200 {
+		t.Errorf("s2: status %d", status)
+	}
+	if got := r.seen()[3]; got != "C-ACCESS:s2" {
+		t.Errorf("s2 after the 401 on b: %s", got)
+	}
+}
+
+// A read between a switch's keychain write and its ~/.claude.json patch, against a view older than
+// the switch's refresh of the new token: the token matches nothing in the view, the identity still
+// names a. Taken as it reads, a's session would leave with b's token; read again, the token decides.
+func TestSessionTornSwitchRead(t *testing.T) {
+	r := sessionProxy(t)
+	r.v["uuid-a"].OAuth.ExpiresAt = time.Now().Add(24 * time.Hour).UnixMilli()
+	if err := saveVault(r.v); err != nil {
+		t.Fatal(err)
+	}
+	if err := savePrefs(prefs{Order: []string{"uuid-a", "uuid-c"}}); err != nil {
+		t.Fatal(err)
+	}
+	postSession(t, r.base, "s0")
+	stale, err := readPoolView()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var served atomic.Bool
+	poolReader = func() (poolView, error) { // the next read is the view from before the switch
+		if served.CompareAndSwap(false, true) {
+			return stale, nil
+		}
+		return readPoolView()
+	}
+	t.Cleanup(func() { poolReader = readPoolView })
+	unlock := lockVault()
+	v, _ := loadVault()
+	v["uuid-b"].OAuth.AccessToken = "B-NEW" // takeOver refreshed b before switching to it
+	if err := saveVault(v); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	setKeychainToken(t, "B-NEW") // the keychain is written, ~/.claude.json still names a
+	postSession(t, r.base, "s1")
+	if got := r.seen()[1]; got != "STALE-A:s1" {
+		t.Errorf("a's session left as %s, want a's own token from the vault", got)
 	}
 }

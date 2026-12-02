@@ -173,6 +173,9 @@ type poolView struct {
 	reserved          map[string]bool
 }
 
+// poolReader reads the pool view; a var for tests.
+var poolReader = readPoolView
+
 func readPoolView() (poolView, error) {
 	v, err := vaultLoader()
 	if err != nil {
@@ -197,7 +200,7 @@ func readPoolView() (poolView, error) {
 // credentials go out.
 func (p *authProxy) sessionCreds(id string, exclude []string) (proxyCreds, error) {
 	exclude = slices.Clone(exclude)
-	retried := false
+	retried, rereads := false, 0
 	for {
 		active, err := p.cache.get()
 		if err != nil {
@@ -208,7 +211,13 @@ func (p *authProxy) sessionCreds(id string, exclude []string) (proxyCreds, error
 			log.Printf("vibemon proxy: session %s goes out as the active login: %v", shortID(id), err)
 			return active, nil
 		}
-		activeKey := holder(view.v, active)
+		activeKey, settled := p.activeKey(view.v, active)
+		if !settled && rereads < 2 {
+			rereads++
+			p.cache.invalidate()
+			p.pool.invalidate()
+			continue
+		}
 		key := p.sessions.place(id, view.runnable, append(slices.Clone(exclude), p.unplaceable(view, activeKey)...), time.Now())
 		if key == "" {
 			return p.loginFallback(active, activeKey, view)
@@ -236,6 +245,33 @@ func (p *authProxy) sessionCreds(id string, exclude []string) (proxyCreds, error
 }
 
 var errBecameActive = errors.New("became the active login")
+
+// activeKey is the stored account the keychain's token belongs to, active being that token with the
+// account ~/.claude.json names. It is not settled while a switch may be half done, and both reads
+// are then taken again: a token held by one account while ~/.claude.json names another is a read
+// between the keychain write and the ~/.claude.json patch; a token the vault does not hold is
+// checked once against a fresh view, since the view may predate the switch's refresh of that token
+// (Claude Code's own refresh of the active token looks the same and settles on the second read).
+// Unsettled after the rereads, the token decides, as it does in moveOffLimit.
+func (p *authProxy) activeKey(v Vault, active proxyCreds) (key string, settled bool) {
+	byToken := ""
+	for k, a := range v {
+		if a.OAuth.AccessToken == active.token {
+			byToken = k
+		}
+	}
+	if byToken != "" {
+		return byToken, active.uuid == "" || active.uuid == byToken
+	}
+	p.unknownMu.Lock()
+	defer p.unknownMu.Unlock()
+	settled = p.unknownToken == active.token
+	p.unknownToken = active.token
+	if _, ok := v[active.uuid]; !ok {
+		return "", settled
+	}
+	return active.uuid, settled
+}
 
 // unplaceable are the parked accounts whose token has expired while a failed refresh holds the next
 // one back: nothing could be sent with them before then.
@@ -294,15 +330,18 @@ func refreshForSession(a *Account) (OAuth, error) {
 	if err != nil {
 		return OAuth{}, err
 	}
-	if _, err := ccOAuth(); err != nil {
+	cc, err := ccOAuth()
+	if err != nil {
 		return OAuth{}, err // which account is active is unknown: refresh nothing
 	}
 	fresh, ok := v[a.UUID]
-	switch {
+	switch active := activeKeyOf(v, cc); {
 	case !ok:
 		return OAuth{}, fmt.Errorf("%s left the vault", a.Email)
-	case activeUUID(v) == a.UUID:
+	case active == a.UUID:
 		return OAuth{}, errBecameActive
+	case active == "":
+		return OAuth{}, errors.New("Claude Code's login is not one the vault holds, so it cannot be told from this account: nothing refreshed")
 	}
 	err = refreshParked(v, fresh)
 	return fresh.OAuth, err
