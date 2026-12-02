@@ -16,5 +16,23 @@ jobs:
         with:
           go-version-file: go.mod
       - uses: extractions/setup-just@v4
+      # The repository and API tests start an embedded PostgreSQL 18 (govengers/postgrestest): no service needed.
       - run: just check
       - run: go test -race ./...
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: extractions/setup-just@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: cd web && bun install --frozen-lockfile
+      - run: just web-check
+      # The generated client and the committed build are what the sources make.
+      - run: go run ./cmd/generate && git diff --exit-code -- web/src/api openapi.yaml
+      - run: just web-build && git diff --exit-code -- internal/web/dist
+      - run: cd web && bunx playwright-core install chromium-headless-shell
+      - run: just dashboard-e2e
