@@ -191,7 +191,8 @@
       {{else if eq .ID "turns"}}<td class="dim num">{{if $a.Turns}}{{$a.Turns}}{{else}}-{{end}}</td>
       {{else if eq .ID "sessions"}}<td class="dim num" title="sessions on the auth proxy in the last hour">{{if $a.Sessions}}{{$a.Sessions}}{{else}}-{{end}}</td>
       {{else if eq .ID "creds"}}<td class="dim">
-        {{- if eq $a.Kind "codex"}}{{if $a.HasLogin}}logged in{{else}}not logged in{{end}}
+        {{- if $a.APIKey}}API key
+        {{- else if eq $a.Kind "codex"}}{{if $a.HasLogin}}logged in{{else}}not logged in{{end}}
         {{- else}}{{if $a.HasLogin}}login{{end}}{{if and $a.HasLogin $a.HasToken}} + {{end}}{{if $a.HasToken}}token{{end}}{{if not (or $a.HasLogin $a.HasToken)}}-{{end}}{{end}}</td>
       {{else if eq .ID "fetched"}}<td class="dim num">{{if $u}}{{clock $u.FetchedAt}}{{else}}-{{end}}</td>
       {{else if eq .ID "error"}}<td>{{with $a.Error}}<span class="badge">{{.}}</span>{{end}}</td>

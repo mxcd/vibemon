@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -233,7 +234,7 @@ func cmdRemove(args []string) error {
 		return err
 	}
 	wasActive := target.kind() == kindClaude && target.UUID == activeUUID(v)
-	isCodex, home := target.kind() == kindCodex, codexHome(target.Email)
+	isCodex, home := target.kind() == kindCodex && target.APIKey == "", codexHome(target.Email)
 	if err := forget(v, target.UUID); err != nil {
 		return err
 	}
@@ -665,7 +666,7 @@ const addKeyUsage = "usage: vibemon add-key [--kind claude|codex] [--budget <usd
 // cmdAddKey stores an API key as an account. The key comes from stdin only, never an argument, so it
 // stays out of the shell history and the process list.
 func cmdAddKey(args []string) error {
-	kind, name, budget := kindClaude, "", 0.0
+	kind, name, budget := kindClaude, "", -1.0 // -1: keep the stored budget
 	for i := 0; i < len(args); i++ {
 		switch {
 		case args[i] == "--kind" && i+1 < len(args):
@@ -673,7 +674,7 @@ func cmdAddKey(args []string) error {
 			i++
 		case args[i] == "--budget" && i+1 < len(args):
 			b, err := strconv.ParseFloat(args[i+1], 64)
-			if err != nil {
+			if err != nil || b < 0 || math.IsNaN(b) || math.IsInf(b, 0) {
 				return fmt.Errorf("%q is not an amount of US dollars", args[i+1])
 			}
 			budget = b
@@ -738,18 +739,21 @@ func cmdOrder(args []string) error {
 		}
 		var keys []string
 		for _, e := range entries {
-			if e == autoSlot {
-				if kind == kindCodex {
-					return fmt.Errorf("auto is for Claude accounts: name every ChatGPT account and key")
+			key := autoSlot
+			if e == autoSlot && kind == kindCodex {
+				return fmt.Errorf("auto is for Claude accounts: name every ChatGPT account and key")
+			}
+			if e != autoSlot {
+				a, err := findByEmail(v, kind, e)
+				if err != nil {
+					return err
 				}
-				keys = append(keys, autoSlot)
-				continue
+				key = a.UUID
 			}
-			a, err := findByEmail(v, kind, e)
-			if err != nil {
-				return err
+			if slices.Contains(keys, key) {
+				return fmt.Errorf("%q is named twice", e)
 			}
-			keys = append(keys, a.UUID)
+			keys = append(keys, key)
 		}
 		if err := updatePrefs(func(p *prefs) error {
 			if kind == kindCodex {

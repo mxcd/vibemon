@@ -447,6 +447,14 @@ func TestRefreshCodexAuthNeverTouchesTheOwnLogin(t *testing.T) {
 	if _, err := refreshCodexAuth(own+"/", stale, time.Now()); err == nil {
 		t.Error("refreshing ~/.codex must be refused")
 	}
+	// The same home behind a symlink in the homes directory.
+	link := filepath.Join(codexHomes(t), "own@x.io")
+	if err := os.Symlink(own, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := refreshCodexAuth(link, stale, time.Now()); err == nil {
+		t.Error("refreshing ~/.codex through a symlink must be refused")
+	}
 	if after, _ := os.ReadFile(path); string(after) != string(before) || *calls != 0 {
 		t.Error("~/.codex was touched")
 	}
@@ -474,6 +482,7 @@ func TestAdoptCodexAuth(t *testing.T) {
 	homes := codexHomes(t)
 	usageByToken(t, map[string]string{
 		"tok-new": "new@x.io", "tok-old2": "old@x.io", "tok-b": "b@x.io", "tok-evil": "../../.codex",
+		"tok-own": "own@x.io",
 	})
 	auth := func(access string) []byte {
 		return []byte(`{"auth_mode":"chatgpt","tokens":{"access_token":"` + access + `","refresh_token":"rt","account_id":"acct"}}`)
@@ -537,6 +546,19 @@ func TestAdoptCodexAuth(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(homes, "b@x.io")); err == nil {
 		t.Error("a login that is not the one asked for must not get a home")
+	}
+	// A home that is a symlink to the user's own ~/.codex is never written.
+	own := filepath.Join(os.Getenv("HOME"), ".codex")
+	ownAuth := writeCodexAuth(t, own, "tok-mine")
+	before, _ := os.ReadFile(ownAuth)
+	if err := os.Symlink(own, filepath.Join(homes, "own@x.io")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adoptCodexAuth(auth("tok-own"), ""); err == nil {
+		t.Error("adopting into a home linked to ~/.codex must be refused")
+	}
+	if after, _ := os.ReadFile(ownAuth); string(after) != string(before) {
+		t.Error("~/.codex/auth.json was replaced")
 	}
 	if v, _ := loadVault(); len(v) != 2 {
 		t.Errorf("a refused login was filed: %v", v)

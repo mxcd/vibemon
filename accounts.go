@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -404,15 +406,19 @@ func addHeadlessToken(v Vault, email, token string) (*Account, error) {
 var keyNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
 
 // addKey stores an API key as an account of its own (V7): key:<name> for Anthropic, codex:key:<name>
-// for OpenAI. Run again with the same name it replaces the key and the budget, and lifts the "key
-// rejected" bench the old key earned.
+// for OpenAI. Run again with the same name it replaces the key and lifts the "key rejected" bench
+// the old key earned. budget is US dollars per UTC month, 0 for no ceiling, negative to keep the
+// stored one.
 func addKey(v Vault, kind, name, key string, budget float64) (*Account, error) {
 	key = strings.TrimSpace(key)
+	if strings.IndexFunc(key, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return nil, fmt.Errorf("a key is one line without spaces")
+	}
 	if !keyNameRE.MatchString(name) || name == autoSlot {
 		return nil, fmt.Errorf("%q is not a key name: lower case letters, digits, '.', '_' and '-', at most 63, not %q", name, autoSlot)
 	}
-	if budget < 0 {
-		return nil, fmt.Errorf("a budget is a positive number of US dollars")
+	if math.IsNaN(budget) || math.IsInf(budget, 0) {
+		return nil, fmt.Errorf("a budget is a number of US dollars")
 	}
 	vaultKey := "key:" + name
 	switch kind {
@@ -437,7 +443,10 @@ func addKey(v Vault, kind, name, key string, budget float64) (*Account, error) {
 		a = &Account{UUID: vaultKey, Email: name, Label: name, Kind: kind, CapturedAt: time.Now()}
 		v[vaultKey] = a
 	}
-	a.APIKey, a.BudgetUSD = key, budget
+	a.APIKey = key
+	if budget >= 0 {
+		a.BudgetUSD = budget
+	}
 	liftBench(vaultKey, "key rejected")
 	return a, saveVault(v)
 }
@@ -450,8 +459,12 @@ func capture() (*Account, error) {
 	if err != nil {
 		return nil, err
 	}
+	p, err := fetchProfile(o.AccessToken)
+	if err != nil {
+		return nil, fmt.Errorf("identify current account: %w", err)
+	}
 	userID, oauthAccount := readClaudeJSONIdentity()
-	return fileLogin(o, userID, oauthAccount)
+	return fileLogin(p, o, userID, oauthAccount)
 }
 
 // captureFrom files the login of a .credentials.json read from stdin (vibemon capture --stdin): a
@@ -467,22 +480,61 @@ func captureFrom(raw []byte) (*Account, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Claude Code's own login on this machine: a second holder of its grant would end it (rule 3).
+	if cc, err := ccOAuth(); err == nil && (cc.RefreshToken == o.RefreshToken || cc.AccessToken == o.AccessToken) {
+		return nil, errors.New("that is Claude Code's own login on this machine: log in again in a throwaway CLAUDE_CONFIG_DIR and pipe that one in")
+	}
 	unlock := lockVault()
 	defer unlock()
+	// Identify first while the access token still works, so a failure spends nothing. A refresh ends
+	// the refresh token it used: from then on the new login is kept even when filing fails.
+	var p Profile
+	identified := !o.expired()
+	if identified {
+		if p, err = fetchProfile(o.AccessToken); err != nil {
+			return nil, fmt.Errorf("identify the login: %w", err)
+		}
+	}
+	refreshed := false
 	if o.expiresSoon() {
-		refreshed, err := refreshToken(o.RefreshToken)
+		next, err := refreshToken(o.RefreshToken)
 		if err != nil {
 			return nil, fmt.Errorf("refresh the login: %w", err)
 		}
-		refreshed.Scopes, refreshed.SubscriptionType, refreshed.RateLimitTier = o.Scopes, o.SubscriptionType, o.RateLimitTier
-		o = refreshed
+		next.Scopes, next.SubscriptionType, next.RateLimitTier = o.Scopes, o.SubscriptionType, o.RateLimitTier
+		o, refreshed = next, true
 	}
-	a, err := fileLogin(o, "", nil)
+	if !identified {
+		if p, err = fetchProfile(o.AccessToken); err != nil {
+			return nil, keepPending(o, fmt.Errorf("identify the login: %w", err))
+		}
+	}
+	a, err := fileLogin(p, o, "", nil)
 	if err != nil {
+		if refreshed {
+			return nil, keepPending(o, err)
+		}
 		return nil, err
 	}
 	liftBench(a.UUID, "login rejected")
 	return a, nil
+}
+
+// keepPending saves a refreshed login that could not be filed, so the spent refresh token's
+// successor is not lost: it goes into capture --stdin again once the cause is gone.
+func keepPending(o OAuth, cause error) error {
+	path := filepath.Join(stateDir(), "capture-pending.json")
+	blob, err := json.Marshal(map[string]OAuth{oauthKey: o})
+	if err == nil {
+		err = os.MkdirAll(stateDir(), 0o700)
+	}
+	if err == nil {
+		err = writeFileAtomic(path, blob, 0o600)
+	}
+	if err != nil {
+		return fmt.Errorf("%w; the refreshed login could not be kept either (%v): log in again", cause, err)
+	}
+	return fmt.Errorf("%w; the login was refreshed and is kept in %s: vibemon capture --stdin < %s, then delete it", cause, path, path)
 }
 
 // liftBench drops key's bench when its reason starts with prefix: a new credential ends the bench
@@ -495,12 +547,10 @@ func liftBench(key, prefix string) {
 	})
 }
 
-// fileLogin identifies a Claude login and stores it in the vault. The caller holds lockVault.
-func fileLogin(o OAuth, userID string, oauthAccount json.RawMessage) (*Account, error) {
-	p, err := fetchProfile(o.AccessToken)
-	if err != nil {
-		return nil, fmt.Errorf("identify current account: %w", err)
-	}
+// fileLogin stores the Claude login o of the account p names in the vault. An empty userID or
+// oauthAccount keeps what the entry has: a switch patches ~/.claude.json from them. The caller
+// holds lockVault.
+func fileLogin(p Profile, o OAuth, userID string, oauthAccount json.RawMessage) (*Account, error) {
 	label := p.Account.DisplayName
 	if label == "" {
 		label = p.Account.Email
@@ -528,6 +578,12 @@ func fileLogin(o OAuth, userID string, oauthAccount json.RawMessage) (*Account, 
 		// A Codex account may share the email; it is a different login and must survive untouched.
 		if existing.kind() == kindClaude && strings.EqualFold(existing.Email, a.Email) {
 			a.HeadlessToken = existing.HeadlessToken
+			if a.UserID == "" {
+				a.UserID = existing.UserID
+			}
+			if len(a.OAuthAccount) == 0 {
+				a.OAuthAccount = existing.OAuthAccount
+			}
 			if key != a.UUID {
 				delete(v, key)
 				migrateAccountKey(key, a.UUID)
@@ -578,6 +634,9 @@ func switchTo(v Vault, uuid string) error {
 	target, ok := v[uuid]
 	if !ok {
 		return fmt.Errorf("no stored account with uuid %s", uuid)
+	}
+	if target.APIKey != "" {
+		return fmt.Errorf("%s is an API key, used by vibemon serve only; Claude Code cannot log into it", target.Email)
 	}
 	if target.kind() == kindCodex {
 		return fmt.Errorf("%s is a ChatGPT account; Claude Code cannot log into it", target.Email)

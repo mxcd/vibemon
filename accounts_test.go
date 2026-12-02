@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -328,6 +331,28 @@ func TestAddKey(t *testing.T) {
 	if _, ok := st.benched("codex:key:openai.1"); !ok {
 		t.Error("a usage-limit bench is not the key's fault and must stay")
 	}
+	// Inner white space or control characters, a budget that is no number: refused.
+	for _, k := range []string{"sk-ant-api03-a\nsk-ant-api03-b", "sk-ant-api03-a b", "sk-ant-api03-a\x00"} {
+		if _, err := addKey(saved, "", "anthropic-1", k, -1); err == nil {
+			t.Errorf("key %q must be refused", k)
+		}
+	}
+	for _, b := range []float64{math.NaN(), math.Inf(1)} {
+		if _, err := addKey(saved, "", "anthropic-1", "sk-ant-api03-ok", b); err == nil {
+			t.Errorf("budget %v must be refused", b)
+		}
+	}
+	// A negative budget (no --budget) keeps the stored one; 0 clears it.
+	addKey(saved, "", "anthropic-1", "sk-ant-api03-three", 75)
+	if a, _ := addKey(saved, "", "anthropic-1", "sk-ant-api03-four", -1); a.BudgetUSD != 75 {
+		t.Errorf("a key replaced without --budget lost its budget: %v", a.BudgetUSD)
+	}
+	if a, _ := addKey(saved, "", "anthropic-1", "sk-ant-api03-four", 0); a.BudgetUSD != 0 {
+		t.Errorf("--budget 0 must clear: %v", a.BudgetUSD)
+	}
+	if err := switchTo(saved, "key:anthropic-1"); err == nil || !strings.Contains(err.Error(), "API key") {
+		t.Errorf("a key is no switch target: %v", err)
+	}
 	// Nobody but serve sends with a key.
 	if _, err := usageFor(saved, saved["codex:key:openai.1"], false); !errors.Is(err, errAPIKey) || saved["codex:key:openai.1"].NeedsReauth {
 		t.Errorf("a key account has nothing to poll and is no dead login: %v", err)
@@ -335,23 +360,29 @@ func TestAddKey(t *testing.T) {
 }
 
 // profileServer stands in for /api/oauth/profile: it names the owner of any token as the account.
-func profileServer(t *testing.T, uuid, email string) *[]string {
+// It answers with *status when that is set to anything but 200.
+func profileServer(t *testing.T, uuid, email string) (*[]string, *int) {
 	t.Helper()
 	var seen []string
+	status := http.StatusOK
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seen = append(seen, r.Header.Get("Authorization"))
+		if status != http.StatusOK {
+			w.WriteHeader(status)
+			return
+		}
 		fmt.Fprintf(w, `{"account":{"uuid":%q,"email":%q},"organization":{"organization_type":"claude_max","rate_limit_tier":"default_claude_max_20x"}}`, uuid, email)
 	}))
 	t.Cleanup(srv.Close)
 	old := profileURL
 	profileURL = srv.URL
 	t.Cleanup(func() { profileURL = old })
-	return &seen
+	return &seen, &status
 }
 
 func TestCaptureFromStdin(t *testing.T) {
 	sandbox(t)
-	seen := profileServer(t, "u-1", "srv@x.io")
+	seen, profileStatus := profileServer(t, "u-1", "srv@x.io")
 	calls := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
@@ -370,7 +401,8 @@ func TestCaptureFromStdin(t *testing.T) {
 	}
 
 	// A token-only stub of the same email exists, and the login was benched as rejected.
-	v := Vault{"srv@x.io": {UUID: "srv@x.io", Email: "srv@x.io", HeadlessToken: "sk-ant-oat01-t"}}
+	v := Vault{"srv@x.io": {UUID: "srv@x.io", Email: "srv@x.io", HeadlessToken: "sk-ant-oat01-t",
+		UserID: "user-1", OAuthAccount: json.RawMessage(`{"accountUuid":"u-1"}`)}}
 	if err := saveVault(v); err != nil {
 		t.Fatal(err)
 	}
@@ -389,7 +421,7 @@ func TestCaptureFromStdin(t *testing.T) {
 	saved, _ := loadVault()
 	got := saved["u-1"]
 	if len(saved) != 1 || got == nil || got.Email != "srv@x.io" || got.HeadlessToken != "sk-ant-oat01-t" ||
-		got.UserID != "" || len(got.OAuthAccount) != 0 || got.planLabel() != "Ultra" {
+		got.UserID != "user-1" || string(got.OAuthAccount) != `{"accountUuid":"u-1"}` || got.planLabel() != "Ultra" {
 		t.Errorf("filed as %+v (vault %d entries)", got, len(saved))
 	}
 	st := readFleet()
@@ -400,15 +432,45 @@ func TestCaptureFromStdin(t *testing.T) {
 		t.Error("capture --stdin must never write Claude Code's credentials")
 	}
 
-	// An expiring login is refreshed once before it is filed.
+	// An expiring login is identified with the token it has, then refreshed once before it is filed;
+	// the identity ~/.claude.json gets on a switch is kept.
 	soon := time.Now().Add(time.Minute).UnixMilli()
-	a, err = captureFrom([]byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"A2","refreshToken":"R1","expiresAt":%d,"scopes":["user:inference"]}}`, soon)))
+	expiring := []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"A2","refreshToken":"R1","expiresAt":%d,"scopes":["user:inference"]}}`, soon))
+	a, err = captureFrom(expiring)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if calls != 1 || a.OAuth.AccessToken != "FRESH" || a.OAuth.RefreshToken != "R2" || len(a.OAuth.Scopes) != 1 ||
-		(*seen)[len(*seen)-1] != "Bearer FRESH" {
-		t.Errorf("an expiring login must be refreshed first: calls %d, %+v", calls, a.OAuth)
+		(*seen)[len(*seen)-1] != "Bearer A2" || a.UserID != "user-1" {
+		t.Errorf("an expiring login must be identified, then refreshed: calls %d, %+v", calls, a)
+	}
+
+	// The profile fails while the token still works: nothing is spent.
+	*profileStatus = http.StatusServiceUnavailable
+	if _, err := captureFrom(expiring); err == nil || calls != 1 {
+		t.Errorf("a failed identification must not refresh: calls %d, %v", calls, err)
+	}
+	// The token has expired, so the refresh comes first; when the profile then fails, the refreshed
+	// login is kept for the next try instead of being lost with the spent refresh token.
+	past := time.Now().Add(-time.Minute).UnixMilli()
+	_, err = captureFrom([]byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"A3","refreshToken":"R2","expiresAt":%d}}`, past)))
+	pending := filepath.Join(stateDir(), "capture-pending.json")
+	if err == nil || calls != 2 || !strings.Contains(err.Error(), pending) {
+		t.Fatalf("calls %d, %v", calls, err)
+	}
+	raw, _ := os.ReadFile(pending)
+	*profileStatus = http.StatusOK
+	if a, err = captureFrom(raw); err != nil || a.OAuth.AccessToken != "FRESH" {
+		t.Errorf("the kept login must file: %+v %v", a, err)
+	}
+
+	// Claude Code's own login on this machine is refused before anything is asked.
+	if err := secrets.write(ccService, `{"claudeAiOauth":{"accessToken":"CC","refreshToken":"R1"}}`); err != nil {
+		t.Fatal(err)
+	}
+	asked := len(*seen)
+	if _, err := captureFrom(expiring); err == nil || calls != 2 || len(*seen) != asked {
+		t.Errorf("Claude Code's own grant must be refused untouched: calls %d, %v", calls, err)
 	}
 }
 

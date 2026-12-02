@@ -53,6 +53,7 @@ type panelAccount struct {
 	// benched it. Fed by the ledger exec writes.
 	HasToken     bool       `json:"hasToken"`
 	HasLogin     bool       `json:"hasLogin"`
+	APIKey       bool       `json:"apiKey,omitempty"` // an API key: vibemon serve's alone, never switched to
 	Turns        int        `json:"turns"`
 	BenchedUntil *time.Time `json:"benchedUntil,omitempty"`
 	BenchReason  string     `json:"benchReason,omitempty"`
@@ -297,7 +298,7 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 		isActive := a.UUID == active
 		pa := panelAccount{
 			UUID: a.UUID, Kind: a.kind(), Email: a.Email, Label: a.Label, OrgName: a.OrgName,
-			Plan: a.planLabel(), Active: isActive, NeedsReauth: a.NeedsReauth,
+			Plan: a.planLabel(), Active: isActive, NeedsReauth: a.NeedsReauth, APIKey: a.APIKey != "",
 			HasToken: a.HeadlessToken != "", HasLogin: a.OAuth.AccessToken != "",
 			Turns: fleet.turnsLastHour(a.UUID), Reserve: saved.reserve(a.UUID), Sessions: sessions[a.UUID],
 		}
@@ -311,6 +312,8 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 			pa.BenchedUntil, pa.BenchReason = &until, b.Reason
 		}
 		switch state, waiting := m.benched(a.UUID); {
+		case pa.APIKey:
+			pa.Error = "API key: used by vibemon serve only"
 		case !pa.HasLogin && a.kind() == kindCodex:
 			pa.Error = "not logged in: vibemon codex add " + a.Email
 		case !pa.HasLogin:

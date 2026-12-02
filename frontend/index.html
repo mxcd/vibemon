@@ -216,11 +216,12 @@ function render() {
       + (a.sessions ? ` · ${a.sessions} session${a.sessions === 1 ? '' : 's'}` : '');
     const resets = live.filter(g => g.resetsAt)
       .map(g => `<span data-reset="${g.resetsAt}">${countdown(g.resetsAt)}</span>`).join(' · ');
-    const sub = a.needsReauth ? (codex ? 'run vibemon codex add' : 'run claude auth login')
+    const sub = a.apiKey ? 'API key: used by vibemon serve only' + turns
+      : a.needsReauth ? (codex ? 'run vibemon codex add' : 'run claude auth login')
       : !a.hasLogin ? (codex ? 'not logged in' : 'headless token only') + turns
       : (resets ? 'resets ' + resets : '') + turns;
     const title = [a.plan, a.orgName].filter(Boolean).join(' — ');
-    return `<div class="acct ${a.active ? 'active' : ''} ${codex ? 'codex' : ''}" data-uuid="${esc(a.uuid)}" data-kind="${esc(a.kind || 'claude')}" title="${esc(title)}">
+    return `<div class="acct ${a.active ? 'active' : ''} ${codex ? 'codex' : ''} ${a.apiKey ? 'key' : ''}" data-uuid="${esc(a.uuid)}" data-kind="${esc(a.kind || 'claude')}" title="${esc(title)}">
       <span class="dot"></span>
       <span class="who"><span class="mail">${a.rank ? `<span class="rank" title="place in the switch order">${a.rank}</span>` : ''}${esc(a.email)}</span>${sub ? `<span class="sub">${sub}</span>` : ''}</span>
       ${right}
@@ -236,7 +237,7 @@ function render() {
     : '<h2>Accounts</h2>' + claudeAccounts.map(row).join('');
 
   // Switching is a Claude idea: codex reads its account's home per run, there is no active one.
-  el('accounts').querySelectorAll('.acct:not(.active):not(.codex)').forEach(node => {
+  el('accounts').querySelectorAll('.acct:not(.active):not(.codex):not(.key)').forEach(node => {
     node.onclick = () => send('panel:switch', node.dataset.uuid);
   });
   el('accounts').querySelectorAll('.kill').forEach(node => {

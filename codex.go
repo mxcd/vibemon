@@ -82,6 +82,18 @@ func keyKind(key string) string {
 	return kindClaude
 }
 
+// isOwnCodexHome reports whether home is the user's interactive ~/.codex, by name or behind a
+// symlink. vibemon never writes there.
+func isOwnCodexHome(home string) bool {
+	own := filepath.Join(os.Getenv("HOME"), ".codex")
+	if cleanPath(home) == cleanPath(own) {
+		return true
+	}
+	resolved, err := filepath.EvalSymlinks(home)
+	ownResolved, ownErr := filepath.EvalSymlinks(own)
+	return err == nil && ownErr == nil && resolved == ownResolved
+}
+
 // codexLoggedIn reports whether a home has a login at all. Whether that login still works is a
 // question only the usage endpoint answers.
 func codexLoggedIn(home string) bool {
@@ -171,7 +183,7 @@ func codexTokenStale(token string, now time.Time) bool {
 // same home can still race this refresh; the re-read only narrows the window. Upgrade path: none
 // short of codex honouring a lock, which is why the proxy refreshes only near expiry or on a 401.
 func refreshCodexAuth(home, stale string, now time.Time) (codexAuth, error) {
-	if cleanPath(home) == cleanPath(filepath.Join(os.Getenv("HOME"), ".codex")) {
+	if isOwnCodexHome(home) {
 		return codexAuth{}, fmt.Errorf("%s is the interactive login and is never refreshed by vibemon", home)
 	}
 	release, err := lockFile(filepath.Join(home, codexRefreshLock))
@@ -501,6 +513,9 @@ func adoptCodexAuth(raw []byte, asked string) (home string, err error) {
 	}
 	home = codexHome(r.Email)
 	if _, err := os.Stat(home); err == nil {
+		if isOwnCodexHome(home) {
+			return "", fmt.Errorf("%s is the interactive login (~/.codex) and is never written by vibemon", home)
+		}
 		release, err := lockFile(filepath.Join(home, codexRefreshLock))
 		if err != nil {
 			return "", err

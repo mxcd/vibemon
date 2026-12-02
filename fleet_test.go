@@ -553,6 +553,9 @@ func TestOrderVerb(t *testing.T) {
 		{"a@x.io", "nobody@x.io"},
 		{"max@x.io"},
 		{"--kind", "codex", "auto"},
+		{"auto", "anthropic-1", "auto"},
+		{"a@x.io", "A@X.IO"},
+		{"anthropic-1", "key:anthropic-1"},
 		{"--kind", "gemini"},
 		{"--force"},
 	} {

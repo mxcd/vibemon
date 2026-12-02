@@ -327,8 +327,8 @@ func (m *menuBar) buildMenu() *application.Menu {
 	menu := m.app.Menu.New()
 	switchable := 0
 	for _, a := range m.state.Accounts {
-		if a.Kind == kindCodex {
-			continue // there is nothing to switch to: codex picks its account per run
+		if a.Kind == kindCodex || a.APIKey {
+			continue // there is nothing to switch to: codex picks its account per run, a key is serve's
 		}
 		switchable++
 		label := a.Email
