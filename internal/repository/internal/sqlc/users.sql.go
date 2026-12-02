@@ -191,15 +191,13 @@ func (q *Queries) SetUserRole(ctx context.Context, arg SetUserRoleParams) (int64
 
 const updateUserLogin = `-- name: UpdateUserLogin :exec
 UPDATE users
-SET email = ?1, name = ?2, role = ?3, last_login_at = ?4,
-    updated_at = ?5
-WHERE id = ?6
+SET email = ?1, name = ?2, last_login_at = ?3, updated_at = ?4
+WHERE id = ?5
 `
 
 type UpdateUserLoginParams struct {
 	Email       string
 	Name        string
-	Role        string
 	LastLoginAt sql.NullTime
 	UpdatedAt   time.Time
 	ID          string
@@ -209,7 +207,6 @@ func (q *Queries) UpdateUserLogin(ctx context.Context, arg UpdateUserLoginParams
 	_, err := q.db.ExecContext(ctx, updateUserLogin,
 		arg.Email,
 		arg.Name,
-		arg.Role,
 		arg.LastLoginAt,
 		arg.UpdatedAt,
 		arg.ID,

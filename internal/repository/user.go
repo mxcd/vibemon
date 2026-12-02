@@ -59,11 +59,11 @@ func (r *UserRepository) Create(ctx context.Context, user *model.User) error {
 	return nil
 }
 
-// RecordLogin stores what a login said about the user: email, name, role and when.
+// RecordLogin stores what a login said about the user: email, name and when; never the role, which
+// an admin may be changing at the same moment (review round 2, L).
 func (r *UserRepository) RecordLogin(ctx context.Context, user *model.User) error {
 	err := r.queries(ctx).UpdateUserLogin(ctx, sqlc.UpdateUserLoginParams{
-		ID: user.ID, Email: user.Email, Name: user.Name, Role: string(user.Role),
-		LastLoginAt: nullTime(user.LastLoginAt), UpdatedAt: user.UpdatedAt,
+		ID: user.ID, Email: user.Email, Name: user.Name, LastLoginAt: nullTime(user.LastLoginAt), UpdatedAt: user.UpdatedAt,
 	})
 	if err != nil {
 		return mapError(err)

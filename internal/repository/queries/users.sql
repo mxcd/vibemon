@@ -11,8 +11,7 @@ VALUES (sqlc.arg(id), sqlc.arg(issuer), sqlc.arg(subject), sqlc.arg(email), sqlc
 
 -- name: UpdateUserLogin :exec
 UPDATE users
-SET email = sqlc.arg(email), name = sqlc.arg(name), role = sqlc.arg(role), last_login_at = sqlc.arg(last_login_at),
-    updated_at = sqlc.arg(updated_at)
+SET email = sqlc.arg(email), name = sqlc.arg(name), last_login_at = sqlc.arg(last_login_at), updated_at = sqlc.arg(updated_at)
 WHERE id = sqlc.arg(id);
 
 -- name: ListUsers :many

@@ -84,15 +84,15 @@ func (s *UserService) Login(ctx context.Context, identity *auth.Identity) (*auth
 			return &auth.Error{Kind: auth.ErrForbidden, Code: "forbidden", Reason: "user deactivated"}
 		}
 		user = found
-		promoted := named && user.Role != model.RoleAdmin
-		if promoted {
-			user.Role = model.RoleAdmin
-		}
 		user.Email, user.Name, user.LastLoginAt, user.UpdatedAt = identity.Email, displayName(identity), &now, now
 		if err := s.users.RecordLogin(ctx, user); err != nil {
 			return err
 		}
-		if promoted {
+		if named && user.Role != model.RoleAdmin {
+			if err := s.users.SetRole(ctx, user.ID, model.RoleAdmin, now); err != nil {
+				return err
+			}
+			user.Role = model.RoleAdmin
 			return s.record(ctx, user, "promoteUser", now)
 		}
 		return nil
@@ -204,6 +204,11 @@ func (s *UserService) change(ctx context.Context, id string, apply func(ctx cont
 	}
 	var changed *model.User
 	err = s.unitOfWork.InTransaction(ctx, func(ctx context.Context) error {
+		// The admins are locked before the target is read (review round 2, L): a promotion or demotion
+		// at the same moment then reads what this one wrote.
+		if err := s.users.LockAdmins(ctx); err != nil {
+			return err
+		}
 		user, err := s.users.Get(ctx, id)
 		if err != nil {
 			return err
@@ -218,9 +223,6 @@ func (s *UserService) change(ctx context.Context, id string, apply func(ctx cont
 }
 
 func (s *UserService) notLastAdmin(ctx context.Context) error {
-	if err := s.users.LockAdmins(ctx); err != nil {
-		return err
-	}
 	admins, err := s.users.CountActiveAdmins(ctx)
 	if err != nil {
 		return err

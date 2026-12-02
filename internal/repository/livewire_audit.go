@@ -34,9 +34,13 @@ func (s *LivewireAuditStore) Write(ctx context.Context, entry *livewire.AuditEnt
 	if err != nil {
 		parameters = []byte("{}")
 	}
+	summary := auditnote.Take(ctx)
+	if entry.Status >= 400 {
+		summary = "tried to " + attempted(entry.Mutation) // nothing changed: the sentence of the change would be untrue
+	}
 	record := &model.AuditEntry{ID: uuid.Must(uuid.NewV7()).String(), At: database.Now(), Action: entry.Mutation,
 		Parameters: string(parameters), Status: entry.Status, RequestID: entry.RequestID, Duration: entry.Duration,
-		Summary: auditnote.Take(ctx)}
+		Summary: summary}
 	if identity := entry.Identity; identity != nil {
 		record.Actor, record.RealActor = livewire.OwnerKey(identity), livewire.OwnerKey(identity.Real())
 		if identity.UserID != uuid.Nil {
@@ -50,3 +54,16 @@ func (s *LivewireAuditStore) Write(ctx context.Context, entry *livewire.AuditEnt
 }
 
 var _ livewire.AuditStore = (*LivewireAuditStore)(nil)
+
+// attempted is what a refused mutation tried to do, for its audit sentence (review round 2, M).
+func attempted(mutation string) string {
+	if phrase, ok := map[string]string{
+		"addAccount": "add an account", "removeAccount": "remove an account", "setReserve": "set a reserve",
+		"shareAccount": "share an account", "unshareAccount": "take an account back", "setOrder": "set an order",
+		"refreshUsage": "poll the accounts", "createApiKey": "issue an API key", "revokeApiKey": "revoke an API key",
+		"setUserRole": "change a role", "setUserActive": "change who may sign in",
+	}[mutation]; ok {
+		return phrase
+	}
+	return mutation
+}
