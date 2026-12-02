@@ -939,3 +939,34 @@ func TestFirstReturn(t *testing.T) {
 		}
 	}
 }
+
+// A request without a session id runs on the login, so the login is judged itself: past its reserve
+// it gets the proxy's 429 although other accounts could run. (Review round 2.)
+func TestRequestWithoutASessionRespectsTheLoginsReserve(t *testing.T) {
+	r := sessionProxy(t)
+	if err := savePrefs(prefs{Reserve: map[string]float64{"uuid-a": 25}}); err != nil {
+		t.Fatal(err)
+	}
+	half := time.Now().Add(84 * time.Hour)
+	setUsage(t, map[string]Usage{"uuid-a": weekly(80, &half)})
+	if status, _, body := postFull(t, r.base, ""); status != 429 || !strings.Contains(body, "reserve") || len(r.seen()) != 0 {
+		t.Errorf("a at 80%% of a 75%% budget: %d %s, upstream %v", status, body, r.seen())
+	}
+	if status := postSession(t, r.base, "s1"); status != 200 || r.seen()[0] != "B-ACCESS:s1" {
+		t.Errorf("a session still runs on b: %d %v", status, r.seen())
+	}
+}
+
+// The login's reserve holds whether the order lists the login or not. (Review round 2: an unlisted
+// login at 80% of a 75% budget served the session once the listed accounts were spent.)
+func TestUnlistedLoginKeepsItsReserve(t *testing.T) {
+	r := sessionProxy(t)
+	if err := savePrefs(prefs{Order: []string{"uuid-b", "uuid-c"}, Reserve: map[string]float64{"uuid-a": 25}}); err != nil {
+		t.Fatal(err)
+	}
+	half := time.Now().Add(84 * time.Hour)
+	setUsage(t, map[string]Usage{"uuid-a": weekly(80, &half), "uuid-b": weekly(100, &half), "uuid-c": weekly(100, &half)})
+	if status, _, body := postFull(t, r.base, "s1"); status != 429 || len(r.seen()) != 0 {
+		t.Errorf("the unlisted login past its reserve served the session: %d %s, upstream %v", status, body, r.seen())
+	}
+}

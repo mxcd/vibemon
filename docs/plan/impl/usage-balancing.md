@@ -62,8 +62,11 @@ minute). It carries the headers of a real usage refusal, so Claude Code shows it
 retrying a throttle: `anthropic-ratelimit-unified-status: rejected`, `-reset` (unix seconds of the
 first return) and `-representative-claim` (`five_hour` or `seven_day`, the window that comes back
 first), and no `Retry-After` (review round 2: the first version had none of these and a
-`Retry-After` of days). It goes straight to the client, so the proxy never benches on it. A request without a session id is answered the same way when no account is
-runnable. No reserve involved (the accounts simply at 100%): the request goes upstream as before and
+`Retry-After` of days). It goes straight to the client, so the proxy never benches on it. A request
+without a session id runs on the login and is judged by the login itself, listed in the order or
+not: over its budget and not held by hand, it gets the same answer even when other accounts could
+run (review round 2: it was refused only with nothing runnable, and a login missing from the order
+was never seen as over its reserve). No reserve involved (the accounts simply at 100%): the request goes upstream as before and
 its 429 passes through. A login held by hand runs to its real limit; the monitor shares `held` with
 the proxy (`proxyHooks.held`).
 

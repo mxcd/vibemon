@@ -286,8 +286,8 @@ func (p *authProxy) send(req *http.Request, body []byte, replay bool, c proxyCre
 	return p.next.RoundTrip(out)
 }
 
-// creds is what a request goes out with: its session's account, or the active login, which the
-// reserve may forbid when no account is left (loginFallback).
+// creds is what a request goes out with: its session's account, or for a request without a session
+// id the active login, which its reserve may forbid (loginCreds).
 func (p *authProxy) creds(session string) (proxyCreds, error) {
 	if session != "" {
 		return p.sessionCreds(session, nil)
@@ -297,19 +297,21 @@ func (p *authProxy) creds(session string) (proxyCreds, error) {
 		return active, err
 	}
 	view, err := p.pool.get()
-	if err != nil || len(view.runnable) > 0 {
+	if err != nil {
 		return active, nil
 	}
-	return p.loginFallback(active, holder(view.v, active), view)
+	return p.loginCreds(active, holder(view.v, active), view)
 }
 
-// loginFallback is what a request goes out with when no account can be placed: the active login,
-// unless the login is over its reserve's budget and not held by hand. The reserve is hard, so the
-// proxy then answers the request itself. A login at its real limit goes upstream as before, and its
-// 429 comes back.
-func (p *authProxy) loginFallback(active proxyCreds, activeKey string, view poolView) (proxyCreds, error) {
-	if view.reserved[activeKey] && (p.hooks.held == nil || !p.hooks.held(activeKey)) {
-		until, claim := firstReturn(view.skipped, time.Now())
+// loginCreds is what a request that runs on the login goes out with (one without a session id, or a
+// session with no account to be placed on): the login, judged itself, listed in the order or not,
+// unless it is over its reserve's budget and not held by hand. The reserve is hard, so the proxy
+// then answers the request itself. A login benched or at its real limit goes upstream as before, and
+// the 429 that comes back moves it.
+func (p *authProxy) loginCreds(active proxyCreds, activeKey string, view poolView) (proxyCreds, error) {
+	login, reserved := view.reserveOnly(activeKey)
+	if reserved && (p.hooks.held == nil || !p.hooks.held(activeKey)) {
+		until, claim := firstReturn(append(slices.Clone(view.skipped), login), time.Now())
 		return proxyCreds{}, &allReservedError{until: until, claim: claim}
 	}
 	return active, nil

@@ -412,7 +412,9 @@ The reserve is hard. When no account is left under its budget, `exec` exits 2 an
 answers 503. The Claude proxy answers the request itself with a 429 shaped like a real usage
 refusal (Claude Code shows it as a limit with its reset), whose message says that every account is
 at its limit or its reserve and when the first one comes back (`dd.MM.yyyy HH:mm`), and the panel
-shows the same notice. Two cases still go upstream as before: Claude Code's login is an
+shows the same notice. A request without a session id runs on Claude Code's login, so it gets
+that answer whenever the login itself is past its reserve, listed in the order or not. Two cases
+still go upstream as before: Claude Code's login is an
 account you switched to by hand, which runs to its real limit (working on a reserve account yourself
 is what the reserve is for), or no reserve is involved because the accounts are simply at 100%,
 where upstream's own 429 comes back.

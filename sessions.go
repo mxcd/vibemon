@@ -195,12 +195,13 @@ func assignSession(pool []candidate, live map[string]int, old string) string {
 }
 
 // poolView is what the session path assigns from: the vault, for a parked account's token, the
-// switch pick's runnable and skipped accounts without an account in use, and of the skipped ones
-// those only their reserve holds back (usable by hand up to their real limit).
+// switch pick's runnable and skipped accounts without an account in use, and the prefs and ledger
+// they were judged by.
 type poolView struct {
 	v                 Vault
 	runnable, skipped []candidate
-	reserved          map[string]bool
+	p                 prefs
+	st                fleetState
 }
 
 // poolReader reads the pool view; a var for tests.
@@ -211,21 +212,31 @@ func readPoolView() (poolView, error) {
 	if err != nil {
 		return poolView{}, err
 	}
-	p, st := loadPrefs(), readFleet()
-	view := poolView{v: v, reserved: map[string]bool{}}
-	view.runnable, view.skipped, _ = rank(v, p, &st, switchPick)
-	for _, c := range view.skipped {
-		if usableByHand(v, &st, c.Account.UUID) {
-			view.reserved[c.Account.UUID] = true
-		}
-	}
+	view := poolView{v: v, p: loadPrefs(), st: readFleet()}
+	view.runnable, view.skipped, _ = rank(v, view.p, &view.st, switchPick)
 	return view, nil
+}
+
+// reserveOnly reports whether key, listed in the order or not, is kept from running by its reserve
+// alone: over its budget, yet usable by hand up to its real limit. login is its verdict under the
+// budget.
+func (view poolView) reserveOnly(key string) (login candidate, reserved bool) {
+	a, ok := view.v[key]
+	if !ok {
+		return candidate{}, false
+	}
+	o := switchPick
+	o.Only = a.Email
+	if _, skipped, _ := rank(view.v, view.p, &view.st, o); len(skipped) == 1 {
+		return skipped[0], usableByHand(view.v, &view.st, key)
+	}
+	return candidate{}, false
 }
 
 // sessionCreds returns the credentials of the account session id runs on (place), never one in
 // exclude: Claude Code's own token when that account is the active login, the vault's otherwise.
 // With nothing to place the session on, it goes out as the active login, as a request without a
-// session does, unless the reserve forbids that (loginFallback). When the keychain cannot be read,
+// session does, unless the reserve forbids that (loginCreds). When the keychain cannot be read,
 // which account is active is unknown, so nothing is placed and nothing refreshed: the client's own
 // credentials go out.
 func (p *authProxy) sessionCreds(id string, exclude []string) (proxyCreds, error) {
@@ -250,7 +261,7 @@ func (p *authProxy) sessionCreds(id string, exclude []string) (proxyCreds, error
 		}
 		key := p.sessions.place(id, view.runnable, append(slices.Clone(exclude), p.unplaceable(view, activeKey)...), time.Now())
 		if key == "" {
-			return p.loginFallback(active, activeKey, view)
+			return p.loginCreds(active, activeKey, view)
 		}
 		if key == activeKey {
 			active.uuid = key
