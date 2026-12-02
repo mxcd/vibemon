@@ -54,7 +54,8 @@ func (d *Database) begin(ctx context.Context, readOnly bool) (*Transaction, erro
 	return &Transaction{database: d, tx: tx, executor: d.wrap(tx), touched: map[string]struct{}{}}, nil
 }
 
-// Commit commits and then publishes the touched tables. A commit that fails runs the rollback work.
+// Commit commits and then publishes the touched tables. A commit that fails runs the rollback work,
+// one that succeeds drops it, so a Rollback after it (a deferred one) undoes nothing that committed.
 func (t *Transaction) Commit(context.Context) error {
 	if t.tx != nil {
 		if err := t.tx.Commit(); err != nil {
@@ -65,6 +66,7 @@ func (t *Transaction) Commit(context.Context) error {
 	t.mutex.Lock()
 	tables := slices.Sorted(maps.Keys(t.touched))
 	after := t.afterCommit
+	t.onRollback = nil
 	t.mutex.Unlock()
 	t.database.feed.Publish(tables...)
 	for _, run := range after {

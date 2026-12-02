@@ -5,11 +5,13 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/govengers/livewire"
+
 	"github.com/mxcd/vibemon/internal/testdatabase"
 )
 
 // Review round 4, finding 2: rollback work runs once when the transaction does not commit, never
-// when it commits, and never without a transaction.
+// when it commits (also not by a Rollback after the commit), and never without a transaction.
 func TestOnRollbackRunsOnlyWhenNothingCommits(t *testing.T) {
 	db := testdatabase.SQLite(t)
 	ctx := context.Background()
@@ -30,5 +32,17 @@ func TestOnRollbackRunsOnlyWhenNothingCommits(t *testing.T) {
 	db.OnRollback(ctx, func() { runs++ })
 	if runs != 1 {
 		t.Fatal("rollback work ran without a transaction")
+	}
+	// review round 5, finding 3: a Rollback after a commit (a deferred one) undoes nothing
+	transaction, err := db.Begin(ctx, livewire.TransactionDetails{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.OnRollback(livewire.WithTransaction(ctx, transaction), func() { runs++ })
+	if err := transaction.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := transaction.Rollback(ctx); err != nil || runs != 1 {
+		t.Fatalf("a Rollback after the commit: %v, ran %d times", err, runs)
 	}
 }
