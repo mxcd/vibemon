@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -47,6 +49,32 @@ export ANTHROPIC_API_KEY="$VIBEMON_SERVER_KEY"
 # codex: a provider in ~/.codex/vibemon-remote.config.toml or on the command line
 #   codex -c model_provider=vibemon -c 'model_providers.vibemon={name="vibemon",base_url="%[1]s/backend-api/codex",env_key="VIBEMON_SERVER_KEY",wire_api="responses"}'
 `, server)
+}
+
+// serverURL is the server's base URL: https, or http on a loopback host only, since every request
+// carries the API key (review round 1, finding 8).
+func serverURL(raw string) (string, error) {
+	u, err := url.Parse(strings.TrimSuffix(raw, "/"))
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return "", fmt.Errorf("%q is no server URL: https://vibemon.example.com", raw)
+	}
+	switch u.Scheme {
+	case "https":
+	case "http":
+		host := u.Hostname()
+		if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+			return "", fmt.Errorf("%s: plain http only to a loopback address; the key would travel in clear text", raw)
+		}
+	default:
+		return "", fmt.Errorf("%q is no server URL: https://vibemon.example.com", raw)
+	}
+	return u.Scheme + "://" + u.Host, nil
+}
+
+// serverClient follows no redirect: a 3xx is an answer, never a second place the key goes.
+var serverClient = &http.Client{
+	Timeout:       2 * time.Minute,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
 type remoteOverview struct {

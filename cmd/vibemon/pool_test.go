@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -9,7 +8,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mxcd/vibemon/internal/core"
 	"github.com/mxcd/vibemon/internal/model"
 	"github.com/mxcd/vibemon/internal/service"
 )
@@ -21,7 +19,6 @@ type fakePool struct {
 	accounts   []model.PoolAccount
 	runs       []model.PoolRun
 	order      map[string][]string
-	transfers  map[string]string // vault key -> the handover that filed it
 	refreshes  int
 	onChange   func()
 	chartsAsOf time.Time
@@ -196,64 +193,4 @@ func (p *fakePool) SetReserve(key string, percent float64) error {
 		}
 	}
 	return errors.New("no such account")
-}
-
-func (p *fakePool) ParseHandover(raw []byte) (*model.Handover, error) { return core.ParseHandover(raw) }
-
-func (p *fakePool) ImportHandover(handover *model.Handover, authorize service.Admit) (*model.HandoverFiling, error) {
-	type entry struct {
-		UUID  string `json:"uuid"`
-		Email string `json:"email"`
-		Kind  string `json:"kind"`
-	}
-	var entries []entry
-	for _, imported := range handover.Accounts {
-		var e entry
-		if err := json.Unmarshal(imported.Entry, &e); err != nil {
-			return nil, err
-		}
-		entries = append(entries, e)
-	}
-	held := map[string]bool{}
-	for _, account := range p.Accounts() {
-		held[account.Key] = true
-	}
-	for _, e := range entries {
-		if err := authorize(e.UUID, held[e.UUID]); err != nil {
-			return nil, err
-		}
-	}
-	filing := &model.HandoverFiling{Transfer: handover.Transfer}
-	for _, e := range entries {
-		kind := e.Kind
-		if kind == "" {
-			kind = model.KindClaude
-		}
-		if _, err := p.add(model.PoolAccount{Key: e.UUID, Kind: kind, Email: e.Email, HasLogin: true}, nil); err != nil {
-			return nil, err
-		}
-		if !held[e.UUID] {
-			filing.New = append(filing.New, e.UUID)
-		}
-		filing.Accounts = append(filing.Accounts, model.HandoverFiled{Key: e.UUID})
-		p.mutex.Lock()
-		if p.transfers == nil {
-			p.transfers = map[string]string{}
-		}
-		p.transfers[e.UUID] = handover.Transfer
-		p.mutex.Unlock()
-	}
-	return filing, nil
-}
-
-func (p *fakePool) HeldBy(transfer string, keys []string) (map[string]bool, error) {
-	p.mutex.Lock()
-	defer p.mutex.Unlock()
-	held := map[string]bool{}
-	for _, key := range keys {
-		if p.transfers[key] == transfer && transfer != "" {
-			held[key] = true
-		}
-	}
-	return held, nil
 }

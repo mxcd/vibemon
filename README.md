@@ -547,22 +547,6 @@ vibemon remote status                        # the server's accounts you may use
 Claude Code then sends every request to the server, which keeps each session on one account. codex
 takes the provider line `vibemon remote env` prints. The menu bar panel does not follow a server yet.
 
-### Hand your Mac's accounts over
-
-```sh
-VIBEMON_SERVER_KEY=vmk_... vibemon handover --server https://vibemon.example.com   # a key with write
-```
-
-Quit the menu bar app first, and let running `vibemon exec` turns end. It sends every account but
-Claude Code's own login (and never `~/.codex`; an unreadable keychain stops it), the pooled ChatGPT
-logins, their usage history of the last 14 days and their reserves, over https only (plain http to a
-loopback address excepted) and without following a redirect. The server takes only accounts that are
-new to it or already yours (an admin also the admins' own, never another user's), keeps a login it has
-refreshed since, and
-answers with a receipt; the Mac forgets exactly the accounts the receipt names and deletes each pooled
-home's `auth.json`, so no refresh token of them stays here. When the answer is lost, it asks the
-server which of them it holds. They belong to the key's user on the server.
-
 ## How it works
 
 Usage comes from `GET https://api.anthropic.com/api/oauth/usage`, the same endpoint `/usage` renders

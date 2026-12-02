@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -617,5 +618,31 @@ func TestAdmissionRunsBeforeTheWrite(t *testing.T) {
 	expired := fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"A1","refreshToken":"R1","expiresAt":%d}}`, time.Now().Add(-time.Minute).UnixMilli())
 	if _, err := captureFromAs([]byte(expired), check); err == nil || !strings.Contains(err.Error(), "expired") {
 		t.Fatalf("an expired login with an admission: %v", err)
+	}
+}
+
+// Review round 2, D: a login filed over a token-only entry of the same email asks the admission for
+// that entry too, and a refusal files nothing.
+func TestCaptureAsksForEveryMergedEntry(t *testing.T) {
+	sandbox(t)
+	if err := saveVault(Vault{"srv@x.io": {UUID: "srv@x.io", Email: "srv@x.io", HeadlessToken: "sk-ant-oat01-t"}}); err != nil {
+		t.Fatal(err)
+	}
+	profileServer(t, "u-srv", "srv@x.io")
+	refuse := errors.New("not yours")
+	var asked []string
+	login := fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"A1","refreshToken":"R1","expiresAt":%d}}`, time.Now().Add(6*time.Hour).UnixMilli())
+	_, err := captureFromAs([]byte(login), func(key string, exists bool) error {
+		asked = append(asked, key)
+		if key == "srv@x.io" {
+			return refuse
+		}
+		return nil
+	})
+	if !errors.Is(err, refuse) || !slices.Contains(asked, "srv@x.io") {
+		t.Fatalf("asked %v, err %v", asked, err)
+	}
+	if v, _ := loadVault(); v["srv@x.io"] == nil || v["u-srv"] != nil {
+		t.Fatalf("a refused merge wrote %v", v)
 	}
 }

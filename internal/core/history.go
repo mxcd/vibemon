@@ -32,8 +32,9 @@ const (
 
 func historyPath() string { return filepath.Join(stateDir(), "history.jsonl") }
 
-// HistoryStore keeps the samples somewhere else than history.jsonl: vibemon serve's database, so a
-// handed-over history and every poll after it are in one place (plan, scope 3).
+// HistoryStore keeps the samples somewhere else than history.jsonl: vibemon serve's database, so the
+// samples of a server that kept history.jsonl before and every poll after them are in one place
+// (plan D13).
 type HistoryStore interface {
 	// Append queues the samples of a poll; Store stores samples before it returns.
 	Append(samples []model.UsageSample) error
@@ -49,7 +50,8 @@ var historyStore atomic.Pointer[HistoryStore]
 var historyVersion atomic.Int64
 
 // UseHistory makes serve keep its history in store; a history.jsonl from before is moved into it
-// once and renamed history.jsonl.imported.
+// once and renamed history.jsonl.imported. serve wrote its polls to that file until it had a
+// database, so an upgraded server keeps its charts; on a new state directory there is none.
 func (s *Serve) UseHistory(store HistoryStore) error {
 	if old := readHistory(time.Now().Add(-historyKeep)); len(old) > 0 {
 		// Stored, not queued, before the file goes: a failed write keeps the file for the next start

@@ -31,7 +31,7 @@ func NewHistoryRepository(options *Options) (*HistoryRepository, error) {
 }
 
 // Append stores the samples in one transaction; one already stored (the account at that instant) is
-// kept as it is, so a handover imported twice adds nothing. It answers how many were new.
+// kept as it is, so a history.jsonl moved in twice adds nothing. It answers how many were new.
 func (r *HistoryRepository) Append(ctx context.Context, samples []model.UsageSample) (int, error) {
 	added := 0
 	err := r.database.InTransaction(ctx, func(ctx context.Context) error {

@@ -278,41 +278,6 @@ func TestAdminNeverWritesIntoAnotherUsersAccount(t *testing.T) {
 		"name": "admins-key"}, http.StatusCreated, nil)
 }
 
-// Review round 2, B (proof N1b): an admin's handover onto a key another user filed is refused.
-func TestAdminsHandoverNeverLandsInASquattedKey(t *testing.T) {
-	app := startTestApplication(t, "")
-	ada, carol := app.signIn(t, "ada"), app.signIn(t, "carol")
-	const squatted = "66666666-6666-4666-8666-666666666666"
-	carol.withKey("write").must(http.MethodPost, "/api/v1/handover", bundleOf(squatted, "junk@example.com", squatted), http.StatusOK, nil)
-	status, body := ada.withKey("write").do(http.MethodPost, "/api/v1/handover", bundleOf(squatted, "admins-real-login@example.com", squatted))
-	if status != http.StatusBadRequest || !strings.Contains(string(body), "Carol Shaw") {
-		t.Fatalf("the admin's handover onto carol's key: %d %s", status, body)
-	}
-	if emails := carol.overview().emails(); !slices.Equal(emails, []string{"junk@example.com"}) {
-		t.Fatalf("carol's account changed: %v", emails)
-	}
-}
-
-// Review round 2, C (proof N2): the status answers by transfer, so a key an earlier handover filed is
-// not held for a transfer the server never received.
-func TestHandoverStatusAnswersByTransfer(t *testing.T) {
-	app := startTestApplication(t, "")
-	bob := app.signIn(t, "bob").withKey("write")
-	const key = "77777777-7777-4777-8777-777777777777"
-	bob.must(http.MethodPost, "/api/v1/handover", bundleOfTransfer(key, "first-login@example.com", key, "first-transfer-0123456789"), http.StatusOK, nil)
-	var held struct{ Held []string }
-	bob.must(http.MethodPost, "/api/v1/handover/status", map[string]any{"transfer": "lost-transfer-0123456789", "keys": []string{key}},
-		http.StatusOK, &held)
-	if len(held.Held) != 0 {
-		t.Fatalf("a transfer never received reads as held: %v", held.Held)
-	}
-	bob.must(http.MethodPost, "/api/v1/handover/status", map[string]any{"transfer": "first-transfer-0123456789", "keys": []string{key}},
-		http.StatusOK, &held)
-	if !slices.Equal(held.Held, []string{key}) {
-		t.Fatalf("the transfer that filed it: %v", held.Held)
-	}
-}
-
 // Review round 2, D (proof N4): an owner row that outlived its account never decides who owns the
 // next account under that key.
 func TestAStaleOwnerRowNeverTakesTheNextAccount(t *testing.T) {
@@ -356,52 +321,19 @@ func TestARefusedChangeHasASentence(t *testing.T) {
 	t.Fatalf("no sentence for the refused order: %+v", audit.Items)
 }
 
-// Review round 3, finding 1 (proof R1): a handover claims its new keys before the vault holds them,
-// so an admin's write that lands right after the vault write finds the key the sender's and is
-// refused instead of being claimed by the sender.
-func TestHandoverClaimsBeforeTheVaultWrite(t *testing.T) {
-	t.Run("sqlite", func(t *testing.T) { handoverClaimsBeforeTheVaultWrite(t, "") })
-	t.Run("postgres", func(t *testing.T) { handoverClaimsBeforeTheVaultWrite(t, testdatabase.PostgresURL(t)) })
-}
-
-func handoverClaimsBeforeTheVaultWrite(t *testing.T, databaseURL string) {
-	app := startTestApplication(t, databaseURL)
-	ada, carol := app.signIn(t, "ada"), app.signIn(t, "carol")
-	carolKey := carol.withKey("write")
-	const key = "88888888-8888-4888-8888-888888888888"
-	publish := app.pool.onChange
-	var fired atomic.Bool
-	var adminStatus int
-	var adminBody []byte
-	admin := make(chan struct{})
-	app.pool.onChange = func() {
-		publish()
-		if fired.CompareAndSwap(false, true) { // the pool holds carol's entry: the admin writes now, beside her request
-			go func() {
-				defer close(admin)
-				adminStatus, adminBody = ada.do(http.MethodPost, "/api/v1/accounts", map[string]any{"kind": "claude", "method": "token",
-					"credential": "sk-ant-oat01-the-admins-real-token", "email": "boss@example.com"})
-			}()
-		}
-	}
-	carolKey.must(http.MethodPost, "/api/v1/handover", bundleOf(key, "boss@example.com", key), http.StatusOK, nil)
-	<-admin
-	if adminStatus != http.StatusBadRequest || !strings.Contains(string(adminBody), "belongs to Carol Shaw") {
-		t.Fatalf("the admin's write right after the vault write: %d %s", adminStatus, adminBody)
-	}
-}
-
 // Review round 3, finding 2 (proof R1b): a share row that outlived its account never reaches the
 // next account under that key.
 func TestAnOrphanShareNeverReachesTheNextAccount(t *testing.T) {
 	app := startTestApplication(t, "")
 	ada, bob, carol := app.signIn(t, "ada"), app.signIn(t, "bob"), app.signIn(t, "carol")
-	const admins = "11111111-1111-4111-8111-111111111111"
-	ada.must(http.MethodPost, "/api/v1/accounts/"+admins+"/shares", map[string]any{"userId": carol.me()}, http.StatusNoContent, nil)
-	if err := app.pool.Remove(admins); err != nil { // the CLI on the server: the vault forgets, the share row stays
+	ada.must(http.MethodPost, "/api/v1/accounts", map[string]any{"kind": "claude", "method": "key", "credential": "sk-ant-api03-a",
+		"name": "team-key"}, http.StatusCreated, nil)
+	ada.must(http.MethodPost, "/api/v1/accounts/key:team-key/shares", map[string]any{"userId": carol.me()}, http.StatusNoContent, nil)
+	if err := app.pool.Remove("key:team-key"); err != nil { // the CLI on the server: the vault forgets, the share row stays
 		t.Fatal(err)
 	}
-	bob.withKey("write").must(http.MethodPost, "/api/v1/handover", bundleOf(admins, "bobs-own-login@example.com", admins), http.StatusOK, nil)
+	bob.withKey("write").must(http.MethodPost, "/api/v1/accounts", map[string]any{"kind": "claude", "method": "key",
+		"credential": "sk-ant-api03-b", "name": "team-key"}, http.StatusCreated, nil)
 	if emails := carol.overview().emails(); len(emails) != 0 {
 		t.Fatalf("carol reaches bob's account through an old share: %v", emails)
 	}

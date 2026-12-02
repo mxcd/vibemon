@@ -245,12 +245,8 @@ func wireApplication(ctx context.Context, options *applicationOptions, db *datab
 	if err != nil {
 		return nil, err
 	}
-	handover, err := controller.NewHandoverController(services.handovers)
-	if err != nil {
-		return nil, err
-	}
 	router, err := server.NewRouter(&server.Options{Engine: liveEngine, Authentication: identities, Emitter: emitter,
-		Metrics: metrics, Dashboard: web.Handler(), Handover: handover, Origin: c.PublicURL})
+		Metrics: metrics, Dashboard: web.Handler(), Origin: c.PublicURL})
 	if err != nil {
 		return nil, err
 	}
@@ -318,19 +314,15 @@ func newRepositories(db *database.Database) (*repositorySet, error) {
 }
 
 type serviceSet struct {
-	users     *service.UserService
-	keys      *service.APIKeyService
-	pool      *service.PoolService
-	audit     *service.AuditService
-	handovers *service.HandoverService
+	users *service.UserService
+	keys  *service.APIKeyService
+	pool  *service.PoolService
+	audit *service.AuditService
 }
 
 func newServices(c *configuration, db *database.Database, repositories *repositorySet, options *applicationOptions) (*serviceSet, error) {
 	var set serviceSet
-	var failures [5]error
-	set.handovers, failures[4] = service.NewHandoverService(&service.HandoverServiceOptions{Pool: options.Pool,
-		AccountRepository: repositories.accounts, UserRepository: repositories.users, HistoryRepository: repositories.history,
-		AuditRepository: repositories.audit, UnitOfWork: db})
+	var failures [4]error
 	set.users, failures[0] = service.NewUserService(&service.UserServiceOptions{UserRepository: repositories.users,
 		AuditRepository: repositories.audit, UnitOfWork: db, AdminEmails: c.AdminEmails})
 	set.keys, failures[1] = service.NewAPIKeyService(&service.APIKeyServiceOptions{APIKeyRepository: repositories.keys,
@@ -376,8 +368,8 @@ func keyAdmission(services *serviceSet) *core.KeyAdmission {
 	}
 }
 
-// databaseHistory is core's history store on the database: serve's polls and a handed-over history
-// in one place, kept historyRetention (plan, scope 3). Append only queues: one writer goroutine
+// databaseHistory is core's history store on the database: serve's polls and a history loaded into
+// usage_samples in one place, kept historyRetention (plan D13). Append only queues: one writer goroutine
 // stores the samples, outside any mutation's transaction (a poll may append while a mutation holds
 // SQLite's write lock, review round 1, finding 7) and outside vault.lock.
 type databaseHistory struct {

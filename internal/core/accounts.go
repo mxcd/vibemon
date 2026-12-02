@@ -82,9 +82,6 @@ type Account struct {
 	// name): used by vibemon serve only, never by exec, the desktop proxies or auto-switch.
 	APIKey    string  `json:"apiKey,omitempty"`
 	BudgetUSD float64 `json:"budgetUsd,omitempty"` // a spend ceiling per UTC month, 0 for none
-	// Transfer is the handover that filed or kept this entry on a server: a Mac that lost the answer
-	// asks by it, so an entry from an earlier handover never reads as this one's (review round 2, C).
-	Transfer string `json:"transfer,omitempty"`
 }
 
 // unsendable says why vibemon serve cannot send with the account, "" when it can (a key always, a

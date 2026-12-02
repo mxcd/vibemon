@@ -34,15 +34,14 @@ type Options struct {
 	Emitter        wideevent.Emitter
 	Metrics        prometheus.Registerer
 	Dashboard      http.Handler
-	Handover       *controller.HandoverController
 	// Origin is the dashboard's public origin (VIBEMON_PUBLIC_URL): a session's changes come from it.
 	Origin string
 }
 
 // NewRouter builds the router.
 func NewRouter(options *Options) (*gin.Engine, error) {
-	if options == nil || options.Engine == nil || options.Authentication == nil || options.Emitter == nil || options.Metrics == nil || options.Dashboard == nil || options.Handover == nil || options.Origin == "" {
-		return nil, errors.New("server: Options needs the Engine, the Authentication, the Emitter, the Metrics, the Dashboard, the Handover and the Origin")
+	if options == nil || options.Engine == nil || options.Authentication == nil || options.Emitter == nil || options.Metrics == nil || options.Dashboard == nil || options.Origin == "" {
+		return nil, errors.New("server: Options needs the Engine, the Authentication, the Emitter, the Metrics, the Dashboard and the Origin")
 	}
 	wideEvents, err := wideeventginadapter.NewMiddleware(&wideeventginadapter.Options{Emitter: options.Emitter, SkipPaths: []string{SocketPath}})
 	if err != nil {
@@ -64,10 +63,7 @@ func NewRouter(options *Options) (*gin.Engine, error) {
 	authenticated := authginadapter.Middleware(options.Authentication.Middleware)
 	// Who the session is, as govengers/auth answers it: the dashboard's session module reads it.
 	router.GET("/auth/me", authenticated, gin.WrapH(auth.IdentityHandler()))
-	changes := sameOrigin(options.Origin)
-	router.POST(controller.HandoverPath, authenticated, changes, options.Handover.Handle)
-	router.POST(controller.HandoverStatusPath, authenticated, changes, options.Handover.Status)
-	apiGroup := router.Group("", authenticated, changes)
+	apiGroup := router.Group("", authenticated, sameOrigin(options.Origin))
 	if err := livewireginadapter.RegisterRoutes(apiGroup, &livewireginadapter.Options{Engine: options.Engine}); err != nil {
 		return nil, err
 	}
