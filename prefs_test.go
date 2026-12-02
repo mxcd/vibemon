@@ -2,7 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -157,5 +160,54 @@ func TestPickShowsThePace(t *testing.T) {
 	out = captureStdout(t, func() { err = cmdPick([]string{"--kind", "claude"}) })
 	if err != nil || !strings.Contains(out, "> claude  b@x.io                             pace  1.78") {
 		t.Errorf("text: %q %v", out, err)
+	}
+}
+
+// Writers in different processes go through one lock: twenty reserve changes at once all land.
+// (Review round 1: the CLI and the settings window each read, changed and wrote prefs.json.)
+func TestUpdatePrefsKeepsEveryChange(t *testing.T) {
+	sandbox(t)
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			key := fmt.Sprintf("acct-%d", i)
+			if err := updatePrefs(func(p *prefs) error {
+				if p.Reserve == nil {
+					p.Reserve = map[string]float64{}
+				}
+				p.Reserve[key] = 10
+				return nil
+			}); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if n := len(loadPrefs().Reserve); n != 20 {
+		t.Errorf("%d of 20 reserves survived", n)
+	}
+}
+
+// The settings save checks reserves against the vault as it is now, and saves nothing when the vault
+// cannot be read: pruning against a failed read would have dropped every reserve.
+func TestSavePolicyNeedsTheVault(t *testing.T) {
+	sandbox(t)
+	if err := savePrefs(prefs{Reserve: map[string]float64{"a": 25}}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { vaultLoader = loadVault })
+	vaultLoader = func() (Vault, error) { return nil, errors.New("keychain locked") }
+	if _, err := savePolicy(policy{Order: []string{"b"}, Reserve: map[string]float64{"a": 25, "b": 30}}); err == nil {
+		t.Error("a save without a readable vault must fail")
+	}
+	if p := loadPrefs(); p.reserve("a") != 25 || len(p.Order) != 0 {
+		t.Errorf("nothing may change: %+v", p)
+	}
+	vaultLoader = func() (Vault, error) { return testVault(), nil }
+	p, err := savePolicy(policy{Order: []string{"b"}, Reserve: map[string]float64{"a": 25, "b": 30, "gone": 5}})
+	if err != nil || p.reserve("b") != 30 || p.reserve("gone") != 0 || loadPrefs().Order[0] != "b" {
+		t.Errorf("saved %+v, %v", p, err)
 	}
 }

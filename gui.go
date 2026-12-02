@@ -137,9 +137,8 @@ func (m *monitor) setAutoSwitch(on bool) {
 	m.mu.Lock()
 	m.autoSwitch, m.lastActive = on, ""
 	m.held.set("")
-	p := m.prefs()
 	m.mu.Unlock()
-	if err := savePrefs(p); err != nil {
+	if err := updatePrefs(func(p *prefs) error { p.AutoSwitch = on; return nil }); err != nil {
 		m.notify("could not save preference: " + err.Error())
 		return
 	}
@@ -311,9 +310,8 @@ func (m *monitor) trayLabel() string {
 func (m *monitor) setDensity(d density) {
 	m.mu.Lock()
 	m.density = d
-	p := m.prefs()
 	m.mu.Unlock()
-	if err := savePrefs(p); err != nil {
+	if err := updatePrefs(func(p *prefs) error { p.Density = d; return nil }); err != nil {
 		m.notify("could not save preference: " + err.Error())
 		return
 	}
@@ -379,30 +377,19 @@ func (m *monitor) setPolicy(data any) {
 		m.notify("settings: " + err.Error())
 		return
 	}
-	var in struct {
-		Order      []string           `json:"order"`
-		CodexOrder []string           `json:"codexOrder"`
-		Projects   []projectPolicy    `json:"projects"`
-		Reserve    map[string]float64 `json:"reserve"`
-	}
+	var in policy
 	if err := json.Unmarshal(raw, &in); err != nil {
 		m.notify("settings: " + err.Error())
 		return
 	}
-	m.mu.Lock()
-	p := m.prefs()
-	p.Order, p.CodexOrder, p.Projects = in.Order, in.CodexOrder, in.Projects
-	if err := p.setReserves(m.vault, in.Reserve); err != nil {
-		m.mu.Unlock()
-		m.notify("settings: " + err.Error())
+	p, err := savePolicy(in)
+	if err != nil {
+		m.notify("settings not saved: " + err.Error())
 		return
 	}
+	m.mu.Lock()
 	m.state.Order, m.state.CodexOrder, m.state.Projects, m.state.Reserve = p.Order, p.CodexOrder, p.Projects, p.Reserve
 	m.mu.Unlock()
-	if err := savePrefs(p); err != nil {
-		m.notify("could not save settings: " + err.Error())
-		return
-	}
 	m.notify("settings saved")
 }
 

@@ -124,23 +124,26 @@ func TestBenchedExpires(t *testing.T) {
 	}
 }
 
-// vibemon codex add writes the Codex order while the menu bar app is running; a tray toggle must
-// not save its own stale copy back over it.
+// vibemon codex add writes the Codex order while the menu bar app is running; a save by the app
+// must not write its own stale copy back over it.
 func TestMonitorPrefsKeepsOrdersWrittenBehindItsBack(t *testing.T) {
 	sandbox(t)
-	if err := savePrefs(prefs{Order: []string{"a"}, CodexOrder: []string{"codex:x@x.io"},
+	if err := savePrefs(prefs{Order: []string{"a"}, CodexOrder: []string{"codex:x@x.io"}, AutoSwitch: true,
 		Projects: []projectPolicy{{Path: "/p", Accounts: []string{"a"}}}}); err != nil {
 		t.Fatal(err)
 	}
-	m := &monitor{density: densityFull, autoSwitch: true}
-	p := m.prefs()
+	m := &monitor{}
+	if err := m.setWebPrefs(webPrefs{Configured: true, Range: "7d"}); err != nil {
+		t.Fatal(err)
+	}
+	p := loadPrefs()
 	if len(p.CodexOrder) != 1 || p.CodexOrder[0] != "codex:x@x.io" {
 		t.Errorf("the codex order written by the CLI was lost: %+v", p.CodexOrder)
 	}
-	if len(p.Order) != 1 || len(p.Projects) != 1 {
-		t.Errorf("order and projects must survive too: %+v", p)
+	if len(p.Order) != 1 || len(p.Projects) != 1 || !p.AutoSwitch {
+		t.Errorf("order, projects and auto-switch must survive too: %+v", p)
 	}
-	if p.Density != densityFull || !p.AutoSwitch {
-		t.Errorf("the monitor's own preferences must win: %+v", p)
+	if !p.Web.Configured || p.Web.Range != "7d" {
+		t.Errorf("the monitor's own change must land: %+v", p.Web)
 	}
 }

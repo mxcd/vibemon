@@ -144,6 +144,52 @@ func savePrefs(p prefs) error {
 	return os.Rename(tmp, path)
 }
 
+// updatePrefs applies change to prefs.json under an exclusive lock, so writers in different processes
+// (the CLI, the settings window, a tray toggle) cannot lose each other's changes. When change fails
+// nothing is written. Every writer goes through here and sets only what it owns.
+func updatePrefs(change func(*prefs) error) error {
+	if err := os.MkdirAll(stateDir(), 0o700); err != nil {
+		return err
+	}
+	release, err := exclusiveLock(filepath.Join(stateDir(), "prefs.lock"))
+	if err != nil {
+		return err
+	}
+	defer release()
+	p := loadPrefs()
+	if err := change(&p); err != nil {
+		return err
+	}
+	return savePrefs(p)
+}
+
+// policy is what the settings window saves.
+type policy struct {
+	Order      []string           `json:"order"`
+	CodexOrder []string           `json:"codexOrder"`
+	Projects   []projectPolicy    `json:"projects"`
+	Reserve    map[string]float64 `json:"reserve"`
+}
+
+// savePolicy stores in, its reserves checked against the vault as it is now. Without a vault to check
+// them against nothing is saved: pruning against a failed read would drop every reserve.
+func savePolicy(in policy) (prefs, error) {
+	v, err := vaultLoader()
+	if err != nil {
+		return prefs{}, fmt.Errorf("the vault could not be read, so the reserves cannot be checked: %w", err)
+	}
+	var saved prefs
+	err = updatePrefs(func(p *prefs) error {
+		p.Order, p.CodexOrder, p.Projects = in.Order, in.CodexOrder, in.Projects
+		if err := p.setReserves(v, in.Reserve); err != nil {
+			return err
+		}
+		saved = *p
+		return nil
+	})
+	return saved, err
+}
+
 // migrateAccountKey follows a vault re-key (a token-only stub captured as a real login) through
 // every place the old key is referenced, so project policies, reserves and benches survive the
 // capture.
@@ -158,17 +204,18 @@ func migrateAccountKey(old, next string) {
 			}
 		}
 	}
-	p := loadPrefs()
-	swap(p.Order)
-	swap(p.CodexOrder)
-	for i := range p.Projects {
-		swap(p.Projects[i].Accounts)
-	}
-	if r, ok := p.Reserve[old]; ok {
-		p.Reserve[next] = r
-		delete(p.Reserve, old)
-	}
-	_ = savePrefs(p)
+	_ = updatePrefs(func(p *prefs) error {
+		swap(p.Order)
+		swap(p.CodexOrder)
+		for i := range p.Projects {
+			swap(p.Projects[i].Accounts)
+		}
+		if r, ok := p.Reserve[old]; ok {
+			p.Reserve[next] = r
+			delete(p.Reserve, old)
+		}
+		return nil
+	})
 	_, _ = updateFleet(func(st *fleetState) {
 		if u, ok := st.Usage[old]; ok {
 			st.Usage[next] = u

@@ -291,11 +291,7 @@ func (m *monitor) snapshot() panelState {
 }
 
 func (m *monitor) setWebPrefs(w webPrefs) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	p := m.prefs()
-	p.Web = w
-	return savePrefs(p)
+	return updatePrefs(func(p *prefs) error { p.Web = w; return nil })
 }
 
 func (m *monitor) renderWeb(w http.ResponseWriter, name string) {

@@ -68,7 +68,10 @@ real limit, not its budget. MaPa working on a reserve account himself is the res
 
 `migrateAccountKey` moves a reserve entry with its key. An entry whose account left the vault is
 dropped the next time a reserve is saved (`vibemon reserve`, the settings window): `savePrefs` is
-called from many places and never reads the vault, so it does not prune.
+called from many places and never reads the vault, so it does not prune. Every prefs.json writer goes
+through `updatePrefs`, a read-modify-write under one flock, and sets only what it owns; the settings
+save reads the vault itself and saves nothing when it cannot (review round 1: a failed read pruned
+every reserve, and a CLI change could be lost to a concurrent settings save).
 
 ## The auto slot ranks by pace
 

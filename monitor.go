@@ -177,16 +177,6 @@ func (b backoffs) waiting(key string, now time.Time) (backoffState, bool) {
 	return s, true
 }
 
-// prefs lays the preferences the monitor owns over whatever is on disk right now. The account
-// orders and project policies are written by the CLI too (`vibemon codex add` appends to the Codex
-// one), so saving an in-memory copy from a tray toggle would quietly undo them.
-// Caller must hold m.mu.
-func (m *monitor) prefs() prefs {
-	p := loadPrefs()
-	p.Density, p.AutoSwitch = m.density, m.autoSwitch
-	return p
-}
-
 func newMonitor() *monitor {
 	saved := loadPrefs()
 	return &monitor{density: saved.Density, autoSwitch: saved.AutoSwitch, switched: make(chan struct{}, 1),

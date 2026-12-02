@@ -66,14 +66,11 @@ func updateFleet(fn func(*fleetState)) (fleetState, error) {
 	if err := os.MkdirAll(stateDir(), 0o700); err != nil {
 		return fleetState{}, err
 	}
-	lock, err := os.OpenFile(fleetPath()+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	release, err := exclusiveLock(fleetPath() + ".lock")
 	if err != nil {
 		return fleetState{}, err
 	}
-	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
-		return fleetState{}, err
-	}
+	defer release()
 	st := readFleet()
 	fn(&st)
 	cutoff := time.Now().Add(-24 * time.Hour)
@@ -169,12 +166,24 @@ func sessionLockName(sid string) string {
 // and saves while a CLI command may be adding a token. Callers hold it around load and save.
 func lockVault() func() {
 	_ = os.MkdirAll(stateDir(), 0o700)
-	f, err := os.OpenFile(filepath.Join(stateDir(), "vault.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	release, err := exclusiveLock(filepath.Join(stateDir(), "vault.lock"))
 	if err != nil {
 		return func() {}
 	}
-	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
-	return func() { f.Close() }
+	return release
+}
+
+// exclusiveLock takes an exclusive flock on path, created when missing, waiting for its holder.
+func exclusiveLock(path string) (release func(), err error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return func() { f.Close() }, nil
 }
 
 // --- picking ----------------------------------------------------------------

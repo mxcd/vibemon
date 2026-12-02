@@ -467,10 +467,10 @@ func registerCodex(v Vault, home string) (*Account, Usage, error) {
 // the order accounts were added in is the order exec fills them up in. An empty list, or one with the
 // auto slot, holds the account already, balanced; an account already in the list keeps its place.
 func appendCodexOrder(key string) {
-	p := loadPrefs()
-	if len(p.CodexOrder) == 0 || slices.Contains(p.CodexOrder, autoSlot) || slices.Contains(p.CodexOrder, key) {
-		return
-	}
-	p.CodexOrder = append(p.CodexOrder, key)
-	_ = savePrefs(p)
+	_ = updatePrefs(func(p *prefs) error {
+		if len(p.CodexOrder) > 0 && !slices.Contains(p.CodexOrder, autoSlot) && !slices.Contains(p.CodexOrder, key) {
+			p.CodexOrder = append(p.CodexOrder, key)
+		}
+		return nil
+	})
 }

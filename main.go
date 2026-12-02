@@ -470,8 +470,8 @@ func cmdReserve(args []string) error {
 	if err != nil {
 		return err
 	}
-	p := loadPrefs()
 	if len(rest) == 0 {
+		p := loadPrefs()
 		listed := false
 		for _, a := range v.sorted() {
 			if r := p.reserve(a.UUID); r > 0 && (kind == "" || a.kind() == kind) {
@@ -495,10 +495,7 @@ func cmdReserve(args []string) error {
 	if err != nil {
 		return fmt.Errorf("%q is not a percent", rest[1])
 	}
-	if err := p.setReserve(v, a.UUID, pct); err != nil {
-		return err
-	}
-	if err := savePrefs(p); err != nil {
+	if err := updatePrefs(func(p *prefs) error { return p.setReserve(v, a.UUID, pct) }); err != nil {
 		return err
 	}
 	if pct == 0 {
