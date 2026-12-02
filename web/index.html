@@ -148,7 +148,7 @@
   .row .who { font-weight: 600; padding-top: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   /* auto-fill, not auto-fit: an account with one chart keeps the column width of the others. */
   .row .charts { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
-  .chart { position: relative; padding: 12px 14px 8px; }
+  .chart { position: relative; padding: 12px 14px 8px; overflow: visible; }
   .chart .top { display: flex; align-items: baseline; gap: 8px; margin-bottom: 6px; }
   .chart .top b { font-weight: 600; }
   .chart .top .pace { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -358,11 +358,13 @@
       cursor.setAttribute('y1', y0); cursor.setAttribute('y2', y1);
       dot.setAttribute('cx', best[0]); dot.setAttribute('cy', best[1]);
       tip.textContent = Math.round(pct) + '% · ' + fmtTime(at);
-      const cardBox = card.getBoundingClientRect();
-      tip.style.left = (box.left - cardBox.left + best[0] * scale) + 'px';
-      tip.style.top = (box.top - cardBox.top + best[1] * scale - 8) + 'px';
       if (tip.parentElement !== card) card.append(tip);
       tip.hidden = false;
+      // Centred over the point, but never past the card's edges.
+      const cardBox = card.getBoundingClientRect(), half = tip.offsetWidth / 2;
+      const left = box.left - cardBox.left + best[0] * scale;
+      tip.style.left = Math.min(Math.max(left, half), cardBox.width - half) + 'px';
+      tip.style.top = (box.top - cardBox.top + best[1] * scale - 8) + 'px';
       hover = { id, x: clientX };
     }
     function hide() {
