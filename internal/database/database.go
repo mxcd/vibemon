@@ -126,7 +126,9 @@ func openPostgres(ctx context.Context, url string, sideWait time.Duration) (*Dat
 }
 
 // openSidePool opens a pool of sideConnections on the main pool's configuration, with the side
-// timeouts and params on every connection.
+// timeouts and params on every connection, and reaches the server through it once: a server that
+// refuses those params (a pooler) or has no connection slot left stops the start instead of every
+// add or chart later (review round 5, finding 5).
 func openSidePool(ctx context.Context, config *pgxpool.Config, name string, params map[string]string) (*sidePool, error) {
 	side := config.Copy()
 	side.MaxConns, side.MinConns = sideConnections, 0
@@ -138,6 +140,10 @@ func openSidePool(ctx context.Context, config *pgxpool.Config, name string, para
 	pool, err := pgxpool.NewWithConfig(ctx, side)
 	if err != nil {
 		return nil, fmt.Errorf("database: open PostgreSQL's %s pool: %w", name, err)
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("database: reach PostgreSQL through the %s pool: %w", name, err)
 	}
 	db := stdlib.OpenDBFromPool(pool)
 	db.SetMaxOpenConns(sideConnections)
