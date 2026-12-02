@@ -23,6 +23,10 @@ check: test
     out=$(gofmt -l *.go) && [ -z "$out" ] || { printf '%s\n' "$out"; false; }
     go vet ./...
 
+# The container image of vibemon serve, for this machine's platform (CI builds amd64 and arm64).
+image:
+    docker build --build-arg VERSION={{version}} -t vibemon:{{version}} .
+
 run: build
     ./{{bin}}
 

@@ -1,0 +1,11 @@
+# 6661 for the ingress, 6663 for the scrape. The dashboard (6660) is on the pod's loopback only.
+apiVersion: v1
+kind: Service
+metadata:
+  name: vibemon
+spec:
+  selector:
+    app.kubernetes.io/name: vibemon
+  ports:
+    - {name: proxy, port: 6661, targetPort: proxy}
+    - {name: ops, port: 6663, targetPort: ops}

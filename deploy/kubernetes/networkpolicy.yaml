@@ -1,0 +1,24 @@
+# The proxy port from the ingress controller's namespace, the ops port from monitoring; nothing else
+# comes in. Adjust the two namespace names to the cluster's.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vibemon
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: vibemon
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+      ports:
+        - {port: 6661}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - {port: 6663}

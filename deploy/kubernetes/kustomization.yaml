@@ -1,0 +1,17 @@
+# The example deployment of vibemon serve: one replica, one volume, one writer (plan 13.3).
+# The Secret is not listed: secret.example.yaml shows its shape; put the real one in place by your
+# own means (SOPS, sealed secrets, an external secret store) under the name vibemon-secrets.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: vibemon
+resources:
+  - pvc.yaml
+  - configmap.yaml
+  - deployment.yaml
+  - service.yaml
+  - ingress.yaml
+  - networkpolicy.yaml
+labels:
+  - pairs:
+      app.kubernetes.io/name: vibemon
+    includeSelectors: true

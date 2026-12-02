@@ -1,0 +1,11 @@
+# The vault, the run table, fleet.json and the Codex homes. A block or local volume: every lock is
+# flock, so no NFS. ReadWriteOncePod where the storage class has it, else ReadWriteOnce.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: vibemon-data
+spec:
+  accessModes: [ReadWriteOncePod]
+  resources:
+    requests:
+      storage: 1Gi

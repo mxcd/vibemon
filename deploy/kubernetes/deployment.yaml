@@ -1,0 +1,82 @@
+# One replica, and Recreate: the old pod stops before the new one starts, because each login has
+# exactly one refresher (plan 9.3). Never scale it; a second server on the same logins ends them.
+#
+# Accounts go in through the binary on stdin, there is no shell in the image (plan 13.1):
+#   kubectl -n vibemon exec -i deploy/vibemon -- vibemon add-token you@example.com < token.txt
+#   kubectl -n vibemon exec -i deploy/vibemon -- vibemon capture --stdin < .credentials.json
+#   kubectl -n vibemon exec -i deploy/vibemon -- vibemon codex add --auth-stdin < auth.json
+#   kubectl -n vibemon exec -i deploy/vibemon -- vibemon add-key [--kind codex] <name> < key.txt
+#   kubectl -n vibemon exec deploy/vibemon -- vibemon capture --pending   # logins a failed capture kept
+#   kubectl -n vibemon exec deploy/vibemon -- vibemon list
+# Dashboard: kubectl -n vibemon port-forward deploy/vibemon 6660:6660, then http://localhost:6660.
+#
+# A file on the volume that must go (a corrupt vault.json or runs.json: the message names the path)
+# needs a shell the image does not have: scale to 0, then mount the claim in a throwaway pod:
+#   kubectl -n vibemon scale deploy/vibemon --replicas 0
+#   kubectl -n vibemon run fix --rm -it --restart Never --image busybox:1.37 --overrides \
+#     '{"spec":{"securityContext":{"runAsUser":65532},"volumes":[{"name":"d","persistentVolumeClaim":{"claimName":"vibemon-data"}}],
+#       "containers":[{"name":"fix","image":"busybox:1.37","stdin":true,"tty":true,"volumeMounts":[{"name":"d","mountPath":"/data"}]}]}}'
+#   kubectl -n vibemon scale deploy/vibemon --replicas 1
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vibemon
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vibemon
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: vibemon
+    spec:
+      # SIGTERM drains streams for drainSeconds (100) before it closes them.
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: vibemon
+          image: ghcr.io/mxcd/vibemon:v0.5.0
+          args: [serve]
+          ports:
+            - {name: proxy, containerPort: 6661}
+            - {name: ops, containerPort: 6663}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          livenessProbe:
+            httpGet: {path: /healthz, port: ops}
+          readinessProbe:
+            httpGet: {path: /readyz, port: ops}
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              # Bodies are kept for a resend: maxInflight times the largest body is the bound.
+              memory: 1Gi
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: config, mountPath: /config, readOnly: true}
+            - {name: secrets, mountPath: /secrets, readOnly: true}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: vibemon-data
+        - name: config
+          configMap:
+            name: vibemon-config
+        - name: secrets
+          secret:
+            secretName: vibemon-secrets
+            defaultMode: 0440

@@ -1,0 +1,10 @@
+.git
+.github
+.claude
+/vibemon
+*.app
+deploy
+docs
+hack
+Dockerfile
+.dockerignore
