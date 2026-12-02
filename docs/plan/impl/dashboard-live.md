@@ -115,8 +115,9 @@ account's email, one small pixel mascot per session placed on that account (the 
 the Sessions column, which a column set saved before 02.12. lacks).
 
 - **States**, each its own pose so none rests on colour alone:
-  - working: a request of the session is in flight; the mascot hops (CSS `steps()`) with typing dots
-    above it;
+  - working: a request of the session is in flight; the mascot sits in a tile ringed and tinted in
+    the accent colour, with typing dots above it, and hops (CSS `steps()`); the ring and the dots
+    stay with reduced motion, so working reads in a still frame and from a distance;
   - awake: last request under 5 minutes ago, nothing in flight: standing still, full colour;
   - idle: last request 5 to 60 minutes ago: sitting with closed eyes, dimmed, a pixel "z";
   - resting: older: not drawn, counted in the detail ("+2 resting, still pinned here"). Since
@@ -126,15 +127,18 @@ the Sessions column, which a column set saved before 02.12. lacks).
   Borders: 5:00 is idle, 60:00 is resting (`sessionState`, table-driven test). Working comes from
   the watch's in-flight counter alone, which `wrap` decrements in a `defer`, so a finished, failed or
   aborted request (the ReverseProxy aborts a broken copy with a panic) never leaves a mascot working.
-- **The mascot** is our own drawing, 10 by 11 pixels at 2 px each (20 by 22 px): an orange block with
-  eyes, side arms and four legs. Each pose is ASCII art in `mascot.go`, turned into one SVG symbol
+- **The mascot** is our own drawing, 10 by 11 pixels at 3 px each (30 by 33 px, crisp edges), in a
+  36 by 39 px tile that every state shares, so a state change never moves the row: an orange block
+  with eyes, side arms and four legs. Each pose is ASCII art in `mascot.go`, turned into one SVG symbol
   (`#m-working`, `#m-awake`, `#m-idle`) once in the page and reused with `<use>`; colours come from
   page tokens, so dark mode recolours it. No image file, nothing downloaded.
 - **Count and text alternative**: beside the crew "3 sessions, 1 working"; the crew's `aria-label`
-  says every state ("3 sessions, 1 working, 1 awake, 1 idle, 2 resting"); each mascot's title gives
+  says every state ("3 sessions, 1 working, 1 awake, 1 idle, 2 resting, still pinned here"); each mascot's title gives
   its short id, state and last seen (`HH:mm` today, `dd.MM.yyyy HH:mm` before).
-- **Cap**: 12 mascots per row, then "+N". No sessions: an empty dashed spot with "no sessions", so
-  rows keep their height.
+- **Cap**: 12 mascots per row, then "+N", in a grid of at most 7 columns (two rows for a full crew);
+  on a phone at most 5, with the count under the crew, so the account column, which stays in view
+  while the table scrolls, is at most about 220 px wide. No sessions: an empty dashed spot with "no
+  sessions", so rows keep their height.
 - **Live**: the row is a fragment, so a request starting or ending swaps that row (coalesced like
   every send); a session placed on another account moves its mascot there, because the crew is
   built from the book's assignment.
@@ -214,6 +218,8 @@ Dates and times go through one helper each side: `localTime` with the German lay
   show as a session's last status like any other. Server mode's listeners and `/metrics` are
   separate from the dashboard and its `guard`; CI runs `just check` and the race tests, where
   `TestWebE2EServer` and `TestWebPreview` skip without their variables.
+- Riker's mascot review (02.12.2026): drawn at 30 px instead of 20, and working gets a ring in the
+  accent colour besides the hop.
 - Riker's screenshot review (02.12.2026): pace in neutral words ("over schedule", "under
   schedule") instead of a coloured "ahead"/"behind", the keep label moved into the band's corner,
   the session detail collapsed by default.

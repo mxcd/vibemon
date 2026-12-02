@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,7 +13,8 @@ import (
 // TestWebE2EServer serves the showcase fixture on a random loopback port for hack/web-e2e.ts (`just
 // web-e2e`), with sandboxed state like every test, until the script posts /e2e/stop. The address
 // goes to the file VIBEMON_E2E_ADDR_FILE names. The /e2e routes stand in for the monitor and the
-// proxy: a poll that moves one account's numbers, and a request on a session starting and ending.
+// proxy: a poll that moves one account's numbers, a request on a session starting and ending, and a
+// crowd of sessions on one account.
 func TestWebE2EServer(t *testing.T) {
 	addrFile := os.Getenv("VIBEMON_E2E_ADDR_FILE")
 	if addrFile == "" {
@@ -45,6 +47,16 @@ func TestWebE2EServer(t *testing.T) {
 	mux.HandleFunc("POST /e2e/end", func(w http.ResponseWriter, r *http.Request) {
 		m.watch.answered(session, http.StatusOK)
 		m.watch.end(session)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	// crowd puts 14 more sessions on b, a crew past the cap.
+	mux.HandleFunc("POST /e2e/crowd", func(w http.ResponseWriter, r *http.Request) {
+		m.sessions.mu.Lock()
+		for i := range 14 {
+			m.sessions.entries[fmt.Sprintf("b0%06d-crowd", i)] = sessionEntry{Account: "b", Seen: time.Now().Add(-time.Duration(i) * time.Minute)}
+		}
+		m.sessions.mu.Unlock()
+		webWake()
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /e2e/stop", func(w http.ResponseWriter, r *http.Request) {

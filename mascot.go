@@ -11,7 +11,7 @@ import (
 // reused with <use>; the page animates the working one with CSS alone.
 //
 // X is the body, O the eyes, Z the badge above it (the typing dots, the sleeper's z), so a state
-// reads from the pose without colour or motion. 10 by 11 pixels, drawn at 2 px each.
+// reads from the pose without colour or motion. 10 by 11 pixels, drawn at 3 px each.
 var mascotPoses = map[string][]string{
 	stateWorking: {
 		"..........",

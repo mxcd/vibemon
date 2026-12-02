@@ -125,15 +125,19 @@
   .crew { display: flex; align-items: center; gap: 8px; margin-top: 6px; min-height: 24px; font-size: 12px; font-weight: 500; color: var(--muted); text-decoration: none; }
   a.crew:hover .count { color: var(--text); }
   .crew .count b { color: var(--text); font-weight: 650; }
-  .mascots { display: flex; align-items: flex-end; gap: 2px; flex: none; }
-  .mascot { display: block; width: 20px; height: 22px; }
-  .mascot svg { display: block; width: 20px; height: 22px; overflow: visible; }
+  /* 3 px per sprite pixel (10 by 11), in a tile of the same size for every state, so a state change
+     never moves the row; --cols, set per crew, keeps a full crew to two rows of seven. */
+  .mascots { display: grid; grid-template-columns: repeat(var(--cols, 1), 36px); gap: 4px; flex: none; }
+  .mascot { display: block; width: 36px; height: 39px; padding: 3px; border-radius: 8px; }
+  .mascot svg { display: block; width: 30px; height: 33px; overflow: visible; }
   .mascot.idle svg { opacity: .45; }
+  /* Working is a tile in the accent colour as well as the hop, so it reads in a still frame. */
+  .mascot.working { background: color-mix(in srgb, var(--ok) 16%, transparent); box-shadow: inset 0 0 0 2px var(--ok); }
   .mascot.working svg { animation: hop .6s steps(1, end) infinite; }
   .mascot.working:nth-child(2n) svg { animation-delay: -.3s; }
-  @keyframes hop { 50% { transform: translateY(-2px); } }
-  .crew .more { font-weight: 650; color: var(--text); margin-left: 4px; }
-  .crew .slot { width: 20px; height: 22px; border: 1px dashed var(--border); border-radius: 5px; }
+  @keyframes hop { 50% { transform: translateY(-3px); } }
+  .crew .more { align-self: center; justify-self: center; font-size: 13px; font-weight: 650; color: var(--text); }
+  .crew .slot { width: 36px; height: 39px; border: 1px dashed var(--border); border-radius: 8px; }
   td.dim, .dim { color: var(--muted); }
   td.gauge { min-width: 190px; }
   .gauge .pct { font-size: 20px; font-weight: 650; line-height: 1.1; }
@@ -210,6 +214,8 @@
     th, td { padding: 10px 12px; }
     td.gauge { min-width: 150px; }
     .sessions th:nth-child(1), .sessions th:nth-child(2) { width: auto; }
+    .mascots { grid-template-columns: repeat(var(--cols-narrow, 1), 36px); }
+    .crew { flex-wrap: wrap; row-gap: 4px; }
     .row { grid-template-columns: 1fr; gap: 6px; }
     .row .who { padding-top: 0; }
     .row .charts { grid-template-columns: 1fr; }
@@ -486,7 +492,7 @@
   </tr>{{end}}
 
 {{/* crew is one account's sessions as mascots; an account without any keeps an empty spot. */}}
-{{define "crew"}}{{if .Shown}}<a class="crew" href="#{{.Link}}" aria-label="{{.Label}}"><span class="mascots" aria-hidden="true">{{range .Shown}}<span class="mascot {{.State}}" title="{{.Title}}"><svg focusable="false"><use href="#m-{{.State}}"/></svg></span>{{end}}{{with .More}}<span class="more">+{{.}}</span>{{end}}</span><span class="count">{{if .Codex}}{{if .InFlight}}<b>{{.InFlight}}</b> in flight{{else}}sticky{{end}}{{else}}<b>{{.Drawn}}</b> {{plural .Drawn "session" "sessions"}}{{with .Working}}, {{.}} working{{end}}{{end}}</span></a>
+{{define "crew"}}{{if .Shown}}<a class="crew" href="#{{.Link}}" aria-label="{{.Label}}"><span class="mascots" style="--cols: {{.Cols}}; --cols-narrow: {{.NarrowCols}}" aria-hidden="true">{{range .Shown}}<span class="mascot {{.State}}" title="{{.Title}}"><svg focusable="false"><use href="#m-{{.State}}"/></svg></span>{{end}}{{with .More}}<span class="more">+{{.}}</span>{{end}}</span><span class="count">{{if .Codex}}{{if .InFlight}}<b>{{.InFlight}}</b> in flight{{else}}sticky{{end}}{{else}}<b>{{.Drawn}}</b> {{plural .Drawn "session" "sessions"}}{{with .Working}}, {{.}} working{{end}}{{end}}</span></a>
 {{- else}}<span class="crew empty" title="{{.Label}}"><span class="slot" aria-hidden="true"></span><span class="count">{{if .Codex}}not in use{{else}}no sessions{{end}}</span></span>{{end}}{{end}}
 
 {{define "sessions"}}<section id="sessions" aria-labelledby="sessions-title">

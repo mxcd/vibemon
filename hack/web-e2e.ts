@@ -67,6 +67,11 @@ try {
   await page.emulateMedia({ reducedMotion: "reduce" });
   const still = await page.$eval(`${crewA} .mascot.working svg`, (s: Element) => getComputedStyle(s).animationName);
   check(still === "none", `reduced motion stops the hop, the pose stays (${still})`);
+  const ring = await page.$eval(`${crewA} .mascot.working`, (m: Element) => getComputedStyle(m).boxShadow);
+  const plain = await page.$eval(`${crewA} .mascot.awake`, (m: Element) => getComputedStyle(m).boxShadow);
+  check(ring !== "none" && plain === "none", "a working mascot sits in a ring, an awake one does not");
+  const size = await page.$eval(`${crewA} .mascot svg`, (s: Element) => s.getBoundingClientRect().width);
+  check(size === 30, `mascots are drawn 30 px wide, 3 px per sprite pixel (${size})`);
   await page.emulateMedia({ reducedMotion: "no-preference" });
 
   // 1. The range switch: charts change in place, the pressed button follows, focus stays.
@@ -175,8 +180,33 @@ try {
       }
     }
     await phone.close();
+  }
+
+  // 7. A crowd: 15 sessions on b wrap into two rows of seven with the +N, the row stays whole and the
+  // phone page still fits.
+  await post("/e2e/crowd");
+  const crewB = `#${rowB} a.crew`;
+  await page.waitForFunction((sel: string) => document.querySelector(sel)?.querySelector(".more") != null, crewB, { timeout: 5000 });
+  const grid = await page.$eval(`${crewB} .mascots`, (g: Element) => ({
+    cols: getComputedStyle(g).gridTemplateColumns.split(" ").length,
+    rows: getComputedStyle(g).gridTemplateRows.split(" ").length,
+    more: g.querySelector(".more")?.textContent,
+    mascots: g.querySelectorAll(".mascot").length,
+  }));
+  check(grid.mascots === 12 && grid.more === "+3" && grid.cols === 7 && grid.rows === 2, `a full crew: 12 mascots, "+3", 7 by 2 (${JSON.stringify(grid)})`);
+  const crowdPhone = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 });
+  await crowdPhone.goto(base);
+  await crowdPhone.waitForSelector("#conn[data-state=live]", { timeout: 5000 });
+  const crowdWidth = await crowdPhone.evaluate(() => document.documentElement.scrollWidth);
+  check(crowdWidth <= 390, `with a full crew the page still fits 390 px (${crowdWidth})`);
+  const sticky = await crowdPhone.$eval(`#${rowB} td.email`, (td: Element) => td.getBoundingClientRect().width);
+  check(sticky <= 240, `on a phone the account column stays narrow enough to scroll the row past it (${Math.round(sticky)} px)`);
+  if (shots) {
+    await (await page.$("#accounts tr:has(td.email:has-text('b@x.io'))"))!.screenshot({ path: join(shots, "mascots-crowd-1440.png") });
+    await (await crowdPhone.$("#accounts"))!.screenshot({ path: join(shots, "mascots-crowd-390.png") });
     console.log(`screenshots in ${shots}`);
   }
+  await crowdPhone.close();
 } finally {
   await browser.close();
   await post("/e2e/stop").catch(() => {});

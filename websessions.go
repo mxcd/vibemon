@@ -106,6 +106,22 @@ type crew struct {
 	InFlight                      int // Codex: exchanges in flight
 }
 
+// crewCols is the most mascots side by side, crewColsNarrow on a phone, where the account column
+// stays in view while the table scrolls and must leave room for the rest of the row.
+const crewCols, crewColsNarrow = 7, 5
+
+// Cols and NarrowCols are how many columns the crew's grid takes: its mascots and the "+N".
+func (c crew) Cols() int       { return c.cols(crewCols) }
+func (c crew) NarrowCols() int { return c.cols(crewColsNarrow) }
+
+func (c crew) cols(most int) int {
+	n := len(c.Shown)
+	if c.More > 0 {
+		n++
+	}
+	return max(1, min(n, most))
+}
+
 // Drawn is how many sessions the row stands for, the ones over the cap included.
 func (c crew) Drawn() int { return c.Working + c.Awake + c.Idle }
 

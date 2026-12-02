@@ -71,6 +71,9 @@ func TestCrewCapAndLabel(t *testing.T) {
 	if len(c.Shown) != crewCap || c.More != 6 || c.Drawn() != 18 || c.Resting != 3 {
 		t.Fatalf("shown %d, more %d, drawn %d, resting %d", len(c.Shown), c.More, c.Drawn(), c.Resting)
 	}
+	if c.Cols() != crewCols || (crew{Shown: c.Shown[:3]}).Cols() != 3 || (crew{}).Cols() != 1 {
+		t.Errorf("columns: a full crew %d, three mascots %d, none %d", c.Cols(), (crew{Shown: c.Shown[:3]}).Cols(), (crew{}).Cols())
+	}
 	if c.Shown[0].State != stateWorking || c.Shown[1].State != stateWorking {
 		t.Errorf("working sessions come first: %v", c.Shown[:2])
 	}
@@ -85,7 +88,7 @@ func TestCrewCapAndLabel(t *testing.T) {
 	if n := strings.Count(html, `<span class="mascot `); n != crewCap {
 		t.Errorf("%d mascots drawn, want %d", n, crewCap)
 	}
-	for _, want := range []string{`aria-label="18 sessions, 2 working, 15 awake, 1 idle, 3 resting, still pinned here"`, `<span class="more">+6</span>`,
+	for _, want := range []string{`style="--cols: 7; --cols-narrow: 5"`, `aria-label="18 sessions, 2 working, 15 awake, 1 idle, 3 resting, still pinned here"`, `<span class="more">+6</span>`,
 		`<b>18</b> sessions, 2 working`, `<use href="#m-working"/>`, `title="work0000, working, last seen `} {
 		if !strings.Contains(html, want) {
 			t.Errorf("crew lacks %q:\n%s", want, html)
