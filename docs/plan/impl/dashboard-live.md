@@ -118,7 +118,8 @@ fragment, and a chart under the pointer shows its value again after it is replac
 the next try. Reconnects back off from 1 s doubling to 30 s; every connect starts with a full sync.
 
 POSTs (`/view`, `/range`, `/refresh`) answer 204 and wake every stream, so every open tab converges
-on the saved prefs; a tab whose stream is down fetches `/view` after its POST instead. A menu box
+on the saved prefs; a tab whose stream is down fetches `/view` after its POST instead, which carries
+the stamp and the menus out of band (the menus since fix round 2). A menu box
 posts only itself (`col=plan&on=0`), applied to what is saved under `updatePrefs`, and the menus
 are a fragment: a tab with a stale menu neither shows nor saves another tab's choice back (fix
 round 1).

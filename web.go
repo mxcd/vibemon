@@ -142,7 +142,7 @@ type webPage struct {
 	Charts      []chartRow
 	ModelName   string
 	Sessions    sessionsView
-	OOB         bool // a fragment response carries the header stamp as an out-of-band swap
+	OOB         bool // a fragment response carries the header's stamp and menus as out-of-band swaps
 }
 
 // rowView is one account's table row with the page it sits in.
@@ -334,9 +334,11 @@ func (m *monitor) renderWeb(w http.ResponseWriter, name string) {
 	}
 	if name == "view" {
 		p.OOB = true
-		if err := webTmpl.ExecuteTemplate(&buf, "stamp", p); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
+		for _, header := range []string{"stamp", "menus"} {
+			if err := webTmpl.ExecuteTemplate(&buf, header, p); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
 		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

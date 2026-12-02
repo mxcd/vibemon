@@ -462,7 +462,7 @@
 </html>{{end}}
 
 {{/* menus is a fragment, so a choice made in another tab reaches these boxes too. */}}
-{{define "menus"}}<div id="menus" class="menus">
+{{define "menus"}}<div id="menus" class="menus"{{if .OOB}} hx-swap-oob="true"{{end}}>
         <details id="menu-columns">
           <summary id="menu-columns-summary">Columns</summary>
           <div class="menu">

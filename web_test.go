@@ -203,7 +203,7 @@ func TestWebGuards(t *testing.T) {
 	}
 }
 
-// The fallback fragment carries the header stamp out of band, so the "polled" time moves with it.
+// The fallback fragment carries the header's stamp and menus out of band, so they move with it.
 func TestWebFragmentSwapsStamp(t *testing.T) {
 	m := webFixture(t)
 	body := get(t, m.webHandler(), "/view")
@@ -212,6 +212,13 @@ func TestWebFragmentSwapsStamp(t *testing.T) {
 	}
 	if strings.Count(get(t, m.webHandler(), "/"), `id="stamp"`) != 1 {
 		t.Error("the full page must carry the stamp exactly once")
+	}
+	// The menus too: without a stream, another tab's toggle reaches this tab's boxes this way.
+	if !strings.Contains(body, `<div id="menus" class="menus" hx-swap-oob="true">`) {
+		t.Error("the fallback fragment lacks the out-of-band menus")
+	}
+	if page := get(t, m.webHandler(), "/"); strings.Count(page, `id="menus"`) != 1 || strings.Contains(page, `class="menus" hx-swap-oob`) {
+		t.Error("the full page carries the menus once, in place")
 	}
 }
 
