@@ -74,6 +74,25 @@ try {
   check(size === 30, `mascots are drawn 30 px wide, 3 px per sprite pixel (${size})`);
   await page.emulateMedia({ reducedMotion: "no-preference" });
 
+  // 0b. Rows of one height: a crew in one row, one mascot, an empty spot, a Codex row; and the
+  // rundown names every account in full, grouped by kind like the table.
+  const heights = await page.evaluate(() => {
+    const h: Record<string, number> = {};
+    for (const tr of document.querySelectorAll("#accounts tbody tr:not(.group)")) {
+      const email = tr.querySelector("td.email .acct")?.textContent?.replace(/^\d+/, "").replace("active", "").trim() ?? "";
+      const kind = tr.closest("tbody")!.querySelectorAll("tr.group").length && [...tr.parentElement!.children].slice(0, [...tr.parentElement!.children].indexOf(tr)).reverse().find((r) => r.classList.contains("group"))?.textContent?.trim();
+      h[`${kind}/${email}`] = Math.round(tr.getBoundingClientRect().height);
+    }
+    return h;
+  });
+  const oneRow = ["Claude/a@x.io", "Claude/b@x.io", "Claude/pat.longname-example@first.example", "Claude/c@x.io", "Codex · ChatGPT/c@x.io"].map((k) => heights[k]);
+  check(oneRow.every((v) => v !== undefined && Math.abs(v - oneRow[0]) <= 1), `rows with one crew row, one mascot, an empty spot or a Codex mascot share one height (${JSON.stringify(heights)})`);
+  const labels = await page.$$eval("#charts .who", (ws: Element[]) => ws.map((w) => ({ text: w.textContent!.trim(), cut: w.scrollWidth > w.clientWidth + 1 })));
+  check(labels.some((l) => l.text === "pat.longname-example@first.example") && labels.some((l) => l.text === "pat.longname-example@second.example") && labels.every((l) => !l.cut),
+    `the rundown names each account in full (${labels.map((l) => l.text + (l.cut ? " CUT" : "")).join(", ")})`);
+  const groups = await page.$$eval("#charts .kind", (hs: Element[]) => hs.map((h) => h.textContent!.trim()).join(" | "));
+  check(groups === "Claude | Codex · ChatGPT", `the rundown is grouped by kind like the table (${groups})`);
+
   // 1. The range switch: charts change in place, the pressed button follows, focus stays.
   const pointsOf = () => page.$$eval("#charts polyline", (ls: Element[]) => ls.map((l) => l.getAttribute("points")).join("|"));
   const ticksOf = () => page.$$eval("#charts .chart:first-of-type svg text", (ts: Element[]) => ts.map((t) => t.textContent).join(" "));
@@ -240,6 +259,18 @@ try {
   await phone.waitForSelector("#conn[data-state=live]", { timeout: 5000 });
   const width = await phone.evaluate(() => document.documentElement.scrollWidth);
   check(width <= 390, `the page fits 390 px (${width})`);
+  const wrapped = await phone.$$eval("#accounts td.email .acct", (as: Element[]) =>
+    as.map((a) => {
+      const lines = Array.from(a.getClientRects()).length;
+      const range = document.createRange();
+      range.selectNodeContents(a);
+      return { text: a.textContent!.replace(/^\d+/, "").replace("active", "").trim(), lines: new Set(Array.from(range.getClientRects(), (r) => Math.round(r.top))).size };
+    }));
+  const phoneHeights = await phone.$$eval("#accounts tbody tr:not(.group)", (trs: Element[]) =>
+    trs.filter((tr) => /^(\d*a@x\.io|\d*b@x\.io|c@x\.io)/.test(tr.querySelector(".acct")?.textContent ?? "")).map((tr) => Math.round(tr.getBoundingClientRect().height)));
+  check(phoneHeights.length === 4 && phoneHeights.every((h) => Math.abs(h - phoneHeights[0]) <= 1), `on a phone one-row crews, one mascot and empty spots share one height too (${phoneHeights})`);
+  const long = wrapped.filter((w) => w.text.startsWith("pat."));
+  check(long.length === 2 && long.every((w) => w.lines === 2), `on a phone a long address breaks once, before its "@" (${JSON.stringify(long)})`);
   const rows = await phone.evaluate(() => {
     const top = (sel: string) => Math.round(document.querySelector(sel)!.getBoundingClientRect().top);
     return { conn: top("#conn"), refresh: top("header .tools button") };
@@ -287,7 +318,7 @@ try {
     await phone.close();
   }
 
-  // 7. A crowd: 15 sessions on b wrap into two rows of seven with the +N, the row stays whole and the
+  // 7. A crowd: 22 sessions on b wrap into two rows of seven with the +N, the row stays whole and the
   // phone page still fits.
   await post("/e2e/crowd");
   const crewB = `#${rowB} a.crew`;
@@ -298,7 +329,7 @@ try {
     more: g.querySelector(".more")?.textContent,
     mascots: g.querySelectorAll(".mascot").length,
   }));
-  check(grid.mascots === 12 && grid.more === "+3" && grid.cols === 7 && grid.rows === 2, `a full crew: 12 mascots, "+3", 7 by 2 (${JSON.stringify(grid)})`);
+  check(grid.mascots === 12 && grid.more === "+10" && grid.cols === 7 && grid.rows === 2, `a full crew: 12 mascots, "+10", 7 by 2 (${JSON.stringify(grid)})`);
   const crowdPhone = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 });
   await crowdPhone.goto(base);
   await crowdPhone.waitForSelector("#conn[data-state=live]", { timeout: 5000 });

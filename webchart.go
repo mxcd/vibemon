@@ -62,8 +62,8 @@ const (
 
 // chartRow is one account's charts side by side, so the same window lines up across accounts.
 type chartRow struct {
-	Email  string
-	Charts []chart
+	Email, Kind string
+	Charts      []chart
 }
 
 type chart struct {
@@ -385,7 +385,7 @@ func buildCharts(state panelState, samples []sample, charted map[string]bool, r 
 		if a.Usage == nil {
 			continue
 		}
-		row := chartRow{Email: a.Email}
+		row := chartRow{Email: a.Email, Kind: a.Kind}
 		own := series[a.UUID]
 		slices.SortStableFunc(own, func(x, y sample) int { return x.At.Compare(y.At) })
 		for _, g := range chartedGauges(a.Usage, charted) {

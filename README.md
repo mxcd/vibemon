@@ -56,7 +56,8 @@ While the menu bar app runs it also serves a dashboard at <http://127.0.0.1:6660
   separate `vibemon proxy` holds the port, it shows what that proxy's `sessions.json` says, which
   knows nothing in flight.
 - **Rundown**: a chart of each limit over the last 1 hour to 14 days (the switch above the charts),
-  so you can see a window climb and reset rather than only its current number. An account's reserve
+  grouped by kind like the table, so you can see a window climb and reset rather than only its
+  current number. An account's reserve
   is the line labelled "keep", with the share above it shaded; the dashed line is the current
   window's schedule, from 0 at its start to that budget at its reset, so usage above it runs ahead
   and below it behind, which is what the pace beside the title says. Point at a chart (or tap it)

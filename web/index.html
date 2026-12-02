@@ -149,6 +149,7 @@
   .mascot.working:nth-child(2n) svg { animation-delay: -.3s; }
   @keyframes hop { 50% { transform: translateY(-3px); } }
   .crew .more { align-self: center; justify-self: center; font-size: 13px; font-weight: 650; color: var(--text); }
+  /* "vacant", not "empty": .empty is the padded empty state of a whole card. */
   .crew .slot { width: 36px; height: 39px; border: 1px dashed var(--border); border-radius: 8px; }
   td.dim, .dim { color: var(--muted); }
   td.gauge { min-width: 190px; }
@@ -187,8 +188,12 @@
   .seg button:focus-visible { outline-offset: -2px; }
   .rows { transition: opacity .15s; }
   .pending .rows { opacity: .55; }
-  .row { display: grid; grid-template-columns: 160px 1fr; gap: 16px; align-items: start; margin-bottom: 14px; }
-  .row .who { font-weight: 600; padding-top: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* An address is shown whole: it wraps before its "@" (and inside a part longer than the column),
+     never cut to a prefix two accounts can share. */
+  .row { display: grid; grid-template-columns: 200px 1fr; gap: 16px; align-items: start; margin-bottom: 14px; }
+  .row .who { font-weight: 600; padding-top: 14px; overflow-wrap: anywhere; }
+  .kind { font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); margin: 20px 0 10px; }
+  .kind:first-of-type { margin-top: 0; }
   /* auto-fill, not auto-fit: an account with one chart keeps the column width of the others. */
   .row .charts { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
   .chart { position: relative; padding: 12px 14px 8px; overflow: visible; }
@@ -231,9 +236,14 @@
     header { position: relative; }
     header details { position: static; }
     details .menu { left: 0; right: auto; max-width: 100%; }
-    .crew { flex-wrap: wrap; row-gap: 4px; }
+    /* The count always under the crew, so every one-row crew makes a row of one height. */
+    .crew { flex-direction: column; align-items: flex-start; row-gap: 4px; }
     .row { grid-template-columns: 1fr; gap: 6px; }
     .row .who { padding-top: 0; }
+    /* Wide enough for a 20-character local part on one line, so an address breaks before its "@"
+       rather than inside a part; narrow enough to leave the row's numbers a place to scroll. */
+    td.email { min-width: 214px; max-width: 240px; }
+    td.email .acct { white-space: normal; overflow-wrap: anywhere; }
     .row .charts { grid-template-columns: 1fr; }
     header .tools { margin-left: 0; }
   }
@@ -510,7 +520,7 @@
 
 {{define "row"}}{{$a := .A}}{{$u := .A.Usage}}{{$p := .P}}<tr id="{{.ID}}" class="{{if $a.Active}}active{{end}}">
     {{range $p.Columns}}{{if index $p.Shown .ID}}
-      {{if eq .ID "email"}}<td class="email"><div class="acct">{{if $a.Rank}}<span class="rank" title="place in the order auto-switch and the auth proxy move in">{{$a.Rank}}</span>{{end}}{{$a.Email}}{{if $a.Active}}<span class="tag">active</span>{{end}}</div>{{if not $a.APIKey}}{{template "crew" ($p.Sessions.Crew $a.UUID $a.Kind)}}{{end}}</td>
+      {{if eq .ID "email"}}<td class="email"><div class="acct">{{if $a.Rank}}<span class="rank" title="place in the order auto-switch and the auth proxy move in">{{$a.Rank}}</span>{{end}}{{address $a.Email}}{{if $a.Active}}<span class="tag">active</span>{{end}}</div>{{if not $a.APIKey}}{{template "crew" ($p.Sessions.Crew $a.UUID $a.Kind)}}{{end}}</td>
       {{else if eq .ID "plan"}}<td class="dim">{{$a.Plan}}</td>
       {{else if eq .ID "org"}}<td class="dim">{{$a.OrgName}}</td>
       {{else if eq .ID "status"}}<td>
@@ -540,7 +550,7 @@
 
 {{/* crew is one account's sessions as mascots; an account without any keeps an empty spot. */}}
 {{define "crew"}}{{if .Shown}}<a class="crew" id="{{.ID}}" href="#{{.Link}}" aria-label="{{.Label}}"><span class="mascots" style="--cols: {{.Cols}}; --cols-narrow: {{.NarrowCols}}" aria-hidden="true">{{range .Shown}}<span class="mascot {{.State}}" title="{{.Title}}"><svg focusable="false"><use href="#m-{{.State}}"/></svg></span>{{end}}{{with .More}}<span class="more">+{{.}}</span>{{end}}</span><span class="count">{{if .Codex}}{{if .InFlight}}<b>{{.InFlight}}</b> in flight{{else}}sticky{{end}}{{else}}<b>{{.Drawn}}</b> {{plural .Drawn "session" "sessions"}}{{with .Working}}, {{.}} working{{end}}{{end}}</span></a>
-{{- else}}<span class="crew empty" title="{{.Label}}"><span class="slot" aria-hidden="true"></span><span class="count">{{if .Codex}}not in use{{else}}no sessions{{end}}</span></span>{{end}}{{end}}
+{{- else}}<span class="crew vacant" title="{{.Label}}"><span class="slot" aria-hidden="true"></span><span class="count">{{if .Codex}}not in use{{else}}no sessions{{end}}</span></span>{{end}}{{end}}
 
 {{define "sessions"}}<section id="sessions" aria-labelledby="sessions-title">
 <details id="sessions-detail" class="disclosure">
@@ -575,9 +585,11 @@
   <div class="seg" role="group" aria-label="Chart range">{{range .Ranges}}<button type="button" id="range-{{.ID}}" name="range" value="{{.ID}}" hx-post="/range" hx-swap="none" aria-pressed="{{if eq .ID $.Range}}true{{else}}false{{end}}">{{.ID}}</button>{{end}}</div>
 </div>
 <div class="rows">
+{{$kind := ""}}
 {{range .Charts}}
+{{if ne .Kind $kind}}{{$kind = .Kind}}<h3 class="kind">{{if eq .Kind "codex"}}Codex · ChatGPT{{else}}Claude{{end}}</h3>{{end}}
 <div class="row">
-  <div class="who">{{.Email}}</div>
+  <div class="who">{{address .Email}}</div>
   <div class="charts">
   {{range .Charts}}{{template "chart" .}}
   {{end}}

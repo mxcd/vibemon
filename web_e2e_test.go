@@ -49,10 +49,10 @@ func TestWebE2EServer(t *testing.T) {
 		m.watch.end(session)
 		w.WriteHeader(http.StatusNoContent)
 	})
-	// crowd puts 14 more sessions on b, a crew past the cap.
+	// crowd puts 21 more sessions on b, 22 in all: a crew past the cap.
 	mux.HandleFunc("POST /e2e/crowd", func(w http.ResponseWriter, r *http.Request) {
 		m.sessions.mu.Lock()
-		for i := range 14 {
+		for i := range 21 {
 			m.sessions.entries[fmt.Sprintf("b0%06d-crowd", i)] = sessionEntry{Account: "b", Seen: time.Now().Add(-time.Duration(i) * time.Minute)}
 		}
 		m.sessions.mu.Unlock()

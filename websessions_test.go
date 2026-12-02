@@ -128,7 +128,7 @@ func TestRowsCarryTheirCrew(t *testing.T) {
 	if !strings.Contains(rowA, `title="feedbeef, awake, last seen `) || strings.Contains(rowB, "feedbeef") {
 		t.Fatalf("the session belongs on a's row:\n%s", rowA)
 	}
-	if !strings.Contains(rowB, `<span class="crew empty"`) || !strings.Contains(rowB, "no sessions") {
+	if !strings.Contains(rowB, `<span class="crew vacant"`) || !strings.Contains(rowB, "no sessions") {
 		t.Errorf("an account without sessions keeps an empty spot:\n%s", rowB)
 	}
 	if !strings.Contains(rowHTML(t, body, "codex:c@x.io"), "not in use") {

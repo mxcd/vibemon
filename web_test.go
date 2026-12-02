@@ -147,7 +147,7 @@ func TestWebRangeSaved(t *testing.T) {
 func TestWebRendersState(t *testing.T) {
 	m := webFixture(t)
 	body := get(t, m.webHandler(), "/")
-	for _, want := range []string{`class="email"><div class="acct">a@x.io`, `<span class="rank" title="place in the order auto-switch and the auth proxy move in">2</span>b@x.io`, "<th>Fable</th>", `<span class="pct">97%</span>`, `class="gauge warning"`, "Codex · ChatGPT", "polled ",
+	for _, want := range []string{`class="email"><div class="acct">a<wbr>@x.io`, `<span class="rank" title="place in the order auto-switch and the auth proxy move in">2</span>b<wbr>@x.io`, "<th>Fable</th>", `<span class="pct">97%</span>`, `class="gauge warning"`, "Codex · ChatGPT", "polled ",
 		`title="sessions on the auth proxy in the last hour">2</td>`, `id="` + fragmentID("row", "a") + `"`, `resets in <time data-until="`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("page lacks %q", want)
@@ -159,6 +159,19 @@ func TestWebRendersState(t *testing.T) {
 	}
 	if strings.Contains(body, "@x.io\"") || strings.Contains(body, `id="a"`) {
 		t.Error("element ids must not carry an email or a vault key")
+	}
+}
+
+// An address may wrap before its "@" and nowhere else by itself; both parts stay escaped.
+func TestAddress(t *testing.T) {
+	for in, want := range map[string]string{
+		"pat.longname-example@first.example": "pat.longname-example<wbr>@first.example",
+		"ci":                                 "ci",
+		`<b>x</b>@y"z`:                       "&lt;b&gt;x&lt;/b&gt;<wbr>@y&#34;z",
+	} {
+		if got := string(address(in)); got != want {
+			t.Errorf("address(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 
@@ -995,7 +1008,8 @@ func TestChartsAreCached(t *testing.T) {
 
 // webShowcase is the fixture the preview, the browser test and the screenshots render: two weeks of
 // history with a night the monitor was off, a reserve, sessions in every state on the proxy, the
-// Codex proxy's sticky account with an exchange in flight, and an API key.
+// Codex proxy's sticky account with an exchange in flight, an API key, accounts without sessions,
+// two addresses sharing a long local part, and one address in both kinds.
 func webShowcase(t *testing.T) *monitor {
 	t.Helper()
 	m := webFixture(t)
@@ -1007,6 +1021,16 @@ func webShowcase(t *testing.T) *monitor {
 	m.state.Accounts[2].Usage.Extra = nil
 	m.state.Accounts = slices.Insert(m.state.Accounts, 2, panelAccount{UUID: "key:ci", Kind: kindClaude, Email: "ci", Plan: "API key",
 		APIKey: true, Error: "API key: used by vibemon serve only"})
+	// Accounts without sessions, two sharing a long local part, and c@x.io as a Claude account
+	// beside its ChatGPT one: what the live page shows and the first fixture did not.
+	parked := func(key, email string, pct float64) panelAccount {
+		return panelAccount{UUID: key, Kind: kindClaude, Email: email, Plan: "Ultra", HasLogin: true,
+			Usage: &Usage{Session: Gauge{Label: "Session"}, Weekly: Gauge{Label: "Weekly", Percent: pct, ResetsAt: ptr(resets["week"])}, FetchedAt: now}}
+	}
+	m.state.Accounts = slices.Insert(m.state.Accounts, 3,
+		parked("p1", "pat.longname-example@first.example", 30),
+		parked("p2", "pat.longname-example@second.example", 12),
+		parked("c", "c@x.io", 40))
 
 	// ramp is a window's usage at at: climbing from 0 at its start to peak at its end, a different
 	// peak per window, and exactly now's number in the current one.
@@ -1034,7 +1058,9 @@ func webShowcase(t *testing.T) *monitor {
 			"codex:c@x.io": {Session: Gauge{Label: "Session"}, Weekly: Gauge{Label: "Weekly", Percent: ramp(at, resets["week"], 7*24*time.Hour, 8)}},
 		}
 		if i%7 == 0 { // parked: every 20 minutes or so
-			polled["b"] = Usage{Session: Gauge{Label: "Session"}, Weekly: Gauge{Label: "Weekly", Percent: ramp(at, resets["week"], 7*24*time.Hour, 82)}}
+			for key, pct := range map[string]float64{"b": 82, "p1": 30, "p2": 12, "c": 40} {
+				polled[key] = Usage{Session: Gauge{Label: "Session"}, Weekly: Gauge{Label: "Weekly", Percent: ramp(at, resets["week"], 7*24*time.Hour, pct)}}
+			}
 		}
 		if err := recordHistory(polled, at); err != nil {
 			t.Fatal(err)

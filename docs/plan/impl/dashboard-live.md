@@ -236,6 +236,20 @@ Fix round 2, layout at 390 px: the empty retry countdown takes no room (it made 
 too wide, so the buttons dropped to a third row), and a menu opens under the header from its left
 edge, so neither menu reaches past the screen; the browser test opens both at 390 px.
 
+Polish after the first install (02.12.2026, MaPa's real accounts showed what the fixture hid; the
+fixture now has accounts without sessions, two addresses sharing a long local part, one address in
+both kinds and 22 sessions on one account):
+
+- A row without sessions was about 110 px against 65 for a row with mascots: the empty crew carried
+  the class `empty`, which is the padded empty state of a whole card. It is `vacant` now, and every
+  one-row crew (mascots, one mascot, an empty spot, a Codex mascot) makes a row of one height, at
+  1440 and at 390 px, where the count always sits under the crew.
+- An address is never cut: it may break before its "@" (`address`, a `<wbr>`), and inside a part
+  only when that part is longer than its column. The rundown's label column is 200 px; on a phone
+  the account column is 214 to 240 px, so a 20-character local part stays on one line.
+- The rundown is grouped by kind under the table's headings, "Claude" and "Codex · ChatGPT", so an
+  address that has both kinds reads as two accounts.
+
 Dates and times go through one helper each side: `localTime` with the German layouts in `web.go`,
 `fmtTime` in the page (`HH:mm` today, `dd.MM.yyyy HH:mm` otherwise).
 

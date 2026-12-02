@@ -165,6 +165,7 @@ var webTmpl = template.Must(template.New("").Funcs(template.FuncMap{
 	"ms":       func(t time.Time) int64 { return t.UnixMilli() },
 	"ago":      ago,
 	"rowOf":    rowOf,
+	"address":  address,
 	"plural":   plural,
 	"mascots":  mascotDefs,
 	"status":   statusText,
@@ -180,6 +181,16 @@ var webTmpl = template.Must(template.New("").Funcs(template.FuncMap{
 		return n
 	},
 }).ParseFS(webAssets, "web/index.html"))
+
+// address is an email with a line break allowed before its "@", so a narrow column wraps two
+// addresses that share a long local part into lines that still tell them apart.
+func address(email string) template.HTML {
+	local, domain, ok := strings.Cut(email, "@")
+	if !ok {
+		return template.HTML(template.HTMLEscapeString(email))
+	}
+	return template.HTML(template.HTMLEscapeString(local) + "<wbr>@" + template.HTMLEscapeString(domain))
+}
 
 // ago is how long since t, as the page's agoText words it between pushes.
 func ago(t time.Time) string {
