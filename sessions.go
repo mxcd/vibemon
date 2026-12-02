@@ -272,20 +272,22 @@ func (view poolView) loginServes(key string) (candidate, bool) {
 	o := switchPick
 	o.Only = a.Email
 	o.Model = view.model
-	if run, _, _ := rank(view.v, view.p, &view.st, o); len(run) == 1 {
-		return run[0], true
+	run, _, _ := rank(view.v, view.p, &view.st, o)
+	if len(run) == 0 && view.st.heldByHand(key) {
+		run, _, _ = rank(view.v, prefs{}, &view.st, o)
 	}
-	if view.st.heldByHand(key) {
-		if run, _, _ := rank(view.v, prefs{}, &view.st, o); len(run) == 1 {
-			return run[0], true
-		}
+	if len(run) == 0 {
+		return candidate{}, false
 	}
-	return candidate{}, false
+	// Named, not the slot's: it never takes part in the spread of new sessions.
+	login := run[0]
+	login.Pooled = false
+	return login, true
 }
 
 // reserveOnly reports whether key, listed in the order or not, is kept from running by its reserve
-// alone: over its budget, yet usable by hand up to its real limit. login is its verdict under the
-// budget.
+// alone: over its budget, yet usable by hand up to its real limit, both judged for the request's
+// model. login is its verdict under the budget.
 func (view poolView) reserveOnly(key string) (login candidate, reserved bool) {
 	a, ok := view.v[key]
 	if !ok {
@@ -295,7 +297,8 @@ func (view poolView) reserveOnly(key string) (login candidate, reserved bool) {
 	o.Only = a.Email
 	o.Model = view.model
 	if _, skipped, _ := rank(view.v, view.p, &view.st, o); len(skipped) == 1 {
-		return skipped[0], usableByHand(view.v, &view.st, key)
+		byHand, _, _ := rank(view.v, prefs{}, &view.st, o)
+		return skipped[0], len(byHand) == 1
 	}
 	return candidate{}, false
 }

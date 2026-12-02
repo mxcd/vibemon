@@ -1260,3 +1260,51 @@ func TestSessionJudgedByTheRequestsModel(t *testing.T) {
 		t.Errorf("a model the proxy does not know is judged as no model named: %s", got)
 	}
 }
+
+// The login placed as the last resort is named, not the slot's: a login held by hand past its
+// reserve takes no new session while b and c can run. (Review of session-stays-put, round 2.)
+func TestHeldLoginTakesNoShareOfTheSpread(t *testing.T) {
+	r := sessionProxy(t)
+	if err := savePrefs(prefs{Reserve: map[string]float64{"uuid-a": 25}}); err != nil {
+		t.Fatal(err)
+	}
+	recordLogin("uuid-a", true)
+	half := time.Now().Add(84 * time.Hour)
+	setUsage(t, map[string]Usage{"uuid-a": weekly(80, &half), "uuid-b": weekly(76, &half), "uuid-c": weekly(76, &half)})
+	for _, id := range []string{"s1", "s2", "s3"} {
+		postSession(t, r.base, id)
+	}
+	if got := strings.Join(r.seen(), " "); got != "B-ACCESS:s1 C-ACCESS:s2 B-ACCESS:s3" {
+		t.Errorf("upstream saw %s, want b and c only", got)
+	}
+}
+
+// The reserve of the login and its real limit are judged for the same model: a login past its
+// reserve stays refused for Sonnet when its Fable window fills up. (Review of session-stays-put,
+// round 2: 429, then 200.)
+func TestLoginReserveJudgedForTheRequestsModel(t *testing.T) {
+	r := sessionProxy(t)
+	if err := savePrefs(prefs{Order: []string{"uuid-a"}, Reserve: map[string]float64{"uuid-a": 25}}); err != nil {
+		t.Fatal(err)
+	}
+	half := time.Now().Add(84 * time.Hour)
+	u := weekly(80, &half)
+	post := func() int {
+		t.Helper()
+		req, _ := http.NewRequest("POST", r.base+"/v1/messages", strings.NewReader(`{"model":"claude-sonnet-5-5"}`))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	setUsage(t, map[string]Usage{"uuid-a": u})
+	before := post()
+	u.Scoped = &Gauge{Label: "Fable", Percent: 100, ResetsAt: &half}
+	setUsage(t, map[string]Usage{"uuid-a": u})
+	if after := post(); before != 429 || after != 429 || len(r.seen()) != 0 {
+		t.Errorf("Sonnet past a's reserve: %d, then with its Fable window full %d; upstream %v", before, after, r.seen())
+	}
+}
