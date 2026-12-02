@@ -72,13 +72,14 @@ func openPostgres(ctx context.Context, url string) (*Database, error) {
 
 // openSQLite opens the file in WAL mode with every transaction BEGIN IMMEDIATE: a transaction takes
 // the write lock when it starts, so two never deadlock upgrading a read to a write, and a statement
-// that reached past the engine's transaction to write fails after the busy timeout instead of
-// waiting for ever.
+// that reached past the engine's transaction to write fails after the busy timeout (30 s: an
+// account added through the dashboard holds its transaction across the provider's answer) instead of
+// waiting for ever. Reads take no lock (Begin).
 func openSQLite(ctx context.Context, path string) (*Database, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("database: %w", err)
 	}
-	dsn := "file:" + path + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_time_format=sqlite&_txlock=immediate"
+	dsn := "file:" + path + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(30000)&_time_format=sqlite&_txlock=immediate"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("database: open SQLite: %w", err)

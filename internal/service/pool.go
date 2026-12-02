@@ -1,0 +1,342 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+
+	"github.com/mxcd/vibemon/internal/actor"
+	"github.com/mxcd/vibemon/internal/model"
+	"github.com/mxcd/vibemon/internal/repository"
+)
+
+// Pool is vibemon serve's engine as the service uses it: the accounts and runs as the last poll and
+// the proxy left them, and the account operations of the CLI. *core.Serve is the one main passes;
+// it holds the credentials, the service only decides who may touch which account (plan D8).
+type Pool interface {
+	Accounts() []model.PoolAccount
+	Runs() []model.PoolRun
+	Charts(rangeID string, gauges []string) []model.ChartRow
+	Refresh()
+	AddClaudeLogin(raw []byte) (string, error)
+	AddClaudeToken(email, token string) (string, error)
+	AddAPIKey(kind, name, key string, budget float64) (string, error)
+	AddCodexLogin(raw []byte, email string) (string, error)
+	Remove(key string) error
+	Order(kind string) []string
+	SetOrder(kind string, keys []string) error
+	SetReserve(key string, percent float64) error
+}
+
+// PoolServiceOptions configures the PoolService; every field but Clock is required.
+type PoolServiceOptions struct {
+	Pool              Pool
+	AccountRepository *repository.AccountRepository
+	UserRepository    *repository.UserRepository
+	Clock             Clock
+}
+
+// PoolService shows each user the accounts they may use and lets owners and admins change them.
+type PoolService struct {
+	pool     Pool
+	accounts *repository.AccountRepository
+	users    *repository.UserRepository
+	now      Clock
+}
+
+// NewPoolService builds the service.
+func NewPoolService(options *PoolServiceOptions) (*PoolService, error) {
+	if options == nil || options.Pool == nil || options.AccountRepository == nil || options.UserRepository == nil {
+		return nil, errors.New("service: PoolServiceOptions needs the Pool, the AccountRepository and the UserRepository")
+	}
+	return &PoolService{pool: options.Pool, accounts: options.AccountRepository, users: options.UserRepository, now: clockOr(options.Clock)}, nil
+}
+
+// access is who owns and who shares every account, read once per call.
+type access struct {
+	who    actor.Actor
+	owners map[string]string   // account key -> owner's user id
+	shares map[string][]string // account key -> user ids
+}
+
+func (s *PoolService) access(ctx context.Context) (*access, error) {
+	who, err := acting(ctx)
+	if err != nil {
+		return nil, err
+	}
+	owners, err := s.accounts.Owners(ctx)
+	if err != nil {
+		return nil, err
+	}
+	shares, err := s.accounts.Shares(ctx)
+	if err != nil {
+		return nil, err
+	}
+	a := &access{who: who, owners: map[string]string{}, shares: map[string][]string{}}
+	for _, owner := range owners {
+		a.owners[owner.AccountKey] = owner.UserID
+	}
+	for _, share := range shares {
+		a.shares[share.AccountKey] = append(a.shares[share.AccountKey], share.UserID)
+	}
+	return a, nil
+}
+
+// uses: an admin uses every account, a user the ones they own and the ones shared with them.
+func (a *access) uses(key string) bool {
+	return a.who.Admin || a.owners[key] == a.who.UserID || slices.Contains(a.shares[key], a.who.UserID)
+}
+
+// manages: the owner, or an admin; an account without an owner is the admins'.
+func (a *access) manages(key string) bool {
+	return a.who.Admin || a.owners[key] != "" && a.owners[key] == a.who.UserID
+}
+
+// Overview is what the dashboard's main view shows: the accounts the acting user may use, with who
+// owns them and, for those they manage, who they are shared with; the runs on those accounts and the
+// acting user's own; the order lists as far as they name visible accounts.
+func (s *PoolService) Overview(ctx context.Context) (*model.Overview, error) {
+	a, err := s.access(ctx)
+	if err != nil {
+		return nil, err
+	}
+	overview := &model.Overview{}
+	visible := map[string]bool{}
+	for _, account := range s.pool.Accounts() {
+		if !a.uses(account.Key) {
+			continue
+		}
+		visible[account.Key] = true
+		account.OwnerID = a.owners[account.Key]
+		if a.manages(account.Key) {
+			account.SharedWith = slices.Clone(a.shares[account.Key])
+		}
+		overview.Accounts = append(overview.Accounts, account)
+	}
+	for _, run := range s.pool.Runs() {
+		if a.who.Admin || visible[run.Account] || run.UserID == a.who.UserID {
+			overview.Runs = append(overview.Runs, run)
+		}
+	}
+	keep := func(keys []string) []string {
+		var shown []string
+		for _, key := range keys {
+			if key == "auto" || visible[key] {
+				shown = append(shown, key)
+			}
+		}
+		return shown
+	}
+	overview.Order, overview.CodexOrder = keep(s.pool.Order(model.KindClaude)), keep(s.pool.Order(model.KindCodex))
+	return overview, nil
+}
+
+// Rundown is the charts of the accounts the acting user may use.
+func (s *PoolService) Rundown(ctx context.Context, rangeID string, gauges []string) ([]model.ChartRow, error) {
+	a, err := s.access(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var rows []model.ChartRow
+	for _, row := range s.pool.Charts(rangeID, gauges) {
+		if a.uses(row.AccountKey) {
+			rows = append(rows, row)
+		}
+	}
+	return rows, nil
+}
+
+// UsableAccounts is the keys of the accounts the user may send model requests with: what an API
+// key's runs are placed on (plan D9). An admin uses every account (nil: no restriction).
+func (s *PoolService) UsableAccounts(ctx context.Context, userID string) (map[string]bool, error) {
+	user, err := s.users.Get(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if !user.Active {
+		return map[string]bool{}, nil
+	}
+	if user.Role == model.RoleAdmin {
+		return nil, nil
+	}
+	a, err := s.access(actor.WithUser(ctx, userID, false))
+	if err != nil {
+		return nil, err
+	}
+	usable := map[string]bool{}
+	for key, owner := range a.owners {
+		if owner == userID {
+			usable[key] = true
+		}
+	}
+	for key, users := range a.shares {
+		if slices.Contains(users, userID) {
+			usable[key] = true
+		}
+	}
+	return usable, nil
+}
+
+// The ways an account comes in, each one of the CLI's.
+const (
+	MethodLogin = "login" // a Claude Code .credentials.json, or codex's auth.json
+	MethodToken = "token" // a claude setup-token
+	MethodKey   = "key"   // an API key
+)
+
+// AddAccountInput is an account to add: its kind, how it comes in, the credential, and the email
+// (a setup-token's account, or the ChatGPT login it must be) or name (an API key's) with its
+// monthly budget in US dollars (0 none).
+type AddAccountInput struct {
+	Kind       string
+	Method     string
+	Credential string
+	Email      string
+	Name       string
+	BudgetUSD  float64
+}
+
+// AddAccount files the credential in the vault, through the CLI's own functions, and makes the
+// acting user the owner of an account that was not in the vault before. An account that was there
+// keeps its owner, or stays the admins'.
+func (s *PoolService) AddAccount(ctx context.Context, input AddAccountInput) (*model.PoolAccount, error) {
+	who, err := acting(ctx)
+	if err != nil {
+		return nil, err
+	}
+	credential := strings.TrimSpace(input.Credential)
+	if credential == "" {
+		return nil, errors.Join(model.ErrInvalid, errors.New("the credential is empty"))
+	}
+	before := map[string]bool{}
+	for _, account := range s.pool.Accounts() {
+		before[account.Key] = true
+	}
+	var key string
+	switch {
+	case input.Kind == model.KindClaude && input.Method == MethodLogin:
+		key, err = s.pool.AddClaudeLogin([]byte(credential))
+	case input.Kind == model.KindClaude && input.Method == MethodToken:
+		key, err = s.pool.AddClaudeToken(input.Email, credential)
+	case input.Kind == model.KindCodex && input.Method == MethodLogin:
+		key, err = s.pool.AddCodexLogin([]byte(credential), input.Email)
+	case input.Method == MethodKey && (input.Kind == model.KindClaude || input.Kind == model.KindCodex):
+		if input.BudgetUSD < 0 {
+			return nil, errors.Join(model.ErrInvalid, errors.New("a budget is not negative"))
+		}
+		key, err = s.pool.AddAPIKey(input.Kind, input.Name, credential, input.BudgetUSD)
+	default:
+		return nil, errors.Join(model.ErrInvalid, errors.New("unknown kind or method"))
+	}
+	if err != nil {
+		return nil, errors.Join(model.ErrInvalid, err)
+	}
+	if !before[key] {
+		if _, err := s.accounts.Claim(ctx, key, who.UserID, s.now()); err != nil {
+			return nil, err
+		}
+	}
+	account := model.PoolAccount{Key: key, Kind: input.Kind, Email: input.Email}
+	if input.Method == MethodKey {
+		account.Email, account.APIKey = input.Name, true
+	}
+	if owner, err := s.accounts.Owner(ctx, key); err == nil {
+		account.OwnerID = owner.UserID
+	}
+	return &account, nil
+}
+
+// RemoveAccount forgets an account the acting user manages, with its owner and its shares.
+func (s *PoolService) RemoveAccount(ctx context.Context, key string) error {
+	if err := s.mustManage(ctx, key); err != nil {
+		return err
+	}
+	if err := s.accounts.Forget(ctx, key); err != nil {
+		return err
+	}
+	return s.pool.Remove(key)
+}
+
+// SetReserve keeps a share of an account the acting user manages out of the pool.
+func (s *PoolService) SetReserve(ctx context.Context, key string, percent float64) error {
+	if percent < 0 || percent > 100 {
+		return errors.Join(model.ErrInvalid, errors.New("a reserve is 0 to 100 percent"))
+	}
+	if err := s.mustManage(ctx, key); err != nil {
+		return err
+	}
+	return s.pool.SetReserve(key, percent)
+}
+
+// SetOrder stores a kind's order; admins only, since it ranks every user's runs.
+func (s *PoolService) SetOrder(ctx context.Context, kind string, keys []string) error {
+	who, err := acting(ctx)
+	if err != nil {
+		return err
+	}
+	if !who.Admin {
+		return model.ErrForbidden
+	}
+	if err := s.pool.SetOrder(kind, keys); err != nil {
+		return errors.Join(model.ErrInvalid, err)
+	}
+	return nil
+}
+
+// Refresh polls every account now.
+func (s *PoolService) Refresh(ctx context.Context) error {
+	if _, err := acting(ctx); err != nil {
+		return err
+	}
+	s.pool.Refresh()
+	return nil
+}
+
+// Share lets another user use an account the acting user manages.
+func (s *PoolService) Share(ctx context.Context, key, userID string) error {
+	if err := s.mustManage(ctx, key); err != nil {
+		return err
+	}
+	a, err := s.access(ctx)
+	if err != nil {
+		return err
+	}
+	if a.owners[key] == userID {
+		return errors.Join(model.ErrInvalid, errors.New("the owner uses the account already"))
+	}
+	if _, err := s.users.Get(ctx, userID); err != nil {
+		return err
+	}
+	_, err = s.accounts.Share(ctx, &model.AccountShare{AccountKey: key, UserID: userID, CreatedBy: a.who.UserID, CreatedAt: s.now()})
+	return err
+}
+
+// Unshare takes an account the acting user manages from a user.
+func (s *PoolService) Unshare(ctx context.Context, key, userID string) error {
+	if err := s.mustManage(ctx, key); err != nil {
+		return err
+	}
+	return s.accounts.Unshare(ctx, key, userID)
+}
+
+func (s *PoolService) mustManage(ctx context.Context, key string) error {
+	a, err := s.access(ctx)
+	if err != nil {
+		return err
+	}
+	if !s.exists(key) {
+		return model.ErrNotFound
+	}
+	if !a.manages(key) {
+		if a.uses(key) {
+			return model.ErrForbidden
+		}
+		return model.ErrNotFound // an account the user may not see does not exist for them
+	}
+	return nil
+}
+
+func (s *PoolService) exists(key string) bool {
+	return slices.ContainsFunc(s.pool.Accounts(), func(account model.PoolAccount) bool { return account.Key == key })
+}

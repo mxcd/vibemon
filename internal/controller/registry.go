@@ -1,0 +1,316 @@
+// Package controller is vibemon serve's transport layer (ARC-001): the livewire registry, whose
+// declarations turn REST, the socket and the generated client into service calls. Every
+// declaration carries its static check (internal/authorization); data-dependent rules (who owns
+// which account) live in the services.
+package controller
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"slices"
+
+	"github.com/govengers/auth"
+	"github.com/govengers/livewire"
+
+	"github.com/mxcd/vibemon/internal/actor"
+	"github.com/mxcd/vibemon/internal/api"
+	"github.com/mxcd/vibemon/internal/authorization"
+	"github.com/mxcd/vibemon/internal/model"
+	"github.com/mxcd/vibemon/internal/repository"
+	"github.com/mxcd/vibemon/internal/service"
+)
+
+// BasePath is the prefix of every route of the API.
+const BasePath = "/api/v1"
+
+// TablePool is the virtual table the engine's state changes under: the monitor's polls and the
+// proxy's runs publish it to the change feed (plan D4).
+const TablePool = "pool"
+
+// RegistryOptions configures the registry; the services are required, Observer and StartUnit are
+// the engine's outcome and unit hooks.
+type RegistryOptions struct {
+	UserService   *service.UserService
+	APIKeyService *service.APIKeyService
+	PoolService   *service.PoolService
+	AuditService  *service.AuditService
+	Observer      livewire.Observer
+	StartUnit     livewire.UnitStarter
+}
+
+// NewRegistry declares the API.
+func NewRegistry(options *RegistryOptions) (*livewire.Registry, error) {
+	if options == nil || options.UserService == nil || options.APIKeyService == nil || options.PoolService == nil || options.AuditService == nil {
+		return nil, errors.New("controller: RegistryOptions needs every service")
+	}
+	return newRegistry(&controllers{users: options.UserService, keys: options.APIKeyService, pool: options.PoolService,
+		audit: options.AuditService}, options.Observer, options.StartUnit)
+}
+
+// Contract is the registry without services, for the generator (cmd/generate): it describes every
+// declaration, and none of its handlers may run.
+func Contract() (*livewire.Registry, error) { return newRegistry(&controllers{}, nil, nil) }
+
+type controllers struct {
+	users *service.UserService
+	keys  *service.APIKeyService
+	pool  *service.PoolService
+	audit *service.AuditService
+}
+
+func newRegistry(c *controllers, observer livewire.Observer, startUnit livewire.UnitStarter) (*livewire.Registry, error) {
+	registry, err := livewire.NewRegistry(&livewire.RegistryOptions{BasePath: BasePath, Observer: observer, StartUnit: startUnit})
+	if err != nil {
+		return nil, err
+	}
+	poolTables := []string{TablePool, repository.TableAccountOwners, repository.TableAccountShares, repository.TableUsers}
+	return registry, registry.Add(
+		livewire.NewObject("me", "/me", &livewire.ObjectOptions[api.MeItem, livewire.NoParameters]{
+			Description: "The signed-in user, or the user of the API key, with the scopes it acts with.",
+			Tables:      []string{repository.TableUsers}, Read: authorization.CanRead(), Load: c.me,
+		}),
+		livewire.NewObject("overview", "/overview", &livewire.ObjectOptions[api.OverviewItem, livewire.NoParameters]{
+			Description: "The accounts the caller may use with their usage, owners and shares; the runs on them; the order lists.",
+			Tables:      poolTables, Read: authorization.CanRead(), Load: c.overview,
+		}),
+		livewire.NewObject("rundown", "/rundown", &livewire.ObjectOptions[api.RundownItem, api.RundownParameters]{
+			Description: "Each limit of the caller's accounts over a range: the charts' lines, ticks, reserve and schedule.",
+			Tables:      poolTables, Read: authorization.CanRead(), Load: c.rundown,
+		}),
+		livewire.NewList("users", "/users", &livewire.ListOptions[api.UserItem, livewire.NoParameters]{
+			Description: "Every user, for sharing an account and for the admins' user list.",
+			Tables:      []string{repository.TableUsers}, Read: authorization.CanRead(), Load: c.listUsers,
+		}),
+		livewire.NewList("apiKeys", "/keys", &livewire.ListOptions[api.KeyItem, livewire.NoParameters]{
+			Description: "The caller's API keys, revoked and expired ones included; never a secret.",
+			Tables:      []string{repository.TableAPIKeys}, Read: authorization.CanManageKeys(), Load: c.listKeys,
+		}),
+		livewire.NewList("auditLog", "/audit", &livewire.ListOptions[api.AuditItem, livewire.NoParameters]{
+			Description: "The newest audit entries: every entry for an admin, the caller's own otherwise.",
+			Tables:      []string{repository.TableAuditLog}, Read: authorization.CanRead(), Load: c.listAudit,
+		}),
+		livewire.NewMutation("addAccount", http.MethodPost, "/accounts", &livewire.MutationOptions[livewire.NoParameters, api.AddAccountRequest, api.AccountItem]{
+			Description: "Adds an account to the pool, owned by the caller: a Claude login or setup-token, a ChatGPT login, or an API key.",
+			Check:       authorization.CanWrite(), Status: http.StatusCreated, Handle: c.addAccount,
+		}),
+		livewire.NewMutation("removeAccount", http.MethodDelete, "/accounts/{id}", &livewire.MutationOptions[api.AccountParameters, livewire.NoBody, livewire.NoContent]{
+			Description: "Forgets an account the caller owns (an admin: any), with its shares.",
+			Check:       authorization.CanWrite(), Handle: c.removeAccount,
+		}),
+		livewire.NewMutation("setReserve", http.MethodPut, "/accounts/{id}/reserve", &livewire.MutationOptions[api.AccountParameters, api.ReserveRequest, livewire.NoContent]{
+			Description: "Keeps a percent of every window of an account the caller owns out of the pool; 0 removes it.",
+			Check:       authorization.CanWrite(), Handle: c.setReserve,
+		}),
+		livewire.NewMutation("shareAccount", http.MethodPost, "/accounts/{id}/shares", &livewire.MutationOptions[api.AccountParameters, api.ShareRequest, livewire.NoContent]{
+			Description: "Lets a user send model requests with an account the caller owns.",
+			Check:       authorization.CanWrite(), Handle: c.share,
+		}),
+		livewire.NewMutation("unshareAccount", http.MethodDelete, "/accounts/{id}/shares/{userId}", &livewire.MutationOptions[api.ShareParameters, livewire.NoBody, livewire.NoContent]{
+			Description: "Takes an account the caller owns from a user.",
+			Check:       authorization.CanWrite(), Handle: c.unshare,
+		}),
+		livewire.NewMutation("setOrder", http.MethodPut, "/order/{kind}", &livewire.MutationOptions[api.KindParameters, api.OrderRequest, livewire.NoContent]{
+			Description: "Sets the order a kind's accounts are tried in: account ids and, for Claude, auto. Admins only.",
+			Check:       authorization.CanAdminister(), Handle: c.setOrder,
+		}),
+		livewire.NewMutation("refreshUsage", http.MethodPost, "/refresh", &livewire.MutationOptions[livewire.NoParameters, livewire.NoBody, livewire.NoContent]{
+			Description: "Polls every account's usage now.",
+			Check:       authorization.CanWrite(), Handle: c.refresh,
+		}),
+		livewire.NewMutation("createApiKey", http.MethodPost, "/keys", &livewire.MutationOptions[livewire.NoParameters, api.CreateKeyRequest, api.CreatedKeyItem]{
+			Description: "Issues an API key of the caller with the scopes read, write and inference; the answer shows the key once.",
+			Check:       authorization.CanManageKeys(), Status: http.StatusCreated, SecretResponse: true, Handle: c.createKey,
+		}),
+		livewire.NewMutation("revokeApiKey", http.MethodDelete, "/keys/{id}", &livewire.MutationOptions[api.KeyParameters, livewire.NoBody, livewire.NoContent]{
+			Description: "Revokes one of the caller's API keys; its next request is refused.",
+			Check:       authorization.CanManageKeys(), Handle: c.revokeKey,
+		}),
+		livewire.NewMutation("setUserRole", http.MethodPut, "/users/{id}/role", &livewire.MutationOptions[api.UserParameters, api.RoleRequest, api.UserItem]{
+			Description: "Makes a user an admin or a user; never the last admin a user. Admins only.",
+			Check:       authorization.CanAdminister(), Handle: c.setRole,
+		}),
+		livewire.NewMutation("setUserActive", http.MethodPut, "/users/{id}/active", &livewire.MutationOptions[api.UserParameters, api.ActiveRequest, api.UserItem]{
+			Description: "Signs a user in or out for good: a deactivated user's sessions and keys stop at once. Admins only.",
+			Check:       authorization.CanAdminister(), Handle: c.setActive,
+		}),
+	)
+}
+
+func (c *controllers) me(ctx context.Context, _ *livewire.NoParameters) (*api.MeItem, error) {
+	user, err := c.users.Me(ctx)
+	if err != nil {
+		return nil, responseError(err)
+	}
+	who, _ := actor.From(ctx)
+	item := &api.MeItem{ID: user.ID, Email: user.Email, Name: user.Name, Role: string(user.Role), Admin: who.Admin, APIKeyID: who.KeyID}
+	for _, scope := range model.AllScopes {
+		if scopeHeld(ctx, scope) {
+			item.Scopes = append(item.Scopes, string(scope))
+		}
+	}
+	return item, nil
+}
+
+// scopeHeld reports whether the identity's permissions cover what the scope grants.
+func scopeHeld(ctx context.Context, scope model.Scope) bool {
+	identity := auth.IdentityFrom(ctx)
+	for _, wanted := range authorization.Permissions([]model.Scope{scope}) {
+		if !identity.Permits(wanted.Resource, wanted.Access) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *controllers) overview(ctx context.Context, _ *livewire.NoParameters) (*api.OverviewItem, error) {
+	overview, err := c.pool.Overview(ctx)
+	if err != nil {
+		return nil, responseError(err)
+	}
+	item := &api.OverviewItem{Accounts: mapItems(overview.Accounts, toAccountItem), Runs: mapItems(overview.Runs, toRunItem),
+		Order: orEmpty(overview.Order), CodexOrder: orEmpty(overview.CodexOrder)}
+	return item, nil
+}
+
+func (c *controllers) rundown(ctx context.Context, parameters *api.RundownParameters) (*api.RundownItem, error) {
+	chartRange := parameters.Range
+	if !slices.Contains(model.ChartRanges, chartRange) {
+		chartRange = "24h"
+	}
+	gauges := parameters.Gauges
+	if len(gauges) == 0 {
+		gauges = []string{"session", "weekly", "model"}
+	}
+	rows, err := c.pool.Rundown(ctx, chartRange, gauges)
+	if err != nil {
+		return nil, responseError(err)
+	}
+	return &api.RundownItem{Range: chartRange, Ranges: model.ChartRanges, Rows: mapItems(rows, toChartRowItem)}, nil
+}
+
+func (c *controllers) listUsers(ctx context.Context, _ *livewire.NoParameters) ([]api.UserItem, error) {
+	users, err := c.users.List(ctx)
+	if err != nil {
+		return nil, responseError(err)
+	}
+	return mapItems(users, toUserItem), nil
+}
+
+func (c *controllers) listKeys(ctx context.Context, _ *livewire.NoParameters) ([]api.KeyItem, error) {
+	keys, err := c.keys.List(ctx)
+	if err != nil {
+		return nil, responseError(err)
+	}
+	return mapItems(keys, toKeyItem), nil
+}
+
+func (c *controllers) listAudit(ctx context.Context, _ *livewire.NoParameters) ([]api.AuditItem, error) {
+	entries, err := c.audit.List(ctx)
+	if err != nil {
+		return nil, responseError(err)
+	}
+	return mapItems(entries, toAuditItem), nil
+}
+
+func (c *controllers) addAccount(ctx context.Context, _ *livewire.NoParameters, body *api.AddAccountRequest) (*api.AccountItem, error) {
+	account, err := c.pool.AddAccount(ctx, service.AddAccountInput{Kind: body.Kind, Method: body.Method, Credential: body.Credential,
+		Email: body.Email, Name: body.Name, BudgetUSD: body.BudgetUSD})
+	if err != nil {
+		return nil, responseError(err)
+	}
+	return new(toAccountItem(*account)), nil
+}
+
+func (c *controllers) removeAccount(ctx context.Context, parameters *api.AccountParameters, _ *livewire.NoBody) (*livewire.NoContent, error) {
+	return noContent(c.pool.RemoveAccount(ctx, parameters.ID))
+}
+
+func (c *controllers) setReserve(ctx context.Context, parameters *api.AccountParameters, body *api.ReserveRequest) (*livewire.NoContent, error) {
+	return noContent(c.pool.SetReserve(ctx, parameters.ID, body.Percent))
+}
+
+func (c *controllers) share(ctx context.Context, parameters *api.AccountParameters, body *api.ShareRequest) (*livewire.NoContent, error) {
+	return noContent(c.pool.Share(ctx, parameters.ID, body.UserID))
+}
+
+func (c *controllers) unshare(ctx context.Context, parameters *api.ShareParameters, _ *livewire.NoBody) (*livewire.NoContent, error) {
+	return noContent(c.pool.Unshare(ctx, parameters.ID, parameters.UserID))
+}
+
+func (c *controllers) setOrder(ctx context.Context, parameters *api.KindParameters, body *api.OrderRequest) (*livewire.NoContent, error) {
+	return noContent(c.pool.SetOrder(ctx, parameters.Kind, body.Keys))
+}
+
+func (c *controllers) refresh(ctx context.Context, _ *livewire.NoParameters, _ *livewire.NoBody) (*livewire.NoContent, error) {
+	return noContent(c.pool.Refresh(ctx))
+}
+
+func (c *controllers) createKey(ctx context.Context, _ *livewire.NoParameters, body *api.CreateKeyRequest) (*api.CreatedKeyItem, error) {
+	scopes := make([]model.Scope, 0, len(body.Scopes))
+	for _, scope := range body.Scopes {
+		scopes = append(scopes, model.Scope(scope))
+	}
+	created, err := c.keys.Create(ctx, service.CreateAPIKeyInput{Name: body.Name, Scopes: scopes, ExpiresAt: body.ExpiresAt})
+	if err != nil {
+		return nil, responseError(err)
+	}
+	return &api.CreatedKeyItem{KeyItem: toKeyItem(created.Key), Key: created.Text}, nil
+}
+
+func (c *controllers) revokeKey(ctx context.Context, parameters *api.KeyParameters, _ *livewire.NoBody) (*livewire.NoContent, error) {
+	return noContent(c.keys.Revoke(ctx, parameters.ID))
+}
+
+func (c *controllers) setRole(ctx context.Context, parameters *api.UserParameters, body *api.RoleRequest) (*api.UserItem, error) {
+	user, err := c.users.SetRole(ctx, parameters.ID, model.Role(body.Role))
+	if err != nil {
+		return nil, responseError(err)
+	}
+	return new(toUserItem(*user)), nil
+}
+
+func (c *controllers) setActive(ctx context.Context, parameters *api.UserParameters, body *api.ActiveRequest) (*api.UserItem, error) {
+	user, err := c.users.SetActive(ctx, parameters.ID, body.Active)
+	if err != nil {
+		return nil, responseError(err)
+	}
+	return new(toUserItem(*user)), nil
+}
+
+func noContent(err error) (*livewire.NoContent, error) {
+	if err != nil {
+		return nil, responseError(err)
+	}
+	return &livewire.NoContent{}, nil
+}
+
+// responseError maps the domain's errors to livewire's refusals in one place (API-002); an
+// *auth.Error answers its kind, anything else a 500 without its text.
+func responseError(err error) error {
+	switch {
+	case errors.Is(err, model.ErrNotFound):
+		return livewire.NotFound()
+	case errors.Is(err, model.ErrConflict):
+		return livewire.Conflict()
+	case errors.Is(err, model.ErrInvalid):
+		return livewire.Invalid(map[string]string{"request": invalidReason(err)})
+	case errors.Is(err, model.ErrForbidden):
+		return &auth.Error{Kind: auth.ErrForbidden, Code: "forbidden", Reason: "not yours"}
+	}
+	return err
+}
+
+// invalidReason is what the domain said besides ErrInvalid: its own words, which name no secret
+// (the vault's errors never quote a credential).
+func invalidReason(err error) string {
+	var joined interface{ Unwrap() []error }
+	if errors.As(err, &joined) {
+		for _, part := range joined.Unwrap() {
+			if part != model.ErrInvalid {
+				return part.Error()
+			}
+		}
+	}
+	return "invalid"
+}

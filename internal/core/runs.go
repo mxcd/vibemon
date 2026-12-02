@@ -34,6 +34,8 @@ type run struct {
 	Seq        int64        `json:"seq"`               // grows with every change of the totals
 	Acked      int64        `json:"acked"`             // the seq holo acknowledged (6.3)
 	Refused    bool         `json:"refused,omitempty"` // holo refused the worker: nothing is sent again
+	UserID     string       `json:"userId,omitempty"`  // an API key's run: the key's user, whose accounts it runs on
+	APIKeyID   string       `json:"apiKeyId,omitempty"`
 	Usage      []usageTotal `json:"usage,omitempty"`
 	inflight   int
 }

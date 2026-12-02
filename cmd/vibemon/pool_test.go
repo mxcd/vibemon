@@ -1,0 +1,178 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/mxcd/vibemon/internal/model"
+)
+
+// fakePool stands in for core's engine: accounts and runs in memory, the operations recorded. It
+// holds no credential; a credential "bad" is refused as a dead one would be.
+type fakePool struct {
+	mutex      sync.Mutex
+	accounts   []model.PoolAccount
+	runs       []model.PoolRun
+	order      map[string][]string
+	refreshes  int
+	onChange   func()
+	chartsAsOf time.Time
+}
+
+func newFakePool(now time.Time) *fakePool {
+	reset := now.Add(3 * time.Hour)
+	weekly := now.Add(4 * 24 * time.Hour)
+	usage := func(session, week float64) *model.Usage {
+		return &model.Usage{Session: model.Gauge{Label: "Session", Percent: session, Severity: "normal", ResetsAt: &reset},
+			Weekly: model.Gauge{Label: "Weekly", Percent: week, Severity: "normal", ResetsAt: &weekly}, FetchedAt: now}
+	}
+	return &fakePool{
+		accounts: []model.PoolAccount{
+			{Key: "11111111-1111-4111-8111-111111111111", Kind: model.KindClaude, Email: "team@example.com", Plan: "Max 20x",
+				HasLogin: true, Rank: 1, Usage: usage(42, 61), LiveRuns: 1},
+			{Key: "codex:ops@example.com", Kind: model.KindCodex, Email: "ops@example.com", Plan: "Pro", HasLogin: true, Rank: 1,
+				Usage: usage(12, 30)},
+		},
+		runs: []model.PoolRun{{ID: "0d4f6c1e-8a53-4c0b-9a57-5f1d2a7be001", Account: "11111111-1111-4111-8111-111111111111",
+			FirstAt: now.Add(-time.Hour), LastAt: now.Add(-time.Minute), InFlight: 1, Live: true,
+			Usage: []model.RunUsage{{Model: "claude-opus-5-5", Billing: "list", Tokens: map[string]int64{"input": 1200, "output": 800},
+				CostMicroUSD: map[string]int64{"input": 18000, "output": 60000}}}}},
+		order:      map[string][]string{model.KindClaude: {"auto"}},
+		chartsAsOf: now,
+	}
+}
+
+func (p *fakePool) changed() {
+	if p.onChange != nil {
+		p.onChange()
+	}
+}
+
+func (p *fakePool) Accounts() []model.PoolAccount {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	return slices.Clone(p.accounts)
+}
+
+func (p *fakePool) Runs() []model.PoolRun {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	return slices.Clone(p.runs)
+}
+
+func (p *fakePool) Charts(rangeID string, gauges []string) []model.ChartRow {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	var rows []model.ChartRow
+	for _, account := range p.accounts {
+		if account.Usage == nil {
+			continue
+		}
+		warn, critical := 34.8, 17.4
+		rows = append(rows, model.ChartRow{AccountKey: account.Key, Email: account.Email, Kind: account.Kind, Charts: []model.Chart{{
+			ID: "chart-" + account.Key + "-session", Title: "5h window", Percent: account.Usage.Session.Percent,
+			Lines: []string{"28,86 100,70 200,60 312,51"}, EndX: 312, EndY: 51, Ticks: []model.ChartTick{{X: 100, Label: "12:00"}, {X: 250, Label: "18:00"}},
+			Schedule: &model.ChartSegment{X1: 200, Y1: 86, X2: 312, Y2: 6}, Pace: "1.2", PaceWord: "behind",
+			Since: p.chartsAsOf.Add(-24 * time.Hour).UnixMilli(), AsOf: p.chartsAsOf.UnixMilli(), WarnY: &warn, CriticalY: &critical,
+		}}})
+	}
+	return rows
+}
+
+func (p *fakePool) Refresh() {
+	p.mutex.Lock()
+	p.refreshes++
+	p.mutex.Unlock()
+}
+
+func (p *fakePool) add(account model.PoolAccount) (string, error) {
+	p.mutex.Lock()
+	defer p.changed()
+	defer p.mutex.Unlock()
+	for i, held := range p.accounts {
+		if held.Key == account.Key {
+			p.accounts[i] = account
+			return account.Key, nil
+		}
+	}
+	p.accounts = append(p.accounts, account)
+	return account.Key, nil
+}
+
+func (p *fakePool) AddClaudeLogin(raw []byte) (string, error) {
+	if strings.Contains(string(raw), "bad") {
+		return "", errors.New("the login was refused: log in again")
+	}
+	key := fmt.Sprintf("22222222-2222-4222-8222-%012d", len(raw))
+	return p.add(model.PoolAccount{Key: key, Kind: model.KindClaude, Email: "login@example.com", HasLogin: true})
+}
+
+func (p *fakePool) AddClaudeToken(email, token string) (string, error) {
+	if !strings.Contains(email, "@") || token == "bad" {
+		return "", errors.New("an email and a setup-token are needed")
+	}
+	return p.add(model.PoolAccount{Key: "33333333-3333-4333-8333-" + fmt.Sprintf("%012d", len(email)), Kind: model.KindClaude,
+		Email: email, HasToken: true})
+}
+
+func (p *fakePool) AddAPIKey(kind, name, key string, budget float64) (string, error) {
+	vaultKey := "key:" + name
+	if kind == model.KindCodex {
+		vaultKey = "codex:key:" + name
+	}
+	return p.add(model.PoolAccount{Key: vaultKey, Kind: kind, Email: name, APIKey: true})
+}
+
+func (p *fakePool) AddCodexLogin(raw []byte, email string) (string, error) {
+	if email == "" {
+		email = "codex@example.com"
+	}
+	return p.add(model.PoolAccount{Key: "codex:" + email, Kind: model.KindCodex, Email: email, HasLogin: true})
+}
+
+func (p *fakePool) Remove(key string) error {
+	p.mutex.Lock()
+	defer p.changed()
+	defer p.mutex.Unlock()
+	for i, account := range p.accounts {
+		if account.Key == key {
+			p.accounts = slices.Delete(p.accounts, i, i+1)
+			return nil
+		}
+	}
+	return errors.New("no such account")
+}
+
+func (p *fakePool) Order(kind string) []string {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	return slices.Clone(p.order[kind])
+}
+
+func (p *fakePool) SetOrder(kind string, keys []string) error {
+	p.mutex.Lock()
+	defer p.changed()
+	defer p.mutex.Unlock()
+	if kind == model.KindCodex && slices.Contains(keys, "auto") {
+		return errors.New("auto is for Claude accounts")
+	}
+	p.order[kind] = slices.Clone(keys)
+	return nil
+}
+
+func (p *fakePool) SetReserve(key string, percent float64) error {
+	p.mutex.Lock()
+	defer p.changed()
+	defer p.mutex.Unlock()
+	for i := range p.accounts {
+		if p.accounts[i].Key == key {
+			p.accounts[i].Reserve = percent
+			return nil
+		}
+	}
+	return errors.New("no such account")
+}

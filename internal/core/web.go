@@ -448,7 +448,24 @@ var webClients = struct {
 	m map[chan struct{}]struct{}
 }{m: map[chan struct{}]struct{}{}}
 
+// changeHooks are told of every wake: the app's live reads (OnChange).
+var changeHooks struct {
+	sync.Mutex
+	list []func()
+}
+
+// tellChangeHooks tells the hooks something the views show changed.
+func tellChangeHooks() {
+	changeHooks.Lock()
+	hooks := changeHooks.list
+	changeHooks.Unlock()
+	for _, hook := range hooks {
+		hook()
+	}
+}
+
 func webWake() {
+	tellChangeHooks()
 	webClients.Lock()
 	defer webClients.Unlock()
 	for ch := range webClients.m {

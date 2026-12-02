@@ -1,0 +1,375 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"slices"
+	"strings"
+
+	"github.com/mxcd/vibemon/internal/model"
+)
+
+// The surface of vibemon serve that cmd/vibemon wires the dashboard and API to (plan D1): opening
+// and running the server, the pool as the dashboard shows it, and the account operations the CLI
+// verbs do, run through the same functions so the credential rules hold unchanged. Nothing here
+// returns a credential.
+
+// ServeOptions says where serve's configuration is: --config, else VIBEMON_CONFIG, else
+// $VIBEMON_STATE/server.json.
+type ServeOptions struct {
+	ConfigPath string
+}
+
+// Serve is an opened vibemon serve: its configuration read, serve.lock held, both listeners bound,
+// its runs loaded.
+type Serve struct {
+	server        *server
+	public, ops   net.Listener
+	release       func()
+	PublicAddress string
+	OpsAddress    string
+}
+
+// OpenServe opens serve as cmdServe did: one server per state directory.
+func OpenServe(options *ServeOptions) (*Serve, error) {
+	if options == nil {
+		options = &ServeOptions{}
+	}
+	cfg, err := loadServerConfig(serverConfigPath(options.ConfigPath))
+	if err != nil {
+		return nil, err
+	}
+	release, err := serveLock()
+	if err != nil {
+		return nil, err
+	}
+	public, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	ops, err := net.Listen("tcp", cfg.Ops)
+	if err != nil {
+		public.Close()
+		release()
+		return nil, err
+	}
+	s := newServer(cfg)
+	if err := s.loadRuns(); err != nil {
+		public.Close()
+		ops.Close()
+		release()
+		return nil, err
+	}
+	s.mon = newServerMonitor()
+	s.mon.logNotices()
+	return &Serve{server: s, public: public, ops: ops, release: release,
+		PublicAddress: public.Addr().String(), OpsAddress: ops.Addr().String()}, nil
+}
+
+// MountApp serves the dashboard and its API on the public listener: every path but the harnesses'
+// (/v1/, /backend-api/, /api/hello) goes to app (plan D10).
+func (s *Serve) MountApp(app http.Handler) { s.server.app = app }
+
+// AddMetrics appends more metrics to the ops listener's /metrics, after serve's own.
+func (s *Serve) AddMetrics(write func(io.Writer) error) { s.server.moreMetrics = write }
+
+// Run starts the poll, the loopback dashboard (unless VIBEMON_WEB is off) and holo's exchange, and
+// serves until ctx ends (the first SIGTERM), then drains until the streams finish, drainSeconds pass
+// or cut ends (a second signal), as cmdServe did.
+func (s *Serve) Run(ctx, cut context.Context) error {
+	defer s.release()
+	go s.server.mon.loop()
+	if os.Getenv("VIBEMON_WEB") != "off" {
+		go s.server.mon.serveWeb()
+	}
+	log.Printf("vibemon serve %s: public listener %s, ops %s, %d endpoint(s)", version, s.PublicAddress, s.OpsAddress, len(s.server.cfg.Endpoints))
+	go s.server.holoLoops(ctx)
+	err := s.server.run(ctx, cut, s.public, s.ops)
+	log.Printf("vibemon serve: stopped")
+	return err
+}
+
+// Close gives up an opened serve that never ran.
+func (s *Serve) Close() {
+	s.public.Close()
+	s.ops.Close()
+	s.release()
+}
+
+// OnChange calls hook after anything the dashboard shows changed: a poll's result, a run starting
+// or ending a request. It must return at once.
+func OnChange(hook func()) {
+	changeHooks.Lock()
+	defer changeHooks.Unlock()
+	changeHooks.list = append(changeHooks.list, hook)
+}
+
+// Accounts is every account as the last poll published it, by kind and email: no vault read, so the
+// dashboard's live reads cost no keychain or file access.
+func (s *Serve) Accounts() []model.PoolAccount {
+	state := s.server.mon.shown()
+	now := s.server.now()
+	s.server.mu.Lock()
+	live := s.server.liveCountsLocked("", now)
+	s.server.mu.Unlock()
+	accounts := make([]model.PoolAccount, 0, len(state.Accounts))
+	for _, a := range state.Accounts {
+		accounts = append(accounts, model.PoolAccount{Key: a.UUID, Kind: a.Kind, Email: a.Email, Label: a.Label, Plan: a.Plan,
+			Organization: a.OrgName, APIKey: a.APIKey, HasLogin: a.HasLogin, HasToken: a.HasToken, NeedsReauth: a.NeedsReauth,
+			Error: a.Error, BenchedUntil: a.BenchedUntil, BenchReason: a.BenchReason, Reserve: a.Reserve, Rank: a.Rank,
+			Usage: modelUsage(a.Usage), LiveRuns: live[a.UUID]})
+	}
+	slices.SortStableFunc(accounts, func(a, b model.PoolAccount) int {
+		if a.Kind != b.Kind {
+			return strings.Compare(a.Kind, b.Kind)
+		}
+		return strings.Compare(strings.ToLower(a.Email), strings.ToLower(b.Email))
+	})
+	return accounts
+}
+
+// Runs is every run serve knows, the latest first.
+func (s *Serve) Runs() []model.PoolRun {
+	now := s.server.now()
+	s.server.mu.Lock()
+	defer s.server.mu.Unlock()
+	runs := make([]model.PoolRun, 0, len(s.server.runs))
+	for id, r := range s.server.runs {
+		run := model.PoolRun{ID: id, Account: r.Account, EndpointID: r.EndpointID, UserID: r.UserID, APIKeyID: r.APIKeyID,
+			FirstAt: r.FirstAt, LastAt: r.LastAt, InFlight: r.inflight, Live: s.server.liveLocked(id, r, now)}
+		for _, u := range r.Usage {
+			c := u.clone()
+			run.Usage = append(run.Usage, model.RunUsage{Model: c.Model, Billing: c.Billing, Unpriced: c.Unpriced, Tokens: c.Tokens, CostMicroUSD: c.CostMicroUSD})
+		}
+		runs = append(runs, run)
+	}
+	slices.SortFunc(runs, func(a, b model.PoolRun) int { return b.LastAt.Compare(a.LastAt) })
+	return runs
+}
+
+// Refresh polls every account now, in the background.
+func (s *Serve) Refresh() { go s.server.mon.poll(true) }
+
+// AddClaudeLogin stores the login of a .credentials.json, as capture --stdin does.
+func (s *Serve) AddClaudeLogin(raw []byte) (string, error) {
+	a, err := captureFrom(raw)
+	if err != nil {
+		return "", err
+	}
+	s.changedVault()
+	return a.UUID, nil
+}
+
+// AddClaudeToken stores a claude setup-token for the email, as add-token does.
+func (s *Serve) AddClaudeToken(email, token string) (string, error) {
+	unlock := lockVault()
+	defer unlock()
+	v, err := loadVault()
+	if err != nil {
+		return "", err
+	}
+	a, err := addHeadlessToken(v, email, strings.TrimSpace(token))
+	if err != nil {
+		return "", err
+	}
+	s.changedVault()
+	return a.UUID, nil
+}
+
+// AddAPIKey stores an API key as an account of its own, as add-key does; a negative budget keeps the
+// stored one.
+func (s *Serve) AddAPIKey(kind, name, key string, budget float64) (string, error) {
+	if kind != kindClaude && kind != kindCodex {
+		return "", fmt.Errorf("unknown kind %q: claude or codex", kind)
+	}
+	unlock := lockVault()
+	defer unlock()
+	v, err := loadVault()
+	if err != nil {
+		return "", err
+	}
+	a, err := addKey(v, kind, name, key, budget)
+	if err != nil {
+		return "", err
+	}
+	s.changedVault()
+	return a.UUID, nil
+}
+
+// AddCodexLogin stores the ChatGPT login of an auth.json, as codex add --auth-stdin does; email, when
+// set, must be the login's.
+func (s *Serve) AddCodexLogin(raw []byte, email string) (string, error) {
+	home, err := adoptCodexAuth(raw, email)
+	if err != nil {
+		return "", err
+	}
+	s.changedVault()
+	return codexKey(codexEmailOfHome(home)), nil
+}
+
+// Remove forgets the account, as remove does; a Codex home stays on disk.
+func (s *Serve) Remove(key string) error {
+	unlock := lockVault()
+	defer unlock()
+	v, err := loadVault()
+	if err != nil {
+		return err
+	}
+	if v[key] == nil {
+		return ErrNoAccount
+	}
+	if err := forget(v, key); err != nil {
+		return err
+	}
+	s.changedVault()
+	return nil
+}
+
+// ErrNoAccount: the vault holds no account of that key.
+var ErrNoAccount = errors.New("no such account")
+
+// Order is the kind's order list as stored: vault keys and the auto slot.
+func (s *Serve) Order(kind string) []string {
+	p := loadPrefs()
+	if kind == kindCodex {
+		return slices.Clone(p.CodexOrder)
+	}
+	return slices.Clone(p.Order)
+}
+
+// SetOrder stores the kind's order, as order does: every entry an account of the kind or, for
+// Claude, the auto slot, none twice.
+func (s *Serve) SetOrder(kind string, keys []string) error {
+	if kind != kindClaude && kind != kindCodex {
+		return fmt.Errorf("unknown kind %q: claude or codex", kind)
+	}
+	v, err := loadVault()
+	if err != nil {
+		return err
+	}
+	for i, key := range keys {
+		switch {
+		case key == autoSlot && kind == kindCodex:
+			return errors.New("auto is for Claude accounts: name every ChatGPT account and key")
+		case key != autoSlot && (v[key] == nil || v[key].kind() != kind):
+			return fmt.Errorf("%q is no %s account", key, kind)
+		case slices.Contains(keys[:i], key):
+			return fmt.Errorf("%q is named twice", key)
+		}
+	}
+	err = updatePrefs(func(p *prefs) error {
+		if kind == kindCodex {
+			p.CodexOrder = slices.Clone(keys)
+		} else {
+			p.Order = slices.Clone(keys)
+		}
+		return nil
+	})
+	if err == nil {
+		s.changedVault()
+	}
+	return err
+}
+
+// SetReserve keeps percent of every window of the account back from the pool, as reserve does; 0
+// removes it.
+func (s *Serve) SetReserve(key string, percent float64) error {
+	v, err := loadVault()
+	if err != nil {
+		return err
+	}
+	if v[key] == nil {
+		return ErrNoAccount
+	}
+	err = updatePrefs(func(p *prefs) error { return p.setReserve(v, key, percent) })
+	if err == nil {
+		s.changedVault()
+	}
+	return err
+}
+
+// changedVault drops the cached rankings and polls, so the dashboard shows the change.
+func (s *Serve) changedVault() {
+	s.server.dropRankings()
+	s.Refresh()
+}
+
+// codexEmailOfHome is the email a Codex home is named after.
+func codexEmailOfHome(home string) string {
+	parts := strings.Split(strings.TrimRight(home, string(os.PathSeparator)), string(os.PathSeparator))
+	return parts[len(parts)-1]
+}
+
+// Charts is the rundown of every account over the range (model.ChartRanges; another reads as the
+// default) for the gauges (session, weekly, model), drawn as the loopback dashboard draws it.
+func (s *Serve) Charts(rangeID string, gauges []string) []model.ChartRow {
+	state := s.server.mon.shown()
+	keyOf := map[string]string{}
+	for _, a := range state.Accounts {
+		keyOf[a.Kind+"/"+strings.ToLower(a.Email)] = a.UUID
+	}
+	rows := cachedCharts(state, known(chartGauges, gauges), rangeOf(rangeID), s.server.now(), true)
+	out := make([]model.ChartRow, 0, len(rows))
+	for _, row := range rows {
+		converted := model.ChartRow{AccountKey: keyOf[row.Kind+"/"+strings.ToLower(row.Email)], Email: row.Email, Kind: row.Kind}
+		for _, c := range row.Charts {
+			converted.Charts = append(converted.Charts, modelChart(c))
+		}
+		out = append(out, converted)
+	}
+	return out
+}
+
+func modelChart(c chart) model.Chart {
+	converted := model.Chart{ID: c.ID, Title: c.Title, Class: c.Class, Percent: c.Percent,
+		Lines: slices.Clone(c.Lines), EndX: c.EndX, EndY: c.EndY, Reserve: c.Reserve, KeepY: c.KeepY,
+		KeepLabelY: c.KeepLabelY, Stop: c.Stop, StopY: c.StopY, StopLabelY: c.StopLabelY, Pace: c.Pace.Text,
+		PaceWord: c.Pace.Word, Since: c.Since, AsOf: c.AsOf}
+	if c.Reserve > 0 {
+		converted.KeptHeight = c.KeptHeight()
+	}
+	for _, t := range c.Ticks {
+		converted.Ticks = append(converted.Ticks, model.ChartTick{X: t.X, Label: t.Label})
+	}
+	if c.Schedule != nil {
+		converted.Schedule = &model.ChartSegment{X1: c.Schedule.X1, Y1: c.Schedule.Y1, X2: c.Schedule.X2, Y2: c.Schedule.Y2}
+	}
+	if c.Below(80) {
+		y := yOf(80)
+		converted.WarnY = &y
+	}
+	if c.Below(95) {
+		y := yOf(95)
+		converted.CriticalY = &y
+	}
+	return converted
+}
+
+func modelUsage(u *Usage) *model.Usage {
+	if u == nil {
+		return nil
+	}
+	converted := &model.Usage{Session: modelGauge(u.Session), Weekly: modelGauge(u.Weekly), FetchedAt: u.FetchedAt}
+	if u.Scoped != nil {
+		scoped := modelGauge(*u.Scoped)
+		converted.Scoped = &scoped
+	}
+	for _, g := range u.Extra {
+		converted.Extra = append(converted.Extra, modelGauge(g))
+	}
+	return converted
+}
+
+func modelGauge(g Gauge) model.Gauge {
+	return model.Gauge{Label: g.Label, Percent: g.Percent, Severity: g.Severity, ResetsAt: g.ResetsAt, WindowSeconds: g.WindowSeconds}
+}
+
+// StateDir is vibemon's state directory: VIBEMON_STATE, else the platform's config directory.
+func StateDir() string { return stateDir() }

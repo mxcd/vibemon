@@ -30,9 +30,13 @@ func (d *Database) Begin(ctx context.Context, details livewire.TransactionDetail
 }
 
 func (d *Database) begin(ctx context.Context, readOnly bool) (*Transaction, error) {
+	if readOnly && d.dialect == SQLite {
+		// No BEGIN: every SQLite transaction is IMMEDIATE (the write lock), and a read must not wait
+		// behind a write. Its statements run on their own, each a consistent snapshot under WAL.
+		return &Transaction{database: d, executor: d.db, touched: map[string]struct{}{}}, nil
+	}
 	var options *sql.TxOptions
-	if readOnly && d.dialect == Postgres {
-		// SQLite's one connection serializes every unit anyway, and its driver refuses the options.
+	if readOnly {
 		options = &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
 	}
 	tx, err := d.db.BeginTx(ctx, options)
@@ -44,8 +48,10 @@ func (d *Database) begin(ctx context.Context, readOnly bool) (*Transaction, erro
 
 // Commit commits and then publishes the touched tables.
 func (t *Transaction) Commit(context.Context) error {
-	if err := t.tx.Commit(); err != nil {
-		return err
+	if t.tx != nil {
+		if err := t.tx.Commit(); err != nil {
+			return err
+		}
 	}
 	t.mutex.Lock()
 	tables := slices.Sorted(maps.Keys(t.touched))
@@ -56,6 +62,9 @@ func (t *Transaction) Commit(context.Context) error {
 
 // Rollback rolls back; a transaction that already ended is no error.
 func (t *Transaction) Rollback(context.Context) error {
+	if t.tx == nil {
+		return nil
+	}
 	if err := t.tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
 		return err
 	}

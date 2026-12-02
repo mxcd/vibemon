@@ -1,0 +1,260 @@
+// Package api holds the wire types of vibemon serve's API: what the livewire declarations read and
+// answer, and what the generated TypeScript client of the dashboard is typed after (ARC-004).
+package api
+
+import "time"
+
+// MeItem is the signed-in user, or the user of the API key.
+type MeItem struct {
+	ID       string   `json:"id"`
+	Email    string   `json:"email"`
+	Name     string   `json:"name"`
+	Role     string   `json:"role" enum:"admin,user"`
+	Admin    bool     `json:"admin"`
+	APIKeyID string   `json:"apiKeyId,omitempty"`
+	Scopes   []string `json:"scopes"`
+}
+
+// GaugeItem is one limit window.
+type GaugeItem struct {
+	Label         string     `json:"label"`
+	Percent       float64    `json:"percent"`
+	Severity      string     `json:"severity"`
+	ResetsAt      *time.Time `json:"resetsAt,omitempty"`
+	WindowSeconds int64      `json:"windowSeconds,omitempty"`
+}
+
+// UsageItem is an account's windows as the last poll saw them.
+type UsageItem struct {
+	Session   GaugeItem   `json:"session"`
+	Weekly    GaugeItem   `json:"weekly"`
+	Scoped    *GaugeItem  `json:"scoped,omitempty"`
+	Extra     []GaugeItem `json:"extra,omitempty"`
+	FetchedAt time.Time   `json:"fetchedAt"`
+}
+
+// AccountItem is an account of the pool; never a credential.
+type AccountItem struct {
+	ID           string     `json:"id"`
+	Kind         string     `json:"kind" enum:"claude,codex"`
+	Email        string     `json:"email"`
+	Label        string     `json:"label,omitempty"`
+	Plan         string     `json:"plan,omitempty"`
+	Organization string     `json:"organization,omitempty"`
+	APIKey       bool       `json:"apiKey"`
+	HasLogin     bool       `json:"hasLogin"`
+	HasToken     bool       `json:"hasToken"`
+	NeedsReauth  bool       `json:"needsReauth"`
+	Error        string     `json:"error,omitempty"`
+	BenchedUntil *time.Time `json:"benchedUntil,omitempty"`
+	BenchReason  string     `json:"benchReason,omitempty"`
+	Reserve      float64    `json:"reserve"`
+	Rank         int        `json:"rank"`
+	Usage        *UsageItem `json:"usage,omitempty"`
+	LiveRuns     int        `json:"liveRuns"`
+	OwnerID      string     `json:"ownerId,omitempty"`
+	SharedWith   []string   `json:"sharedWith"`
+}
+
+// RunUsageItem is a run's tokens and cost of one model.
+type RunUsageItem struct {
+	Model        string           `json:"model"`
+	Billing      string           `json:"billing"`
+	Unpriced     bool             `json:"unpriced"`
+	Tokens       map[string]int64 `json:"tokens"`
+	CostMicroUSD map[string]int64 `json:"costMicroUsd"`
+}
+
+// RunItem is a run of serve: a holo worker, or a session of an API key.
+type RunItem struct {
+	ID         string         `json:"id"`
+	Account    string         `json:"account"`
+	EndpointID string         `json:"endpointId,omitempty"`
+	UserID     string         `json:"userId,omitempty"`
+	APIKeyID   string         `json:"apiKeyId,omitempty"`
+	FirstAt    time.Time      `json:"firstAt"`
+	LastAt     time.Time      `json:"lastAt"`
+	InFlight   int            `json:"inFlight"`
+	Live       bool           `json:"live"`
+	Usage      []RunUsageItem `json:"usage"`
+}
+
+// OverviewItem is the dashboard's main view.
+type OverviewItem struct {
+	Accounts   []AccountItem `json:"accounts"`
+	Runs       []RunItem     `json:"runs"`
+	Order      []string      `json:"order"`
+	CodexOrder []string      `json:"codexOrder"`
+}
+
+// RundownParameters choose the range and the windows of the charts.
+type RundownParameters struct {
+	Range  string   `query:"range" enum:"1h,6h,12h,24h,3d,7d,14d"`
+	Gauges []string `query:"gauges"`
+}
+
+// ChartTickItem is a label on a chart's x axis.
+type ChartTickItem struct {
+	X     float64 `json:"x"`
+	Label string  `json:"label"`
+}
+
+// ChartSegmentItem is a straight line in a chart's coordinates.
+type ChartSegmentItem struct {
+	X1 float64 `json:"x1"`
+	Y1 float64 `json:"y1"`
+	X2 float64 `json:"x2"`
+	Y2 float64 `json:"y2"`
+}
+
+// ChartItem is one window over the range, in the coordinates of viewBox 0 0 320 106.
+type ChartItem struct {
+	ID         string            `json:"id"`
+	Title      string            `json:"title"`
+	Class      string            `json:"class"`
+	Percent    float64           `json:"percent"`
+	Lines      []string          `json:"lines"`
+	EndX       float64           `json:"endX"`
+	EndY       float64           `json:"endY"`
+	Ticks      []ChartTickItem   `json:"ticks"`
+	Reserve    float64           `json:"reserve"`
+	KeepY      float64           `json:"keepY"`
+	KeepLabelY float64           `json:"keepLabelY"`
+	KeptHeight float64           `json:"keptHeight"`
+	Stop       float64           `json:"stop"`
+	StopY      float64           `json:"stopY"`
+	StopLabelY float64           `json:"stopLabelY"`
+	Schedule   *ChartSegmentItem `json:"schedule,omitempty"`
+	Pace       string            `json:"pace"`
+	PaceWord   string            `json:"paceWord"`
+	Since      int64             `json:"since"`
+	AsOf       int64             `json:"asOf"`
+	WarnY      *float64          `json:"warnY,omitempty"`
+	CriticalY  *float64          `json:"criticalY,omitempty"`
+}
+
+// ChartRowItem is one account's charts.
+type ChartRowItem struct {
+	AccountID string      `json:"accountId"`
+	Email     string      `json:"email"`
+	Kind      string      `json:"kind"`
+	Charts    []ChartItem `json:"charts"`
+}
+
+// RundownItem is the charts of the accounts the user may use.
+type RundownItem struct {
+	Range  string         `json:"range"`
+	Ranges []string       `json:"ranges"`
+	Rows   []ChartRowItem `json:"rows"`
+}
+
+// UserItem is a user as the user list and the share picker show them.
+type UserItem struct {
+	ID          string     `json:"id"`
+	Email       string     `json:"email"`
+	Name        string     `json:"name"`
+	Role        string     `json:"role" enum:"admin,user"`
+	Active      bool       `json:"active"`
+	CreatedAt   time.Time  `json:"createdAt"`
+	LastLoginAt *time.Time `json:"lastLoginAt,omitempty"`
+}
+
+// KeyItem is an API key, never its secret.
+type KeyItem struct {
+	ID         string     `json:"id"`
+	Name       string     `json:"name"`
+	Scopes     []string   `json:"scopes"`
+	CreatedAt  time.Time  `json:"createdAt"`
+	ExpiresAt  *time.Time `json:"expiresAt,omitempty"`
+	LastUsedAt *time.Time `json:"lastUsedAt,omitempty"`
+	RevokedAt  *time.Time `json:"revokedAt,omitempty"`
+}
+
+// CreatedKeyItem is a new key with its text, shown once.
+type CreatedKeyItem struct {
+	KeyItem
+	Key string `json:"key"`
+}
+
+// AuditItem is one entry of the audit log.
+type AuditItem struct {
+	ID         string    `json:"id"`
+	At         time.Time `json:"at"`
+	UserID     string    `json:"userId,omitempty"`
+	Actor      string    `json:"actor"`
+	RealActor  string    `json:"realActor"`
+	Action     string    `json:"action"`
+	Parameters string    `json:"parameters"`
+	Status     int       `json:"status"`
+	DurationMs int64     `json:"durationMs"`
+}
+
+// AccountParameters name one account.
+type AccountParameters struct {
+	ID string `path:"id"`
+}
+
+// ShareParameters name one share of an account.
+type ShareParameters struct {
+	ID     string `path:"id"`
+	UserID string `path:"userId"`
+}
+
+// KindParameters name an account kind.
+type KindParameters struct {
+	Kind string `path:"kind" enum:"claude,codex"`
+}
+
+// UserParameters name one user.
+type UserParameters struct {
+	ID string `path:"id"`
+}
+
+// KeyParameters name one API key.
+type KeyParameters struct {
+	ID string `path:"id"`
+}
+
+// AddAccountRequest adds an account: a Claude login (Claude Code's .credentials.json) or setup-token
+// (with its email), a ChatGPT login (codex's auth.json, optionally the email it must be), or an API
+// key of either kind (with its name and a monthly budget in US dollars, 0 for none).
+type AddAccountRequest struct {
+	Kind       string  `json:"kind" validate:"required,oneof=claude codex"`
+	Method     string  `json:"method" validate:"required,oneof=login token key"`
+	Credential string  `json:"credential" validate:"required,max=65536"`
+	Email      string  `json:"email,omitempty" validate:"omitempty,max=254"`
+	Name       string  `json:"name,omitempty" validate:"omitempty,max=64"`
+	BudgetUSD  float64 `json:"budgetUsd,omitempty" validate:"gte=0"`
+}
+
+// ReserveRequest keeps a percent of every window of an account out of the pool; 0 removes it.
+type ReserveRequest struct {
+	Percent float64 `json:"percent" validate:"gte=0,lte=100"`
+}
+
+// ShareRequest shares an account with a user.
+type ShareRequest struct {
+	UserID string `json:"userId" validate:"required,uuid"`
+}
+
+// OrderRequest is a kind's order: account ids and, for Claude, auto.
+type OrderRequest struct {
+	Keys []string `json:"keys" validate:"max=200"`
+}
+
+// CreateKeyRequest issues an API key of the caller.
+type CreateKeyRequest struct {
+	Name      string     `json:"name" validate:"required,max=100"`
+	Scopes    []string   `json:"scopes" validate:"required,min=1,dive,oneof=read write inference"`
+	ExpiresAt *time.Time `json:"expiresAt,omitempty"`
+}
+
+// RoleRequest sets a user's role.
+type RoleRequest struct {
+	Role string `json:"role" validate:"required,oneof=admin user"`
+}
+
+// ActiveRequest signs a user in or out for good.
+type ActiveRequest struct {
+	Active bool `json:"active"`
+}

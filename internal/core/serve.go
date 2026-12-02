@@ -4,14 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -280,6 +279,11 @@ type server struct {
 	inflightOf     map[string]*atomic.Int64 // by harness, for the gauge; fixed keys, so read without a lock
 	isolate        map[string]bool          // workers whose batch holo answered 400: sent alone next pass
 	holoOutcome    map[string]string        // by call and endpointId: the last outcome logged
+	// app serves every path of the public listener the harnesses do not use: the dashboard and its
+	// API (plan D10); nil without one.
+	app http.Handler
+	// moreMetrics writes the app's metrics after serve's own on /metrics; nil without.
+	moreMetrics func(io.Writer) error
 }
 
 type runTokenKey struct{}
@@ -318,8 +322,17 @@ func (w *statusWriter) WriteHeader(code int) {
 
 func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
+// harnessPath: the paths the harnesses send to; every other one is the app's when there is an app.
+func harnessPath(escapedPath string) bool {
+	return strings.HasPrefix(escapedPath, "/v1/") || strings.HasPrefix(escapedPath, "/backend-api/") || escapedPath == "/api/hello"
+}
+
 func (s *server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	path := r.URL.EscapedPath()
+	if s.app != nil && !harnessPath(path) {
+		s.app.ServeHTTP(rw, r)
+		return
+	}
 	harness := harnessOf(path)
 	w := &statusWriter{ResponseWriter: rw, status: http.StatusOK}
 	defer func() {
@@ -387,6 +400,7 @@ func (s *server) enter(tok runToken) bool {
 	}
 	r.inflight++
 	r.LastAt, s.dirty = now, true
+	defer tellChangeHooks()
 	return true
 }
 
@@ -396,6 +410,7 @@ func (s *server) leave(worker string) {
 	if r := s.runs[worker]; r != nil {
 		r.inflight--
 	}
+	tellChangeHooks()
 }
 
 // logPath is a request's path for a log line: escaped, because Go decodes %0A into a newline in
@@ -453,6 +468,11 @@ func (s *server) opsHandler() http.Handler {
 		defer s.scrapeMu.Unlock()
 		s.collectGauges()
 		s.metrics.ServeHTTP(w, r)
+		if s.moreMetrics != nil {
+			if err := s.moreMetrics(w); err != nil {
+				log.Printf("vibemon serve: the app's metrics: %v", err)
+			}
+		}
 	})
 	// Ready when the configuration loaded (it did, or there would be no server) and the vault reads.
 	// No usable account does not make it unready: the 503 of admission says more.
@@ -556,61 +576,5 @@ func serveLock() (release func(), err error) {
 	return func() { f.Close() }, nil
 }
 
-func cmdServe(args []string) error {
-	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	config := fs.String("config", "", "server configuration (default: VIBEMON_CONFIG, else $VIBEMON_STATE/server.json)")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if fs.NArg() > 0 {
-		return errors.New("usage: vibemon serve [--config <file>]")
-	}
-	cfg, err := loadServerConfig(serverConfigPath(*config))
-	if err != nil {
-		return err
-	}
-	release, err := serveLock()
-	if err != nil {
-		return err
-	}
-	defer release()
-	public, err := net.Listen("tcp", cfg.Listen)
-	if err != nil {
-		return err
-	}
-	ops, err := net.Listen("tcp", cfg.Ops)
-	if err != nil {
-		public.Close()
-		return err
-	}
-	s := newServer(cfg)
-	if err := s.loadRuns(); err != nil {
-		return err
-	}
-	s.mon = newServerMonitor()
-	s.mon.logNotices()
-	go s.mon.loop()
-	if os.Getenv("VIBEMON_WEB") != "off" {
-		go s.mon.serveWeb()
-	}
-	log.Printf("vibemon serve %s: public listener %s, ops %s, %d endpoint(s)", version, public.Addr(), ops.Addr(), len(cfg.Endpoints))
-	// The first signal drains, a second cuts the drain short; both end in the same exit order, so a
-	// refresh in flight still stores its token.
-	sigs := make(chan os.Signal, 2)
-	signal.Notify(sigs, syscall.SIGTERM, os.Interrupt)
-	ctx, stop := context.WithCancel(context.Background())
-	cut, cutNow := context.WithCancel(context.Background())
-	defer stop()
-	defer cutNow()
-	go s.holoLoops(ctx)
-	go func() {
-		<-sigs
-		stop()
-		<-sigs
-		log.Printf("vibemon serve: second signal, cutting the drain")
-		cutNow()
-	}()
-	err = s.run(ctx, cut, public, ops)
-	log.Printf("vibemon serve: stopped")
-	return err
-}
+// cmdServe is gone from here: cmd/vibemon bootstraps vibemon serve (OpenServe, Serve.Run) with the
+// dashboard and API around it.

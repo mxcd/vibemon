@@ -71,8 +71,6 @@ func Main() {
 		err = cmdCodexAdd(os.Args[3:])
 	case "add-key":
 		err = cmdAddKey(os.Args[2:])
-	case "serve":
-		err = cmdServe(os.Args[2:])
 	case "run-token":
 		err = cmdRunToken(os.Args[2:])
 	case "order":

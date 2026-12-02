@@ -54,3 +54,10 @@ func open(t testing.TB, options *database.Options) *database.Database {
 	}
 	return db
 }
+
+// PostgresURL is the URL of a PostgreSQL database of the test's own, not migrated: for code that
+// opens and migrates the database itself.
+func PostgresURL(t testing.TB) string {
+	t.Helper()
+	return postgres.Database(t)
+}
