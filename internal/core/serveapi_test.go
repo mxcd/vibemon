@@ -37,12 +37,12 @@ func TestAddClaudeLoginTakesTheCredentialsJSON(t *testing.T) {
 		`"refreshTokenExpiresAt":%d,"scopes":["user:inference","user:profile"],"subscriptionType":"max","rateLimitTier":"default_claude_max_20x"},`+
 		`"mcpOAuth":{"server|abc":{"accessToken":"mcp-secret"}}}`, expires, expires+1)
 	var asked []string
-	key, err := s.AddClaudeLogin([]byte(raw), func(key string, exists bool) error {
+	filing, err := s.AddClaudeLogin([]byte(raw), func(key string, exists bool) error {
 		asked = append(asked, fmt.Sprintf("%s %v", key, exists))
 		return nil
 	})
-	if err != nil || key != "u-srv" || !slices.Equal(asked, []string{"u-srv false"}) {
-		t.Fatalf("filed %q, asked %v: %v", key, asked, err)
+	if err != nil || filing.Key != "u-srv" || !slices.Equal(asked, []string{"u-srv false"}) {
+		t.Fatalf("filed %+v, asked %v: %v", filing, asked, err)
 	}
 	v, _ := loadVault()
 	want := OAuth{AccessToken: "sk-ant-oat01-A", RefreshToken: "sk-ant-ort01-R", ExpiresAt: expires, RefreshTokenExpiresAt: expires + 1,
@@ -64,12 +64,12 @@ func TestAddCodexLoginTakesTheAuthJSON(t *testing.T) {
 	usageByToken(t, map[string]string{"tok-moved": "moved@x.io"})
 	raw := []byte(`{"OPENAI_API_KEY":null,"tokens":{"id_token":"id","access_token":"tok-moved","refresh_token":"rt","account_id":"acct"},"last_refresh":"2026-12-02T10:00:00Z"}`)
 	var asked []string
-	key, err := s.AddCodexLogin(raw, "Moved@x.io", func(key string, exists bool) error {
+	filing, err := s.AddCodexLogin(raw, "Moved@x.io", func(key string, exists bool) error {
 		asked = append(asked, fmt.Sprintf("%s %v", key, exists))
 		return nil
 	})
-	if err != nil || key != "codex:moved@x.io" || !slices.Equal(asked, []string{"codex:moved@x.io false"}) {
-		t.Fatalf("filed %q, asked %v: %v", key, asked, err)
+	if err != nil || filing.Key != "codex:moved@x.io" || !slices.Equal(asked, []string{"codex:moved@x.io false"}) {
+		t.Fatalf("filed %+v, asked %v: %v", filing, asked, err)
 	}
 	if got, _ := os.ReadFile(filepath.Join(homes, "moved@x.io", "auth.json")); string(got) != string(raw) {
 		t.Fatalf("the home holds %s", got)
@@ -157,5 +157,131 @@ func TestRefreshedLater(t *testing.T) {
 		if got := refreshedLater([]byte(c.held), []byte(c.incoming)); got != c.later {
 			t.Errorf("refreshedLater(%s, %s) = %v", c.held, c.incoming, got)
 		}
+	}
+}
+
+// Review round 5, finding 2: the undo of an add puts back what the add replaced, the token-only entry
+// a login absorbed included, and keeps a login the server refreshed since.
+func TestUndoPutsBackOnlyWhatTheAddBrought(t *testing.T) {
+	s := quietServe(t)
+	profileServer(t, "u-srv", "srv@x.io")
+	admit := func(string, bool) error { return nil }
+	tokenOnly := &Account{UUID: "srv@x.io", Email: "srv@x.io", Label: "srv@x.io", HeadlessToken: "sk-ant-oat01-held"}
+	if err := saveVault(Vault{"srv@x.io": tokenOnly}); err != nil {
+		t.Fatal(err)
+	}
+	login := func(access string) []byte {
+		return []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":%q,"refreshToken":"R-%s","expiresAt":%d}}`, access, access, time.Now().Add(6*time.Hour).UnixMilli()))
+	}
+	filing, err := s.AddClaudeLogin(login("A1"), admit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := loadVault(); v["u-srv"] == nil || v["u-srv"].HeadlessToken != "sk-ant-oat01-held" || v["srv@x.io"] != nil {
+		t.Fatalf("the login did not absorb the token: %v", v)
+	}
+	if err := filing.Undo(); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := loadVault(); len(v) != 1 || v["srv@x.io"] == nil || v["srv@x.io"].HeadlessToken != "sk-ant-oat01-held" {
+		t.Fatalf("after the undo the vault holds %v", v)
+	}
+
+	// a login the server refreshed after the add is kept, with what it absorbed
+	filing, err = s.AddClaudeLogin(login("A2"), admit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, _ := loadVault()
+	v["u-srv"].OAuth.AccessToken, v["u-srv"].OAuth.RefreshToken = "A3", "R-A3"
+	if err := saveVault(v); err != nil {
+		t.Fatal(err)
+	}
+	if err := filing.Undo(); !errors.Is(err, errChangedSince) {
+		t.Fatalf("the undo of a refreshed login: %v", err)
+	}
+	if v, _ := loadVault(); v["u-srv"] == nil || v["u-srv"].OAuth.RefreshToken != "R-A3" || v["u-srv"].HeadlessToken != "sk-ant-oat01-held" {
+		t.Fatalf("the refreshed login went: %v", v)
+	}
+
+	// a token written over an account's own goes back to the one before
+	filing, err = s.AddClaudeToken("srv@x.io", "sk-ant-oat01-new", admit)
+	if err != nil || filing.Key != "u-srv" {
+		t.Fatalf("token: %+v %v", filing, err)
+	}
+	if err := filing.Undo(); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := loadVault(); v["u-srv"].HeadlessToken != "sk-ant-oat01-held" {
+		t.Fatalf("the token after the undo: %q", v["u-srv"].HeadlessToken)
+	}
+}
+
+// Review round 5, finding 2: the undo of a ChatGPT login puts back the home's auth.json, or deletes
+// it for a new one, and keeps a login the proxy refreshed since.
+func TestUndoOfAChatGPTLogin(t *testing.T) {
+	s := quietServe(t)
+	homes := codexHomes(t)
+	usageByToken(t, map[string]string{"tok-0": "moved@x.io", "tok-1": "moved@x.io", "tok-2": "moved@x.io"})
+	admit := func(string, bool) error { return nil }
+	login := func(access, refreshed string) []byte {
+		return []byte(`{"tokens":{"access_token":"` + access + `","refresh_token":"rt-` + access + `","account_id":"acct"},"last_refresh":"` + refreshed + `"}`)
+	}
+	path := filepath.Join(homes, "moved@x.io", "auth.json")
+	first := login("tok-0", "2026-12-02T10:00:00Z")
+	filing, err := s.AddCodexLogin(first, "", admit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := filing.Undo(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("the undo of a new login left its auth.json")
+	}
+	if v, _ := loadVault(); v["codex:moved@x.io"] != nil {
+		t.Fatal("the undo of a new login left its vault entry")
+	}
+	if _, err := s.AddCodexLogin(first, "", admit); err != nil {
+		t.Fatal(err)
+	}
+	filing, err = s.AddCodexLogin(login("tok-1", "2026-12-02T11:00:00Z"), "", admit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := filing.Undo(); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != string(first) {
+		t.Fatalf("the home after the undo: %s", got)
+	}
+	if v, _ := loadVault(); v["codex:moved@x.io"] == nil {
+		t.Fatal("the undo dropped the account it found")
+	}
+	filing, err = s.AddCodexLogin(login("tok-1", "2026-12-02T11:00:00Z"), "", admit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refreshed := login("tok-2", "2026-12-02T12:00:00Z") // what the proxy's refresh wrote
+	if err := os.WriteFile(path, refreshed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := filing.Undo(); !errors.Is(err, errChangedSince) {
+		t.Fatalf("the undo of a refreshed login: %v", err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != string(refreshed) {
+		t.Fatalf("the refreshed login went: %s", got)
+	}
+}
+
+// Review round 5, finding 2: the server's path spends no grant: a login inside the refresh window is
+// refused before anything is asked upstream.
+func TestTheServerRefreshesNoLoginItIsSent(t *testing.T) {
+	s := quietServe(t)
+	seen, _ := profileServer(t, "u-srv", "srv@x.io")
+	soon := fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"A1","refreshToken":"R1","expiresAt":%d}}`, time.Now().Add(2*time.Minute).UnixMilli())
+	if _, err := s.AddClaudeLogin([]byte(soon), func(string, bool) error { return nil }); err == nil ||
+		!strings.Contains(err.Error(), "expires within 5 minutes") || len(*seen) != 0 {
+		t.Fatalf("a login inside the refresh window: %v, profile asked %d times", err, len(*seen))
 	}
 }

@@ -21,10 +21,10 @@ type Pool interface {
 	Runs() []model.PoolRun
 	Charts(ctx context.Context, rangeID string, gauges []string) ([]model.ChartRow, error)
 	Refresh()
-	AddClaudeLogin(raw []byte, admit Admit) (string, error)
-	AddClaudeToken(email, token string, admit Admit) (string, error)
-	AddAPIKey(kind, name, key string, budget float64, admit Admit) (string, error)
-	AddCodexLogin(raw []byte, email string, admit Admit) (string, error)
+	AddClaudeLogin(raw []byte, admit Admit) (*model.Filing, error)
+	AddClaudeToken(email, token string, admit Admit) (*model.Filing, error)
+	AddAPIKey(kind, name, key string, budget float64, admit Admit) (*model.Filing, error)
+	AddCodexLogin(raw []byte, email string, admit Admit) (*model.Filing, error)
 	Remove(key string) error
 	Order(kind string) []string
 	SetOrder(kind string, keys []string) error
@@ -235,20 +235,7 @@ func (s *PoolService) AddAccount(ctx context.Context, input AddAccountInput) (*m
 	err = s.unitOfWork.Exclusive(ctx, func(claimContext context.Context) error {
 		admit := func(key string, exists bool) error {
 			if !exists {
-				if err := claimFresh(claimContext, s.accounts, key, who.UserID, s.now()); err != nil {
-					return err
-				}
-				// On SQLite the claim is the mutation's own transaction's: when that does not commit,
-				// the credential filed under the claim goes from the vault too, before another writer
-				// comes in (review round 4, finding 2). On PostgreSQL the claim committed on its own and
-				// claimContext carries no transaction, so nothing is registered. A token-only entry
-				// the login merged is not brought back.
-				s.unitOfWork.OnRollback(claimContext, func() {
-					if err := s.pool.Remove(key); err != nil {
-						log.Printf("vibemon serve: forget %s after its add was rolled back: %v", key, err)
-					}
-				})
-				return nil
+				return claimFresh(claimContext, s.accounts, key, who.UserID, s.now())
 			}
 			if err := writableBy(claimContext, s.accounts, s.users, who, key); err != nil {
 				return err
@@ -256,18 +243,34 @@ func (s *PoolService) AddAccount(ctx context.Context, input AddAccountInput) (*m
 			written = append(written, key)
 			return nil
 		}
+		var filing *model.Filing
 		var err error
 		switch {
 		case input.Kind == model.KindClaude && input.Method == MethodLogin:
-			key, err = s.pool.AddClaudeLogin([]byte(credential), admit)
+			filing, err = s.pool.AddClaudeLogin([]byte(credential), admit)
 		case input.Kind == model.KindClaude && input.Method == MethodToken:
-			key, err = s.pool.AddClaudeToken(input.Email, credential, admit)
+			filing, err = s.pool.AddClaudeToken(input.Email, credential, admit)
 		case input.Kind == model.KindCodex && input.Method == MethodLogin:
-			key, err = s.pool.AddCodexLogin([]byte(credential), input.Email, admit)
+			filing, err = s.pool.AddCodexLogin([]byte(credential), input.Email, admit)
 		case input.Method == MethodKey && (input.Kind == model.KindClaude || input.Kind == model.KindCodex):
-			key, err = s.pool.AddAPIKey(input.Kind, input.Name, credential, input.BudgetUSD, admit)
+			filing, err = s.pool.AddAPIKey(input.Kind, input.Name, credential, input.BudgetUSD, admit)
 		default:
 			err = model.Invalid("unknown kind or method")
+		}
+		if err != nil {
+			return err
+		}
+		key = filing.Key
+		// On SQLite the claim and the drop of leftover rows are the mutation's own transaction's: when
+		// that does not commit, the vault gets back what this add replaced, before another writer comes
+		// in (review rounds 4 and 5, finding 2). On PostgreSQL the claim committed on its own and
+		// claimContext carries no transaction, so nothing is registered.
+		if filing.Undo != nil {
+			s.unitOfWork.OnRollback(claimContext, func() {
+				if err := filing.Undo(); err != nil {
+					log.Printf("vibemon serve: put back what the add of %s replaced, after its rollback: %v", key, err)
+				}
+			})
 		}
 		return err
 	})

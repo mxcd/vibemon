@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -177,93 +178,204 @@ func (s *Serve) Refresh() { go s.server.mon.poll(true) }
 // any other failure as model.Invalid with core's own words: the credential was not one vibemon takes
 // (core's messages never quote a credential).
 
-// checked wraps check so its own refusal can be told apart from core's.
-func checked(check Admit) (Admit, *error) {
-	var own error
-	return func(key string, exists bool) error {
-		if err := check(key, exists); err != nil {
-			own = err
-			return err
-		}
-		return nil
-	}, &own
+// admission wraps a dashboard's check: it tells the check's own refusal from core's, and keeps what
+// the vault held under every key the write reaches, read under vault.lock (which the operation holds
+// while it admits) before anything is written, so that a write whose transaction does not commit can
+// be put back (review round 5, finding 2).
+type admission struct {
+	check  Admit
+	own    error
+	vault  Vault            // the vault as it was before the write
+	keys   []string         // every key the write reaches, the account's and every entry it merges
+	before func(key string) // more to keep when a key is admitted: a ChatGPT login's auth.json
 }
 
-func refusalOf(err error, own *error) error {
-	if err == nil {
-		return nil
+func (a *admission) admit(key string, exists bool) error {
+	if err := a.check(key, exists); err != nil {
+		a.own = err
+		return err
 	}
-	if *own != nil && errors.Is(err, *own) {
+	if a.vault == nil {
+		v, err := loadVault()
+		if err != nil {
+			return err
+		}
+		a.vault = v
+	}
+	if !slices.Contains(a.keys, key) {
+		a.keys = append(a.keys, key)
+		if a.before != nil {
+			a.before(key)
+		}
+	}
+	return nil
+}
+
+// refusal is the check's own refusal as it is, any other failure as model.Invalid with core's words.
+func (a *admission) refusal(err error) error {
+	if a.own != nil && errors.Is(err, a.own) {
 		return err
 	}
 	return model.Invalid(err.Error())
 }
 
-// AddClaudeLogin stores the login of a .credentials.json, as capture --stdin does.
-func (s *Serve) AddClaudeLogin(raw []byte, check Admit) (string, error) {
-	admitted, own := checked(check)
-	a, err := captureFromAs(raw, admitted)
-	if err != nil {
-		return "", refusalOf(err, own)
+// errChangedSince: the vault no longer holds what the write brought; an undo keeps what is there.
+var errChangedSince = errors.New("changed since the add wrote it: kept as it is")
+
+// undo puts back what the admitted write replaced, under vault.lock: only while ours says the vault
+// still holds what the write brought, so a login the server refreshed since (or anything else that
+// changed it) stays. Every key the write reached gets its entry back, or goes when it had none; home,
+// for a ChatGPT login, is compared and put back under the home's refresh lock as well. What the write
+// moved in prefs (an order or reserve of a merged key) stays.
+func (s *Serve) undo(a *admission, ours func(v Vault) bool, home *homeFiling) func() error {
+	return func() error {
+		unlock, err := vaultLock(true)
+		if err != nil {
+			return fmt.Errorf("vault.lock: %w", err)
+		}
+		defer unlock()
+		v, err := loadVault()
+		if err != nil {
+			return err
+		}
+		if !ours(v) {
+			return errChangedSince
+		}
+		if home != nil {
+			if err := home.putBack(); err != nil {
+				return err
+			}
+		}
+		for _, key := range a.keys {
+			if held := a.vault[key]; held != nil {
+				v[key] = held
+			} else {
+				delete(v, key)
+			}
+		}
+		if len(v) == 0 {
+			err = secrets.remove(vaultService)
+		} else {
+			err = saveVault(v)
+		}
+		if err != nil {
+			return err
+		}
+		s.changedVault()
+		return nil
 	}
+}
+
+// homeFiling is a ChatGPT login's auth.json as a write found it (nil: none) and as it wrote it.
+type homeFiling struct {
+	home          string
+	before, after []byte
+}
+
+// putBack restores the home's auth.json under its refresh lock, unless a refresh changed it since.
+func (h *homeFiling) putBack() error {
+	if isOwnCodexHome(h.home) {
+		return fmt.Errorf("%s is the interactive login (~/.codex) and is never written by vibemon", h.home)
+	}
+	release, err := lockFile(filepath.Join(h.home, codexRefreshLock))
+	if err != nil {
+		return err
+	}
+	defer release()
+	path := filepath.Join(h.home, "auth.json")
+	if held, err := os.ReadFile(path); err != nil || !bytes.Equal(held, h.after) {
+		return errChangedSince
+	}
+	if h.before == nil {
+		return os.Remove(path)
+	}
+	return writeFileAtomic(path, h.before, 0o600)
+}
+
+// AddClaudeLogin stores the login of a .credentials.json, as capture --stdin does.
+func (s *Serve) AddClaudeLogin(raw []byte, check Admit) (*model.Filing, error) {
+	admitted := &admission{check: check}
+	a, err := captureFromAs(raw, admitted.admit)
+	if err != nil {
+		return nil, admitted.refusal(err)
+	}
+	sent := a.OAuth // the server's path refreshes nothing: what it filed is what came in
 	s.changedVault()
-	return a.UUID, nil
+	return &model.Filing{Key: a.UUID, Undo: s.undo(admitted, func(v Vault) bool {
+		held := v[a.UUID]
+		return held != nil && held.OAuth.AccessToken == sent.AccessToken && held.OAuth.RefreshToken == sent.RefreshToken
+	}, nil)}, nil
 }
 
 // AddClaudeToken stores a claude setup-token for the email, as add-token does.
-func (s *Serve) AddClaudeToken(email, token string, check Admit) (string, error) {
+func (s *Serve) AddClaudeToken(email, token string, check Admit) (*model.Filing, error) {
 	unlock, err := vaultLock(true)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer unlock()
 	v, err := loadVault()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	admitted, own := checked(check)
-	a, err := addHeadlessTokenAs(v, email, strings.TrimSpace(token), admitted)
+	admitted := &admission{check: check}
+	a, err := addHeadlessTokenAs(v, email, strings.TrimSpace(token), admitted.admit)
 	if err != nil {
-		return "", refusalOf(err, own)
+		return nil, admitted.refusal(err)
 	}
+	sent := a.HeadlessToken
 	s.changedVault()
-	return a.UUID, nil
+	return &model.Filing{Key: a.UUID, Undo: s.undo(admitted, func(v Vault) bool {
+		return v[a.UUID] != nil && v[a.UUID].HeadlessToken == sent
+	}, nil)}, nil
 }
 
 // AddAPIKey stores an API key as an account of its own, as add-key does; a negative budget keeps the
 // stored one.
-func (s *Serve) AddAPIKey(kind, name, key string, budget float64, check Admit) (string, error) {
+func (s *Serve) AddAPIKey(kind, name, key string, budget float64, check Admit) (*model.Filing, error) {
 	if kind != kindClaude && kind != kindCodex {
-		return "", model.Invalid(fmt.Sprintf("unknown kind %q: claude or codex", kind))
+		return nil, model.Invalid(fmt.Sprintf("unknown kind %q: claude or codex", kind))
 	}
 	unlock, err := vaultLock(true)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer unlock()
 	v, err := loadVault()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	admitted, own := checked(check)
-	a, err := addKeyAs(v, kind, name, key, budget, admitted)
+	admitted := &admission{check: check}
+	a, err := addKeyAs(v, kind, name, key, budget, admitted.admit)
 	if err != nil {
-		return "", refusalOf(err, own)
+		return nil, admitted.refusal(err)
 	}
+	sent := a.APIKey
 	s.changedVault()
-	return a.UUID, nil
+	return &model.Filing{Key: a.UUID, Undo: s.undo(admitted, func(v Vault) bool {
+		return v[a.UUID] != nil && v[a.UUID].APIKey == sent
+	}, nil)}, nil
 }
 
 // AddCodexLogin stores the ChatGPT login of an auth.json, as codex add --auth-stdin does; email, when
 // set, must be the login's.
-func (s *Serve) AddCodexLogin(raw []byte, email string, check Admit) (string, error) {
-	admitted, own := checked(check)
-	home, err := adoptCodexAuthAs(raw, email, admitted)
-	if err != nil {
-		return "", refusalOf(err, own)
+func (s *Serve) AddCodexLogin(raw []byte, email string, check Admit) (*model.Filing, error) {
+	admitted := &admission{check: check}
+	filed := &homeFiling{after: raw}
+	admitted.before = func(key string) {
+		// admitted under vault.lock before the home is written: what the home holds now goes back
+		filed.home = codexHome(strings.TrimPrefix(key, "codex:"))
+		if held, err := os.ReadFile(filepath.Join(filed.home, "auth.json")); err == nil {
+			filed.before = held
+		}
 	}
+	home, err := adoptCodexAuthAs(raw, email, admitted.admit)
+	if err != nil {
+		return nil, admitted.refusal(err)
+	}
+	key := codexKey(codexEmailOfHome(home))
 	s.changedVault()
-	return codexKey(codexEmailOfHome(home)), nil
+	return &model.Filing{Key: key, Undo: s.undo(admitted, func(v Vault) bool { return v[key] != nil }, filed)}, nil
 }
 
 // Remove forgets the account, as remove does; a Codex home stays on disk.

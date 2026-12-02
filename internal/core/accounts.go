@@ -510,9 +510,11 @@ func captureFrom(raw []byte) (*Account, error) {
 	return captureFromAs(raw, nil)
 }
 
-// captureFromAs is captureFrom with the admission of the account it files. With a check the login
-// must not have expired: the account is known only once the profile answered, and a refresh before
-// that would spend the grant whether or not the write is admitted.
+// captureFromAs is captureFrom with the admission of the account it files. With a check (the server)
+// the login must not expire within the refresh window: the account is known only once the profile
+// answered, and a refresh before that would spend the grant whether or not the write is admitted;
+// one after it would spend the sender's copy for a write that a transaction which does not commit
+// takes back (review round 5, finding 2). So the server's path never refreshes.
 func captureFromAs(raw []byte, check Admit) (*Account, error) {
 	blob := map[string]json.RawMessage{}
 	if err := json.Unmarshal(raw, &blob); err != nil {
@@ -526,8 +528,8 @@ func captureFromAs(raw []byte, check Admit) (*Account, error) {
 	if cc, err := ccOAuth(); err == nil && (cc.RefreshToken == o.RefreshToken || cc.AccessToken == o.AccessToken) {
 		return nil, errors.New("that is Claude Code's own login on this machine: log in again in a throwaway CLAUDE_CONFIG_DIR and pipe that one in")
 	}
-	if check != nil && o.expired() {
-		return nil, errors.New("that login has expired: log in again and paste the fresh .credentials.json")
+	if check != nil && o.expiresSoon() {
+		return nil, errors.New("that login has expired or expires within 5 minutes: refresh it first (vibemon usage refreshes a parked login) and send it again")
 	}
 	var unlock func()
 	if check != nil {

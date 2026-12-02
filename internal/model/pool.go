@@ -133,3 +133,12 @@ type UsageSample struct {
 	At      time.Time
 	Gauges  map[string]float64
 }
+
+// Filing is what an account operation wrote into the vault: the account's key, and Undo, which puts
+// back what the write replaced (the entries it merged or overwrote, a ChatGPT login's auth.json) for
+// a transaction that asked for it and did not commit. Undo keeps what changed since the write: a
+// login the server refreshed meanwhile is never dropped.
+type Filing struct {
+	Key  string
+	Undo func() error
+}

@@ -23,6 +23,8 @@ type fakePool struct {
 	order      map[string][]string
 	logins     []string // the credential of every login filed, as the Pool received it
 	refreshes  int
+	filings    int
+	filedBy    map[string]int // account key -> the add that filed its entry
 	onChange   func()
 	chartsAsOf time.Time
 	// history, when set, is read as core's chart cache reads it (webchart.go, cachedCharts): under one
@@ -116,23 +118,47 @@ func (p *fakePool) Refresh() {
 	p.mutex.Unlock()
 }
 
-// add files the account after admit allowed it, as core does under vault.lock.
-func (p *fakePool) add(account model.PoolAccount, admit service.Admit) (string, error) {
+// add files the account after admit allowed it, as core does under vault.lock; its Undo puts back
+// what the account replaced while the entry is still the one it filed.
+func (p *fakePool) add(account model.PoolAccount, admit service.Admit) (*model.Filing, error) {
 	p.mutex.Lock()
 	defer p.changed()
 	defer p.mutex.Unlock()
 	index := slices.IndexFunc(p.accounts, func(held model.PoolAccount) bool { return held.Key == account.Key })
 	if admit != nil {
 		if err := admit(account.Key, index >= 0); err != nil {
-			return "", err
+			return nil, err
 		}
 	}
-	if index >= 0 {
-		p.accounts[index] = account
-		return account.Key, nil
+	p.filings++
+	filing := p.filings
+	if p.filedBy == nil {
+		p.filedBy = map[string]int{}
 	}
-	p.accounts = append(p.accounts, account)
-	return account.Key, nil
+	p.filedBy[account.Key] = filing // marks the entry this add filed
+	var before *model.PoolAccount
+	if index >= 0 {
+		before = new(p.accounts[index])
+		p.accounts[index] = account
+	} else {
+		p.accounts = append(p.accounts, account)
+	}
+	undo := func() error {
+		p.mutex.Lock()
+		defer p.changed()
+		defer p.mutex.Unlock()
+		at := slices.IndexFunc(p.accounts, func(held model.PoolAccount) bool { return held.Key == account.Key })
+		switch {
+		case at < 0 || p.filedBy[account.Key] != filing:
+			return errors.New("changed since the add")
+		case before != nil:
+			p.accounts[at] = *before
+		default:
+			p.accounts = slices.Delete(p.accounts, at, at+1)
+		}
+		return nil
+	}
+	return &model.Filing{Key: account.Key, Undo: undo}, nil
 }
 
 // keyOfEmail is the key of the Claude account with the email, or a new one: core's findByEmail.
@@ -147,9 +173,9 @@ func (p *fakePool) keyOfEmail(email string, fresh string) string {
 	return fresh
 }
 
-func (p *fakePool) AddClaudeLogin(raw []byte, admit service.Admit) (string, error) {
+func (p *fakePool) AddClaudeLogin(raw []byte, admit service.Admit) (*model.Filing, error) {
 	if strings.Contains(string(raw), "bad") {
-		return "", model.Invalid("the login was refused: log in again")
+		return nil, model.Invalid("the login was refused: log in again")
 	}
 	key := fmt.Sprintf("22222222-2222-4222-8222-%012d", len(raw))
 	p.noteLogin(raw)
@@ -168,15 +194,15 @@ func (p *fakePool) filedLogins() []string {
 	return slices.Clone(p.logins)
 }
 
-func (p *fakePool) AddClaudeToken(email, token string, admit service.Admit) (string, error) {
+func (p *fakePool) AddClaudeToken(email, token string, admit service.Admit) (*model.Filing, error) {
 	if !strings.Contains(email, "@") || token == "bad" {
-		return "", model.Invalid("that does not look like a `claude setup-token` token (expected sk-ant-oat…)")
+		return nil, model.Invalid("that does not look like a `claude setup-token` token (expected sk-ant-oat…)")
 	}
 	key := p.keyOfEmail(email, strings.ToLower(email))
 	return p.add(model.PoolAccount{Key: key, Kind: model.KindClaude, Email: email, HasToken: true}, admit)
 }
 
-func (p *fakePool) AddAPIKey(kind, name, key string, budget float64, admit service.Admit) (string, error) {
+func (p *fakePool) AddAPIKey(kind, name, key string, budget float64, admit service.Admit) (*model.Filing, error) {
 	vaultKey := "key:" + name
 	if kind == model.KindCodex {
 		vaultKey = "codex:key:" + name
@@ -184,7 +210,7 @@ func (p *fakePool) AddAPIKey(kind, name, key string, budget float64, admit servi
 	return p.add(model.PoolAccount{Key: vaultKey, Kind: kind, Email: name, APIKey: true}, admit)
 }
 
-func (p *fakePool) AddCodexLogin(raw []byte, email string, admit service.Admit) (string, error) {
+func (p *fakePool) AddCodexLogin(raw []byte, email string, admit service.Admit) (*model.Filing, error) {
 	if email == "" {
 		email = "codex@example.com"
 	}

@@ -569,13 +569,13 @@ read -rs KEY && export KEY   # paste the vmk_ key, then Enter
 **1. Stop the refreshers on the Mac.** Stop the menu bar app (with `just autostart` it is a
 LaunchAgent with KeepAlive, so quitting it is not enough) and any `vibemon proxy`, and let running
 `vibemon exec` turns on these accounts end. Then `vibemon usage` once: it refreshes every parked
-Claude login that is about to expire, so the copy you send is live. The server refuses an expired
-Claude login (it cannot tell whose it is without spending the grant), and it refreshes one that
-expires within 5 minutes itself. `vibemon usage` refreshes no ChatGPT login: codex does that itself.
-Its access token lasts about five days, and the server refuses an expired one ("identify the
-login"); one codex turn in the login's home refreshes it. API keys and setup-tokens have nothing to
-refresh. Never move the account Claude Code is logged into on the Mac (`vibemon list` marks it with
-`*`): Claude Code refreshes that one itself.
+Claude login that is about to expire, so the copy you send is live. The server refuses a Claude
+login that has expired or expires within 5 minutes: it identifies a login before it files it and
+never refreshes one it is sent, so a failed add spends nothing. `vibemon usage` refreshes no ChatGPT
+login: codex does that itself. Its access token lasts about five days, and the server refuses an
+expired one ("identify the login"); one codex turn in the login's home refreshes it. API keys and
+setup-tokens have nothing to refresh. Never move the account Claude Code is logged into on the Mac
+(`vibemon list` marks it with `*`): Claude Code refreshes that one itself.
 
 ```sh
 launchctl bootout gui/$(id -u)/com.mxcd.vibemon
