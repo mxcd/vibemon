@@ -156,6 +156,22 @@ func sessionProxy(t *testing.T, refused ...string) *sessionRig {
 	return r
 }
 
+// postFull sends one request of session id, "" for none, and returns the whole answer.
+func postFull(t *testing.T, base, id string) (int, http.Header, string) {
+	t.Helper()
+	req, _ := http.NewRequest("POST", base+"/v1/messages", strings.NewReader(id))
+	if id != "" {
+		req.Header.Set("X-Claude-Code-Session-Id", id)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, resp.Header, string(b)
+}
+
 // postSession sends one request of session id, with the id as its body so upstream's record names
 // the session beside the token.
 func postSession(t *testing.T, base, id string) int {
@@ -502,23 +518,14 @@ func TestSessionReserveIsHard(t *testing.T) {
 	}
 	post := func(id string) (int, string) {
 		t.Helper()
-		req, _ := http.NewRequest("POST", r.base+"/v1/messages", strings.NewReader(id))
-		if id != "" {
-			req.Header.Set("X-Claude-Code-Session-Id", id)
-		}
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		b, _ := io.ReadAll(resp.Body)
-		return resp.StatusCode, string(b)
+		status, _, body := postFull(t, r.base, id)
+		return status, body
 	}
 
 	at(80, 25)
 	want := "every Claude account is at its limit or its reserve; the first one comes back " + half.Local().Format("02.01.2006 15:04")
 	for _, id := range []string{"s1", ""} {
-		status, body := post(id)
+		status, h, body := postFull(t, r.base, id)
 		var e struct {
 			Type  string `json:"type"`
 			Error struct{ Type, Message string }
@@ -526,9 +533,20 @@ func TestSessionReserveIsHard(t *testing.T) {
 		if err := json.Unmarshal([]byte(body), &e); err != nil || status != 429 || e.Type != "error" || e.Error.Type != "rate_limit_error" || !strings.Contains(e.Error.Message, want) {
 			t.Errorf("session %q at the reserve: %d %s", id, status, body)
 		}
+		// A usage refusal as Claude Code reads one, so it shows it instead of retrying a throttle.
+		if h.Get("Anthropic-Ratelimit-Unified-Status") != "rejected" || h.Get("Anthropic-Ratelimit-Unified-Reset") != fmt.Sprint(half.Unix()) ||
+			h.Get("Anthropic-Ratelimit-Unified-Representative-Claim") != "seven_day" || h.Get("Retry-After") != "" {
+			t.Errorf("session %q: refusal headers %v", id, h)
+		}
+		if _, _, limited := claudeLimit(&http.Response{StatusCode: status, Header: h}, time.Now()); !limited {
+			t.Errorf("session %q: claudeLimit does not read the proxy's own 429 as a usage refusal", id)
+		}
 	}
 	if len(r.seen()) != 0 {
 		t.Errorf("nothing may reach upstream past a reserve: %v", r.seen())
+	}
+	if st := readFleet(); len(st.Bench) != 0 {
+		t.Errorf("the proxy's own answer benched %v", st.Bench)
 	}
 	if n := r.seenNotices(); len(n) != 1 || !strings.Contains(n[0], want) {
 		t.Errorf("one notice for the panel: %q", n)
@@ -896,5 +914,28 @@ func TestSessionRefreshBackoffStartsOverAfterASuccess(t *testing.T) {
 	want := []time.Duration{2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 2 * time.Minute}
 	if fmt.Sprint(waits) != fmt.Sprint(want) {
 		t.Errorf("waits %v, want %v", waits, want)
+	}
+}
+
+// The proxy's own refusal names the window that comes back first, as the API's refusals do.
+func TestFirstReturn(t *testing.T) {
+	now := time.Now()
+	in := func(d time.Duration) time.Time { return now.Add(d) }
+	cases := []struct {
+		name    string
+		skipped []candidate
+		until   time.Time
+		claim   string
+	}{
+		{"nothing known", []candidate{{}}, time.Time{}, "seven_day"},
+		{"a session window first", []candidate{{Until: in(80 * time.Hour), window: "seven_day"}, {Until: in(2 * time.Hour), window: "five_hour"}}, in(2 * time.Hour), "five_hour"},
+		{"a week first", []candidate{{Until: in(80 * time.Hour), window: "seven_day"}}, in(80 * time.Hour), "seven_day"},
+		{"a short bench reads as the session's", []candidate{{Until: in(3 * time.Hour)}}, in(3 * time.Hour), "five_hour"},
+		{"a long one as the week's", []candidate{{Until: in(30 * time.Hour)}}, in(30 * time.Hour), "seven_day"},
+	}
+	for _, tc := range cases {
+		if until, claim := firstReturn(tc.skipped, now); !until.Equal(tc.until) || claim != tc.claim {
+			t.Errorf("%s: %v %s, want %v %s", tc.name, until, claim, tc.until, tc.claim)
+		}
 	}
 }

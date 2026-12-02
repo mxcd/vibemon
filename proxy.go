@@ -174,7 +174,7 @@ func newAuthProxy(upstream *url.URL, read func() (proxyCreds, error), hooks prox
 			if errors.As(err, &full) {
 				log.Printf("vibemon proxy: %s %s %d (%v)", r.Method, r.URL.Path, http.StatusTooManyRequests, err)
 				p.notice(full.Error())
-				full.write(w, time.Now())
+				full.write(w)
 				return
 			}
 			log.Printf("vibemon proxy: %s %s %d (%v)", r.Method, r.URL.Path, http.StatusBadGateway, err)
@@ -309,15 +309,41 @@ func (p *authProxy) creds(session string) (proxyCreds, error) {
 // 429 comes back.
 func (p *authProxy) loginFallback(active proxyCreds, activeKey string, view poolView) (proxyCreds, error) {
 	if view.reserved[activeKey] && (p.hooks.held == nil || !p.hooks.held(activeKey)) {
-		until, _ := earliestReturn(view.skipped)
-		return proxyCreds{}, &allReservedError{until: until}
+		until, claim := firstReturn(view.skipped, time.Now())
+		return proxyCreds{}, &allReservedError{until: until, claim: claim}
 	}
 	return active, nil
 }
 
+// firstReturn is when the first passed-over account comes back, and the window that brings it back
+// in the API's terms: five_hour or seven_day. A bench names no window; one ending within five hours
+// is taken for the session's.
+func firstReturn(skipped []candidate, now time.Time) (until time.Time, claim string) {
+	var first *candidate
+	for i := range skipped {
+		if c := &skipped[i]; !c.Until.IsZero() && (first == nil || c.Until.Before(first.Until)) {
+			first = c
+		}
+	}
+	if first == nil {
+		return time.Time{}, "seven_day"
+	}
+	claim = first.window
+	if claim == "" {
+		claim = "seven_day"
+		if first.Until.Sub(now) <= sessionLength {
+			claim = "five_hour"
+		}
+	}
+	return first.Until, claim
+}
+
 // allReservedError: every account is at its limit or its reserve, and the login is held back by its
-// reserve.
-type allReservedError struct{ until time.Time }
+// reserve. claim is the window of the first return.
+type allReservedError struct {
+	until time.Time
+	claim string
+}
 
 func (e *allReservedError) Error() string {
 	msg := "vibemon: every Claude account is at its limit or its reserve"
@@ -327,13 +353,20 @@ func (e *allReservedError) Error() string {
 	return msg
 }
 
-// write answers the way Anthropic answers a refusal: 429 with an error of type rate_limit_error,
-// whose message is what Claude Code shows.
-func (e *allReservedError) write(w http.ResponseWriter, now time.Time) {
-	w.Header().Set("Content-Type", "application/json")
-	if wait := e.until.Sub(now); wait > 0 {
-		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
+// write answers the way Anthropic refuses an account for a usage limit, so Claude Code shows the
+// refusal instead of retrying it as a throttle (claudeLimit is how it tells them apart): 429, status
+// rejected, the reset in unix seconds and the window as the representative claim, an error of type
+// rate_limit_error carrying the message, and no Retry-After, which would have a client wait days.
+// It goes straight to the client: the proxy never reads its own answer as an upstream refusal, so it
+// benches nothing.
+func (e *allReservedError) write(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	h.Set("Anthropic-Ratelimit-Unified-Status", "rejected")
+	if !e.until.IsZero() {
+		h.Set("Anthropic-Ratelimit-Unified-Reset", strconv.FormatInt(e.until.Unix(), 10))
 	}
+	h.Set("Anthropic-Ratelimit-Unified-Representative-Claim", e.claim)
 	w.WriteHeader(http.StatusTooManyRequests)
 	_ = json.NewEncoder(w).Encode(map[string]any{"type": "error",
 		"error": map[string]string{"type": "rate_limit_error", "message": e.Error()}})

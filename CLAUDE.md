@@ -233,9 +233,10 @@ that account back over a switch: read from the code, not observed, it should not
 2.1.312 bundle the refresh save, the function that logs `OAuth refresh CAS save failed` and takes
 `postedRefreshToken`, writes only while the stored `claudeAiOauth.refreshToken` is empty or still
 the one it posted, and otherwise keeps what is stored);
-how Claude Code shows the proxy's own 429 for a hard reserve (Anthropic's error shape with a
-`Retry-After`, no `anthropic-ratelimit-unified-*` headers, so it may retry before showing the
-message); the auth proxy's limit handling against a real limit: the classifier reads the headers the way the
+how Claude Code shows the proxy's own 429 for a hard reserve (Anthropic's error shape with the
+`anthropic-ratelimit-unified-*` headers of a usage refusal, status rejected, reset and claim, read
+off the same bundle as `claudeLimit`; whether it shows the body's message or only its own "limit ·
+resets" line is not known); the auth proxy's limit handling against a real limit: the classifier reads the headers the way the
 2.1.316 bundle does (`shouldRetry`, the unified-header parser) and matches one real 429 as a session
 recorded it on 31.10.2026 (status rejected, reset, claim seven_day), but the switch and the resend
 onto the next account have only run against local stand-ins, and so has a per-model or 5h refusal

@@ -193,6 +193,7 @@ type candidate struct {
 	Usage    *Usage
 	Reason   string    // why it was passed over, empty when runnable
 	Until    time.Time // when a passed-over account comes back, zero if unknown
+	window   string    // the API's name for the window Until ends (five_hour, seven_day); "" for a bench
 	Pooled   bool      // placed by the auto slot rather than named in the list
 	standing           // under its budget: what the auto slot orders it by
 }
@@ -290,7 +291,10 @@ func judgeAll(v Vault, p prefs, st *fleetState, o pickOptions, now time.Time) ma
 				c.Reason, c.Until = b.Reason, b.Until
 			} else if c.Usage != nil {
 				if reason, gauge := spentGauge(c.Usage, o.Model, o.Ceiling, p.reserve(key), now); gauge != nil {
-					c.Reason = reason
+					c.Reason, c.window = reason, "seven_day"
+					if gauge == &c.Usage.Session {
+						c.window = "five_hour"
+					}
 					if gauge.ResetsAt != nil {
 						c.Until = *gauge.ResetsAt
 					}

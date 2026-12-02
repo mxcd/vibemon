@@ -56,9 +56,13 @@ reserves.
 On the Claude proxy (review round 1, Riker's decision): when no account can be placed and the login
 the request would fall back to is over its budget and not held by hand, the proxy answers itself
 with a 429 in Anthropic's error shape (`{"type":"error","error":{"type":"rate_limit_error",
-"message":...}}`, `Retry-After` set) whose message says that every account is at its limit or its
-reserve and when the first one comes back (`dd.MM.yyyy HH:mm`), and posts the same panel notice
-(at most once a minute). A request without a session id is answered the same way when no account is
+"message":...}}`) whose message says that every account is at its limit or its reserve and when
+the first one comes back (`dd.MM.yyyy HH:mm`), and posts the same panel notice (at most once a
+minute). It carries the headers of a real usage refusal, so Claude Code shows it rather than
+retrying a throttle: `anthropic-ratelimit-unified-status: rejected`, `-reset` (unix seconds of the
+first return) and `-representative-claim` (`five_hour` or `seven_day`, the window that comes back
+first), and no `Retry-After` (review round 2: the first version had none of these and a
+`Retry-After` of days). It goes straight to the client, so the proxy never benches on it. A request without a session id is answered the same way when no account is
 runnable. No reserve involved (the accounts simply at 100%): the request goes upstream as before and
 its 429 passes through. A login held by hand runs to its real limit; the monitor shares `held` with
 the proxy (`proxyHooks.held`).

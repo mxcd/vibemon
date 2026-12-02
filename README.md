@@ -409,9 +409,10 @@ use the account and grows when they do not, and what they leave over is used bef
 instead of lost. Listing an account after the slot still makes it a last resort on top of that.
 
 The reserve is hard. When no account is left under its budget, `exec` exits 2 and the Codex proxy
-answers 503. The Claude proxy answers the request itself with a 429 whose message says that every
-account is at its limit or its reserve and when the first one comes back (`dd.MM.yyyy HH:mm`), and
-the panel shows the same notice. Two cases still go upstream as before: Claude Code's login is an
+answers 503. The Claude proxy answers the request itself with a 429 shaped like a real usage
+refusal (Claude Code shows it as a limit with its reset), whose message says that every account is
+at its limit or its reserve and when the first one comes back (`dd.MM.yyyy HH:mm`), and the panel
+shows the same notice. Two cases still go upstream as before: Claude Code's login is an
 account you switched to by hand, which runs to its real limit (working on a reserve account yourself
 is what the reserve is for), or no reserve is involved because the accounts are simply at 100%,
 where upstream's own 429 comes back.
