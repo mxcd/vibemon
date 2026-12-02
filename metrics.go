@@ -26,6 +26,8 @@ var metricKinds = map[string][2]string{
 	"vibemon_build_info":           {"gauge", "The running build, by version."},
 	"vibemon_proxy_requests_total": {"counter", "Requests on the public listener, by harness and status."},
 	"vibemon_proxy_refused_total":  {"counter", "Requests refused by admission, by harness and reason."},
+	"vibemon_refresh_total":        {"counter", "Login refreshes by the server, by harness and outcome (ok, rejected, failed)."},
+	"vibemon_account_moves_total":  {"counter", "Runs moved to another account, by harness and reason (limit, login, removed)."},
 }
 
 func newMetrics() *metrics {

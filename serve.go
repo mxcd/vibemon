@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -52,8 +53,9 @@ type serverConfig struct {
 	PricesFile     string           `json:"pricesFile"`
 	Endpoints      []endpointConfig `json:"endpoints"`
 
-	secrets map[string][]byte // key id -> token secret
-	harness map[string]string // key id -> kindClaude or kindCodex
+	secrets    map[string][]byte // key id -> token secret
+	harness    map[string]string // key id -> kindClaude or kindCodex
+	endpointOf map[string]string // key id -> holo's endpointId, "" without a holo block
 }
 
 // serverConfigPath is --config, else VIBEMON_CONFIG, else $VIBEMON_STATE/server.json.
@@ -150,7 +152,7 @@ func loadServerConfig(path string) (*serverConfig, error) {
 	if w := os.Getenv("VIBEMON_WEB"); !webOK(w) {
 		return nil, fmt.Errorf("VIBEMON_WEB=%s is not a loopback address: the dashboard lists every account; use a port forward to reach it, or off", w)
 	}
-	cfg.secrets, cfg.harness = map[string][]byte{}, map[string]string{}
+	cfg.secrets, cfg.harness, cfg.endpointOf = map[string][]byte{}, map[string]string{}, map[string]string{}
 	holos := map[string]*holoConfig{} // endpointId -> the first entry's block
 	holoHarness := map[string]string{}
 	for i := range cfg.Endpoints {
@@ -192,6 +194,7 @@ func loadServerConfig(path string) (*serverConfig, error) {
 			return nil, fail(field+".holo.url", "%q: holo's base URL without a path, for example https://holo.example.org (vibemon appends /api/v1/... itself)", h.URL)
 		}
 		h.URL = u.Scheme + "://" + u.Host
+		cfg.endpointOf[e.KeyID] = h.EndpointID
 		if h.key, err = readSecretFile(h.KeyFile); err != nil {
 			return nil, fail(field+".holo.keyFile", "%v", err)
 		}
@@ -234,6 +237,7 @@ var refusals = map[string]struct {
 	"websocket":   {http.StatusUpgradeRequired, "invalid_request_error", "use HTTP", 0},
 	"path":        {http.StatusNotFound, "not_found_error", "path not served", 0},
 	"body":        {http.StatusRequestEntityTooLarge, "request_too_large", "request body above 32 MiB", 0},
+	"run-busy":    {http.StatusTooManyRequests, "rate_limit_error", "too many requests of this run at once", 1},
 	"no-account":  {http.StatusServiceUnavailable, "overloaded_error", "no account can answer", 60},
 }
 
@@ -241,19 +245,31 @@ type server struct {
 	cfg     *serverConfig
 	metrics *metrics
 	now     func() time.Time
-	// backend answers an admitted request; until the accounts come (package 4) nobody can answer.
+	// backend answers an admitted request: the proxy of serveproxy.go.
 	backend  http.Handler
 	inflight atomic.Int64
+	// The seams tests replace: where an account's requests go, and what sends them.
+	upstream func(kind string, a *Account) *url.URL
+	next     http.RoundTripper
+	// mon is the poll loop serve runs; nil in tests that need none.
+	mon *monitor
+
+	// mu guards what follows. A leaf: nothing else is taken while it is held, and no file or network
+	// call happens under it.
+	mu          sync.Mutex
+	runs        map[string]*run            // by worker id
+	ended       map[string]map[string]bool // holo's endpointId -> ended workers
+	dirty       bool                       // runs.json is behind
+	rankings    map[string]rankView        // by harness
+	benchedHere map[string]time.Time       // by vault key: benched by this process
 }
 
 type runTokenKey struct{}
 
 func newServer(cfg *serverConfig) *server {
-	s := &server{cfg: cfg, metrics: newMetrics(), now: time.Now}
-	s.backend = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		tok := r.Context().Value(runTokenKey{}).(runToken)
-		s.refuse(w, r, harnessOf(r.URL.EscapedPath()), "no-account", &tok)
-	})
+	s := &server{cfg: cfg, metrics: newMetrics(), now: time.Now, upstream: defaultUpstream, next: http.DefaultTransport,
+		runs: map[string]*run{}, ended: map[string]map[string]bool{}, rankings: map[string]rankView{}, benchedHere: map[string]time.Time{}}
+	s.backend = s.proxyHandler()
 	return s
 }
 
@@ -296,6 +312,13 @@ func (s *server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tok, reason := parseRunToken(r.Header, s.cfg.secrets, s.now())
+	if reason == "" {
+		s.mu.Lock()
+		if s.endedLocked(tok) {
+			reason = "ended"
+		}
+		s.mu.Unlock()
+	}
 	if reason != "" {
 		s.refuse(w, r, harness, reason, nil)
 		return
@@ -314,8 +337,40 @@ func (s *server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		s.refuse(w, r, harness, reason, &tok)
 		return
 	}
+	if !s.enter(tok) {
+		s.refuse(w, r, harness, "run-busy", &tok)
+		return
+	}
+	defer s.leave(tok.Worker)
 	r.Body = http.MaxBytesReader(w, r.Body, retryBodyMax)
 	s.backend.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), runTokenKey{}, tok)))
+}
+
+// enter counts a request of the token's run as in flight, the run created at its first request; false
+// when the run has runInflight requests in flight already (row 13).
+func (s *server) enter(tok runToken) bool {
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.runs[tok.Worker]
+	if r == nil {
+		r = &run{KeyID: tok.KeyID, EndpointID: s.cfg.endpointOf[tok.KeyID], Expires: tok.Expires.Unix(), FirstAt: now}
+		s.runs[tok.Worker] = r
+	}
+	if r.inflight >= s.cfg.RunInflight {
+		return false
+	}
+	r.inflight++
+	r.LastAt, s.dirty = now, true
+	return true
+}
+
+func (s *server) leave(worker string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r := s.runs[worker]; r != nil {
+		r.inflight--
+	}
 }
 
 // logPath is a request's path for a log line: escaped, because Go decodes %0A into a newline in
@@ -332,21 +387,31 @@ func logPath(r *http.Request) string {
 // message, and counts it. Only a request with a valid token (tok) is logged: nothing a stranger
 // sends reaches the log (V12).
 func (s *server) refuse(w http.ResponseWriter, r *http.Request, harness, reason string, tok *runToken) {
+	s.refuseWith(w, r, harness, reason, tok, refusals[reason].retryAfterSec, refusals[reason].message)
+}
+
+// refuseWith is refuse with its own Retry-After and message.
+func (s *server) refuseWith(w http.ResponseWriter, r *http.Request, harness, reason string, tok *runToken, retryAfter int, message string) {
 	ref := refusals[reason]
 	s.metrics.inc("vibemon_proxy_refused_total", "harness", harness, "reason", reason)
 	if tok != nil {
 		log.Printf("vibemon serve: %s %s %d worker=%s refused=%s", r.Method, logPath(r), ref.status, tok.Worker, reason)
 	}
-	if ref.retryAfterSec > 0 {
-		w.Header().Set("Retry-After", strconv.Itoa(ref.retryAfterSec))
+	if retryAfter > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(ref.status)
 	var body any
-	if harness == kindCodex {
-		body = map[string]any{"error": map[string]string{"message": "vibemon: " + ref.message, "code": reason}}
-	} else {
-		body = map[string]any{"type": "error", "error": map[string]string{"type": ref.claudeType, "message": "vibemon: " + ref.message}}
+	switch {
+	case harness == kindCodex && reason == "run-busy":
+		// The one 429 codex takes for a throttle and not for a usage limit (codexLimit).
+		body = map[string]any{"error": map[string]string{"message": "vibemon: " + message,
+			"type": "rate_limit_exceeded", "code": "rate_limit_exceeded"}}
+	case harness == kindCodex:
+		body = map[string]any{"error": map[string]string{"message": "vibemon: " + message, "code": reason}}
+	default:
+		body = map[string]any{"type": "error", "error": map[string]string{"type": ref.claudeType, "message": "vibemon: " + message}}
 	}
 	_ = json.NewEncoder(w).Encode(body)
 }
@@ -357,6 +422,15 @@ func (s *server) opsHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
 	mux.Handle("GET /metrics", s.metrics)
+	// Ready when the configuration loaded (it did, or there would be no server) and the vault reads.
+	// No usable account does not make it unready: the 503 of admission says more.
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+		if _, err := loadVault(); err != nil {
+			http.Error(w, "vault unreadable", http.StatusServiceUnavailable)
+			return
+		}
+		w.Write([]byte("ok\n"))
+	})
 	return mux
 }
 
@@ -369,17 +443,49 @@ func (s *server) run(ctx context.Context, public, ops net.Listener) error {
 	errs := make(chan error, 2)
 	go func() { errs <- pub.Serve(public) }()
 	go func() { errs <- opsSrv.Serve(ops) }()
+	saved := make(chan struct{})
+	go func() { // runs.json at most once a second
+		tick := time.NewTicker(time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-tick.C:
+				if err := s.saveRuns(); err != nil {
+					log.Printf("vibemon serve: %s not written: %v", runsPath(), err)
+				}
+			case <-saved:
+				return
+			}
+		}
+	}()
 	var err error
 	select {
 	case <-ctx.Done():
 	case err = <-errs:
 	}
-	drain, cancel := context.WithTimeout(context.Background(), time.Duration(s.cfg.DrainSeconds)*time.Second)
+	if s.mon != nil {
+		s.mon.stop() // no tick starts during the drain; one in progress ends after its account
+	}
+	wait := time.Duration(s.cfg.DrainSeconds) * time.Second
+	log.Printf("vibemon serve: draining for up to %s (until %s); a second signal ends it at once", wait, time.Now().Add(wait).Format(time.TimeOnly))
+	drain, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
 	if pub.Shutdown(drain) != nil {
 		pub.Close()
 	}
 	opsSrv.Close()
+	close(saved)
+	// The process ends holding the poll and the vault: a refresh in flight on the request path has
+	// finished and saved, and nothing starts another before the exit.
+	if s.mon != nil {
+		s.mon.mu.Lock()
+	}
+	if _, lerr := vaultLock(true); lerr != nil {
+		log.Printf("vibemon serve: vault.lock at exit: %v", lerr)
+	}
+	if serr := s.saveRuns(); serr != nil {
+		log.Printf("vibemon serve: %s not written: %v", runsPath(), serr)
+	}
 	if errors.Is(err, http.ErrServerClosed) {
 		err = nil
 	}
@@ -434,10 +540,21 @@ func cmdServe(args []string) error {
 		public.Close()
 		return err
 	}
+	s := newServer(cfg)
+	if err := s.loadRuns(); err != nil {
+		return err
+	}
+	s.mon = newServerMonitor()
+	s.mon.logNotices()
+	go s.mon.loop()
+	if os.Getenv("VIBEMON_WEB") != "off" {
+		go s.mon.serveWeb()
+	}
 	log.Printf("vibemon serve %s: public listener %s, ops %s, %d endpoint(s)", version, public.Addr(), ops.Addr(), len(cfg.Endpoints))
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
-	err = newServer(cfg).run(ctx, public, ops)
+	go func() { <-ctx.Done(); stop() }() // a second signal takes the default action: the drain ends at once
+	err = s.run(ctx, public, ops)
 	log.Printf("vibemon serve: stopped")
 	return err
 }

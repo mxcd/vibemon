@@ -210,6 +210,34 @@ func lockVault() func() {
 	return release
 }
 
+// errVaultBusy: vaultLock(false) found vault.lock held.
+var errVaultBusy = errors.New("vault.lock is held")
+
+// vaultLock is lockVault that fails closed, for the server, whose invariant is one refresh per
+// refresh token: an error when the file cannot be opened or locked, errVaultBusy when wait is false
+// and another holder has it. Its caller refreshes nothing without the lock.
+func vaultLock(wait bool) (unlock func(), err error) {
+	if err := os.MkdirAll(stateDir(), 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(stateDir(), "vault.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	how := syscall.LOCK_EX
+	if !wait {
+		how |= syscall.LOCK_NB
+	}
+	if err := syscall.Flock(int(f.Fd()), how); err != nil {
+		f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, errVaultBusy
+		}
+		return nil, err
+	}
+	return func() { f.Close() }, nil
+}
+
 // exclusiveLock takes an exclusive flock on path, created when missing, waiting for its holder.
 func exclusiveLock(path string) (release func(), err error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)

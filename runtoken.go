@@ -69,7 +69,7 @@ func parseRunToken(header http.Header, secrets map[string][]byte, now time.Time)
 		!workerIDRE.MatchString(parts[2]) || !expiryRE.MatchString(parts[3]) {
 		return runToken{}, "malformed"
 	}
-	mac, err := base64.RawURLEncoding.DecodeString(parts[4])
+	mac, err := base64.RawURLEncoding.Strict().DecodeString(parts[4]) // one spelling per MAC
 	if err != nil || len(mac) != sha256.Size {
 		return runToken{}, "malformed"
 	}

@@ -502,8 +502,9 @@ func captureFrom(raw []byte) (*Account, error) {
 		if err != nil {
 			return nil, err
 		}
-		if held := v[p.Account.UUID]; held != nil && held.OAuth.ExpiresAt > o.ExpiresAt {
-			return nil, fmt.Errorf("the vault holds a newer login of %s than this one; nothing was filed", held.Email)
+		// A dead login in the vault is replaced by anything that works.
+		if held := v[p.Account.UUID]; held != nil && !held.NeedsReauth && held.OAuth.ExpiresAt > o.ExpiresAt {
+			return nil, fmt.Errorf("%w: the vault holds a newer login of %s; nothing was filed", errSuperseded, held.Email)
 		}
 	}
 	incoming, refreshed := o.RefreshToken, false
@@ -531,6 +532,9 @@ func captureFrom(raw []byte) (*Account, error) {
 	dropPending(incoming, a.OAuth.RefreshToken)
 	return a, nil
 }
+
+// errSuperseded: the vault holds a newer login of the same account.
+var errSuperseded = errors.New("superseded")
 
 // errKeptPending: a refreshed login could not be filed and went into a pending file of its own.
 var errKeptPending = errors.New("kept for vibemon capture --pending")
@@ -604,6 +608,7 @@ func capturePending() (filed []*Account, err error) {
 	if len(files) == 0 {
 		return nil, errors.New("no pending login")
 	}
+	// A file that can never be filed is deleted with a line that says why, or it would fail every run.
 	var errs []error
 	for _, path := range files {
 		raw, readErr := os.ReadFile(path)
@@ -611,13 +616,24 @@ func capturePending() (filed []*Account, err error) {
 			errs = append(errs, readErr)
 			continue
 		}
+		if o, perr := readPending(path); perr != nil || o.AccessToken == "" {
+			os.Remove(path)
+			fmt.Fprintf(os.Stderr, "vibemon: %s holds no login and was deleted\n", path)
+			continue
+		}
 		a, err := captureFrom(raw)
 		switch {
 		case err == nil:
 			filed = append(filed, a)
 		case errors.Is(err, errKeptPending):
-			os.Remove(path)
+			os.Remove(path) // refreshed again into a new file: this one's refresh token is spent
 			errs = append(errs, err)
+		case errors.Is(err, errSuperseded):
+			os.Remove(path)
+			fmt.Fprintf(os.Stderr, "vibemon: %s was superseded (%v) and was deleted\n", path, err)
+		case errors.Is(err, errNeedsReauth):
+			os.Remove(path)
+			fmt.Fprintf(os.Stderr, "vibemon: the login in %s is dead (%v) and was deleted: log in again\n", path, err)
 		default:
 			errs = append(errs, fmt.Errorf("%s: %w", path, err))
 		}

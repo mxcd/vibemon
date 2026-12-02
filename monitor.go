@@ -107,6 +107,32 @@ type monitor struct {
 	proxyElsewhere atomic.Bool
 	// Per-account "do not call before" state, so one failing account cannot keep hammering the API.
 	backoff backoffs
+	// server is vibemon serve's monitor: no account is active (Claude Code's login is never read), the
+	// vault is taken with vaultLock, nothing auto-switches, and the ranking is the server's.
+	server bool
+	// stopping ends the loop before its next tick and a poll after its current account (stop).
+	stopping atomic.Bool
+}
+
+// newServerMonitor is the monitor vibemon serve runs: the poll keeps usage and every login fresh.
+func newServerMonitor() *monitor {
+	return &monitor{server: true, switched: make(chan struct{}, 1), sessions: &sessionBook{}}
+}
+
+// stop makes the loop start no further tick and a poll in progress end after its current account, so
+// a SIGTERM's drain is not held up by a tick that started late.
+func (m *monitor) stop() { m.stopping.Store(true) }
+
+// logNotices sends each new notice to the log, once while it repeats: a process without a panel
+// (a bare vibemon on Linux, vibemon serve) has nowhere else to show it.
+func (m *monitor) logNotices() {
+	last := ""
+	m.onPublish = func() {
+		if n := m.state.Notice; n != "" && n != last {
+			log.Printf("vibemon: %s", n)
+			last = n
+		}
+	}
 }
 
 type backoffState struct {
@@ -193,9 +219,13 @@ func (m *monitor) run() {
 func (m *monitor) loop() {
 	m.poll(true)
 	tick := time.NewTicker(activePollInterval)
-	for {
+	defer tick.Stop()
+	for !m.stopping.Load() {
 		select {
 		case <-tick.C:
+			if m.stopping.Load() {
+				return
+			}
 			m.poll(false)
 		case <-m.switched:
 			m.repoll()
@@ -254,7 +284,22 @@ func (m *monitor) moveOnLimit(limited proxyCreds, earlier []proxyCreds, until ti
 func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	unlock := lockVault() // a CLI add-token during this tick's HTTP calls must not be clobbered by the save below
+	if m.stopping.Load() {
+		return false
+	}
+	// A CLI add-token during this tick's HTTP calls must not be clobbered by the save below. The server
+	// refreshes logins here and so fails closed: without the lock it refreshes nothing.
+	var unlock func()
+	if m.server {
+		var err error
+		if unlock, err = vaultLock(true); err != nil {
+			m.state.Notice = "poll skipped: " + err.Error()
+			m.publish()
+			return false
+		}
+	} else {
+		unlock = lockVault()
+	}
 	defer unlock()
 
 	v, err := loadVault()
@@ -277,7 +322,10 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 		includeParked = true
 	}
 
-	active := activeUUID(v)
+	active := ""
+	if !m.server {
+		active = activeUUID(v) // a server reads no Claude Code login: none of its accounts is active
+	}
 	previous := map[string]*Usage{}
 	for _, a := range m.state.Accounts {
 		previous[a.UUID] = a.Usage
@@ -309,9 +357,28 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 			until := b.Until
 			pa.BenchedUntil, pa.BenchReason = &until, b.Reason
 		}
+		if m.server && a.kind() == kindCodex && pa.HasLogin && !m.stopping.Load() {
+			// No codex runs in a server's pooled homes: the poll refreshes a stale token itself, under
+			// the vault lock it holds (lock order: vault.lock, then the home's lock).
+			home := codexHome(a.Email)
+			if auth, err := readCodexAuth(home); err == nil && codexTokenStale(auth.Tokens.AccessToken, time.Now()) {
+				if _, err := refreshCodexAuth(home, auth.Tokens.AccessToken, time.Now()); err != nil {
+					log.Printf("vibemon: refresh of %s failed: %v", a.Email, err)
+				}
+			}
+		}
 		switch state, waiting := m.benched(a.UUID); {
+		case m.stopping.Load():
+			pa.Usage = previous[a.UUID] // stopping: the poll ends after the account it was at
+		case pa.APIKey && m.server:
+			// An API key has no windows; nothing to show and nothing wrong.
 		case pa.APIKey:
 			pa.Error = "API key: used by vibemon serve only"
+		case m.server && !pa.HasLogin && a.kind() == kindClaude:
+			// A token-only account: what the answers' headers said, as cached in fleet.json.
+			if u, ok := fleet.Usage[a.UUID]; ok {
+				pa.Usage = &u
+			}
 		case !pa.HasLogin && a.kind() == kindCodex:
 			pa.Error = "not logged in: vibemon codex add " + a.Email
 		case !pa.HasLogin:
@@ -352,7 +419,9 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 	for k, u := range polled {
 		fleet.Usage[k] = u
 	}
-	ranked, _, _ := rank(v, saved, &fleet, switchPick)
+	o := switchPick
+	o.Server = m.server
+	ranked, _, _ := rank(v, saved, &fleet, o)
 	for i, c := range ranked {
 		for j := range accounts {
 			if accounts[j].UUID == c.Account.UUID {
@@ -371,9 +440,11 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 	if err := saveVault(v); err != nil {
 		m.state.Notice = "vault save failed: " + err.Error()
 	}
-	goesOn := func(uuid string) bool { return runsAlone(v, saved, &fleet, uuid) }
-	usable := func(uuid string) bool { return usableByHand(v, &fleet, uuid) }
-	switched = m.autoRotate(active, noteLogin(active, fleet.Login), ranked, goesOn, usable)
+	if !m.server {
+		goesOn := func(uuid string) bool { return runsAlone(v, saved, &fleet, uuid) }
+		usable := func(uuid string) bool { return usableByHand(v, &fleet, uuid) }
+		switched = m.autoRotate(active, noteLogin(active, fleet.Login), ranked, goesOn, usable)
+	}
 	m.publish()
 	return switched
 }

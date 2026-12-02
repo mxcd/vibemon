@@ -56,6 +56,11 @@ func TestRunTokenRefusals(t *testing.T) {
 	} else {
 		flipped[len(flipped)-5] = 'A'
 	}
+	// The last of 43 characters carries 2 bits of the MAC and 4 that must be zero; setting one gives a
+	// second spelling of the same MAC, which a strict decoder refuses.
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	last := strings.IndexByte(alphabet, valid[len(valid)-1])
+	loose := valid[:len(valid)-1] + string(alphabet[last|1])
 	for _, tc := range []struct {
 		name   string
 		header http.Header
@@ -69,6 +74,7 @@ func TestRunTokenRefusals(t *testing.T) {
 		{"key id with a dot", http.Header{"X-Api-Key": {"vmr1.a.b." + strings.Join(parts[2:], ".")}}, "malformed"},
 		{"expiry is no number", bearer(strings.Join([]string{parts[0], parts[1], parts[2], "-5", parts[4]}, ".")), "malformed"},
 		{"mac is no base64url", bearer(strings.Join(append(parts[:4:4], "!!"), ".")), "malformed"},
+		{"last character with padding bits set", bearer(loose), "malformed"},
 		{"a bearer that is no run token", bearer("sk-ant-oat01-x"), "malformed"},
 		{"unknown key id", bearer(signRunToken(testSecret, "k2", testWorker, now.Add(time.Hour))), "unknown-key"},
 		{"mac of another secret", bearer(signRunToken([]byte(strings.Repeat("t", 32)), testKeyID, testWorker, now.Add(time.Hour))), "mac"},

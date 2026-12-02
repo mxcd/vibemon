@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -533,5 +535,48 @@ func TestNormalizeUltraHasNoSessionWindow(t *testing.T) {
 	}
 	if got := sessionNote(u.Session); strings.Contains(got, "%") {
 		t.Errorf("CLI shows a session percentage for Ultra: %q", got)
+	}
+}
+
+// A pending file that can never be filed is deleted with a line that says why, rather than failing
+// every capture --pending: no login in it, superseded by the vault's, or dead at the token endpoint.
+// A vault login that needs a new login is replaced by any that works, older or not.
+func TestCapturePendingDropsWhatCannotBeFiled(t *testing.T) {
+	sandbox(t)
+	profileServer(t, "u-1", "srv@x.io")
+	status := http.StatusBadRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(status)
+		io.WriteString(w, `{"error":"invalid_grant"}`)
+	}))
+	defer srv.Close()
+	old := tokenURL
+	tokenURL = srv.URL
+	defer func() { tokenURL = old }()
+
+	saveVault(Vault{"u-1": {UUID: "u-1", Email: "srv@x.io", OAuth: OAuth{AccessToken: "V", RefreshToken: "VR", ExpiresAt: time.Now().Add(8 * time.Hour).UnixMilli()}}})
+	write := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(stateDir(), "capture-pending-"+name+".json"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("garbage", `not json`)
+	write("older", fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"O","refreshToken":"OR","expiresAt":%d}}`, time.Now().Add(time.Hour).UnixMilli()))
+	write("dead", fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"D","refreshToken":"DR","expiresAt":%d}}`, time.Now().Add(-time.Hour).UnixMilli()))
+	filed, err := capturePending()
+	if len(filed) != 0 || err != nil || len(pendingFiles()) != 0 {
+		t.Fatalf("filed %d, %v, left %v", len(filed), err, pendingFiles())
+	}
+	if v, _ := loadVault(); v["u-1"].OAuth.AccessToken != "V" {
+		t.Fatal("the vault's newer login must stay")
+	}
+
+	// The vault's login is dead: an older one that works replaces it.
+	v, _ := loadVault()
+	v["u-1"].NeedsReauth = true
+	saveVault(v)
+	write("older", fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"O","refreshToken":"OR","expiresAt":%d}}`, time.Now().Add(time.Hour).UnixMilli()))
+	if filed, err := capturePending(); err != nil || len(filed) != 1 || filed[0].OAuth.AccessToken != "O" {
+		t.Fatalf("a dead vault login must be replaceable: %v %v", filed, err)
 	}
 }
