@@ -551,3 +551,47 @@ func TestCodexPoolNeverFallsBackOnAReserve(t *testing.T) {
 		t.Errorf("only reserve-spent and limited accounts left: %d %q", status, body)
 	}
 }
+
+// After an idle gap the decision to pick again and the pick are one step: a request still sending
+// its body when another one picks follows the account that one picked, instead of re-picking after
+// it and splitting the two. (Review round 1.)
+func TestCodexProxyRepickIsOneStep(t *testing.T) {
+	accounts := pooled(t, "a@x.io", "b@x.io")
+	var mu sync.Mutex
+	pool := accounts
+	var seen []string
+	clk := &clock{t: time.Now()}
+	base := codexProxyTo(t, func(w http.ResponseWriter, r *http.Request) {
+		io.ReadAll(r.Body)
+		mu.Lock()
+		seen = append(seen, tagOf(r))
+		mu.Unlock()
+	}, func(string) ([]codexAccount, error) { mu.Lock(); defer mu.Unlock(); return pool, nil }, clk.now)
+
+	postCodex(t, base+"/backend-api/codex/responses", "{}") // a
+	mu.Lock()
+	pool = []codexAccount{accounts[1], accounts[0]}
+	mu.Unlock()
+	clk.add(codexIdleRepick + time.Minute)
+
+	body, write := io.Pipe()
+	slow := make(chan struct{})
+	go func() {
+		defer close(slow)
+		resp, err := http.Post(base+"/backend-api/codex/responses", "application/json", body)
+		if err == nil {
+			resp.Body.Close()
+		}
+	}()
+	time.Sleep(100 * time.Millisecond) // the slow request is inside the proxy, its body still coming
+	postCodex(t, base+"/backend-api/codex/responses", "{}")
+	write.Write([]byte("{}"))
+	write.Close()
+	<-slow
+
+	mu.Lock()
+	defer mu.Unlock()
+	if want := "a@x.io,b@x.io,b@x.io"; strings.Join(seen, ",") != want {
+		t.Errorf("accounts upstream = %v, want %s", seen, want)
+	}
+}

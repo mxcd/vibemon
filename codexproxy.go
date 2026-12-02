@@ -97,8 +97,8 @@ type codexProxy struct {
 	at      time.Time
 	benched map[string]time.Time // benches this process decided on, kept even if the ledger write fails
 
-	// The exchanges in flight, streams included, and when the last one ended. A lock of their own: the
-	// end of a stream must not wait for another request's token refresh under mu.
+	// The exchanges holding an account, streams included, and when the last one ended. A lock of their
+	// own: the end of a stream must not wait for another request's token refresh under mu.
 	activity sync.Mutex
 	inFlight int
 	lastEnd  time.Time
@@ -142,11 +142,10 @@ func newCodexProxy(upstream *url.URL, pool func(current string) ([]codexAccount,
 	})
 }
 
-// RoundTrip counts the exchange as in flight until the ReverseProxy has closed its response body,
-// streamed to the end or cut off.
+// RoundTrip counts the exchange as in flight from the moment it holds an account until the
+// ReverseProxy has closed its response body, streamed to the end or cut off.
 func (p *codexProxy) RoundTrip(req *http.Request) (*http.Response, error) {
-	idle, end := p.begin()
-	resp, err := p.exchange(req, idle)
+	resp, end, err := p.exchange(req)
 	if err != nil {
 		end()
 		return nil, err
@@ -155,13 +154,14 @@ func (p *codexProxy) RoundTrip(req *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
-// begin marks an exchange in flight and reports whether the proxy was idle before it: nothing in
-// flight and the last exchange over for codexIdleRepick. end marks it over, once however often it
-// is called.
-func (p *codexProxy) begin() (idle bool, end func()) {
+// claim marks an exchange as one that holds an account and reports whether the proxy was idle before
+// it: no other exchange holding one, and the last one over for codexIdleRepick. Caller holds p.mu, so
+// the decision and the pick it leads to are one step: of two requests after a gap, the first to pick
+// re-picks and the second follows it. end releases the claim, once however often it is called.
+func (p *codexProxy) claim(now time.Time) (idle bool, end func()) {
 	p.activity.Lock()
 	defer p.activity.Unlock()
-	idle = p.inFlight == 0 && !p.lastEnd.IsZero() && p.now().Sub(p.lastEnd) >= codexIdleRepick
+	idle = p.inFlight == 0 && !p.lastEnd.IsZero() && now.Sub(p.lastEnd) >= codexIdleRepick
 	p.inFlight++
 	return idle, sync.OnceFunc(func() {
 		p.activity.Lock()
@@ -184,22 +184,23 @@ func (h closeHook) Close() error {
 }
 
 // exchange sends one request with the sticky account, or after an idle gap with the one the pool
-// ranks first (repick), and, when the answer is a usage limit or a rejected token, once more with
+// ranks first (first), and, when the answer is a usage limit or a rejected token, once more with
 // whatever replaces it. Every retry decision is made on the status line, before the response goes
 // back to the ReverseProxy, so nothing has reached codex yet; a stream that fails after its 200 is
-// codex's to handle.
-func (p *codexProxy) exchange(req *http.Request, repick bool) (*http.Response, error) {
+// codex's to handle. end releases the exchange's claim on an account.
+func (p *codexProxy) exchange(req *http.Request) (resp *http.Response, end func(), err error) {
+	end = func() {}
 	body, replay, err := keepBody(req)
 	if err != nil {
-		return nil, err
+		return nil, end, err
 	}
-	c, err := p.creds(codexCreds{}, repick)
+	c, end, err := p.first()
 	if err != nil {
-		return nil, err
+		return nil, end, err
 	}
-	resp, err := p.send(req, body, replay, c)
+	resp, err = p.send(req, body, replay, c)
 	if err != nil {
-		return nil, err
+		return nil, end, err
 	}
 	note := ""
 	var next codexCreds
@@ -211,10 +212,10 @@ func (p *codexProxy) exchange(req *http.Request, repick bool) (*http.Response, e
 		}
 		p.bench(c.codexAccount, until, reason)
 		note = fmt.Sprintf("%s: %s, benched until %s", c.Email, reason, until.Local().Format("02.01. 15:04"))
-		next, err = p.creds(codexCreds{}, false)
+		next, err = p.creds(codexCreds{})
 	case http.StatusUnauthorized:
 		note = c.Email + ": token rejected"
-		next, err = p.creds(c, false)
+		next, err = p.creds(c)
 	}
 	if note != "" {
 		var again string
@@ -226,7 +227,7 @@ func (p *codexProxy) exchange(req *http.Request, repick bool) (*http.Response, e
 		note = " (" + note + again + ")"
 	}
 	log.Printf("vibemon codex proxy: %s %s %d as %s%s", req.Method, req.URL.Path, resp.StatusCode, c.Email, note)
-	return resp, nil
+	return resp, end, nil
 }
 
 func (p *codexProxy) send(req *http.Request, body []byte, replay bool, c codexCreds) (*http.Response, error) {
@@ -236,15 +237,29 @@ func (p *codexProxy) send(req *http.Request, body []byte, replay bool, c codexCr
 	return p.next.RoundTrip(out)
 }
 
-// creds returns the account to send with. rejected, when set, is what upstream has just answered
-// 401 to: that account is refreshed (or picks up what codex refreshed meanwhile) before it is used
-// again. repick drops the sticky account's claim to go first (order). The lock is held across the
-// reads and a refresh on purpose: a burst waits for one keychain read and one refresh instead of
-// starting one each.
-func (p *codexProxy) creds(rejected codexCreds, repick bool) (codexCreds, error) {
+// first is the account an exchange starts on, picked afresh when the proxy was idle (claim).
+func (p *codexProxy) first() (codexCreds, func(), error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()
+	idle, end := p.claim(now)
+	c, err := p.credsLocked(codexCreds{}, idle, now)
+	return c, end, err
+}
+
+// creds is the account to send again with after a limit or a rejected token.
+func (p *codexProxy) creds(rejected codexCreds) (codexCreds, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.credsLocked(rejected, false, p.now())
+}
+
+// credsLocked returns the account to send with. rejected, when set, is what upstream has just
+// answered 401 to: that account is refreshed (or picks up what codex refreshed meanwhile) before it
+// is used again. repick drops the sticky account's claim to go first (order). p.mu is held across
+// the reads and a refresh on purpose: a burst waits for one keychain read and one refresh instead of
+// starting one each.
+func (p *codexProxy) credsLocked(rejected codexCreds, repick bool, now time.Time) (codexCreds, error) {
 	if !repick && rejected.token == "" && p.current.token != "" && now.Sub(p.at) < proxyTokenTTL && !codexTokenStale(p.current.token, now) {
 		return p.current, nil
 	}

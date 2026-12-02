@@ -123,7 +123,10 @@ unverified, so the Codex proxy must not move a running conversation for balance.
 As built: "idle" is nothing in flight, a stream counting until the ReverseProxy closes its body,
 and the last exchange over for `codexIdleRepick`, rather than only the time since the last request
 arrived: a reasoning stream that runs for minutes followed by a tool call would otherwise read as a
-gap. `codexPool(current)` takes the sticky key for rank's `Current` and lists the accounts in the
+gap. An exchange counts from the moment it picks its account, and the idle decision is taken in the
+same step under `p.mu` (`claim`), so of two requests after a gap the first to pick re-picks and the
+second follows it (review round 1: deciding at arrival let a request still sending its body re-pick
+after another had gone out on the old account). `codexPool(current)` takes the sticky key for rank's `Current` and lists the accounts in the
 order of the pass at exec's ceiling, the ones only the uncapped pass admits after them, so the proxy
 and exec agree on the order wherever the auto slot puts the accounts. The uncapped pass has a budget
 too, `min(+Inf, 100 - reserve)`, so an account at 100% is no longer a last resort even without a
