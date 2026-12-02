@@ -109,6 +109,9 @@ Consequences, decided while building it:
 
 ### Staying put (Claude)
 
+Superseded on 02.12.2026: the login is never switched for balance any more, see "02.12.2026:
+sessions never move for balance" below. What follows is the first version.
+
 Every switch of the active login costs the prompt cache of every running session, so the ranking
 must not follow each percent.
 
@@ -173,7 +176,7 @@ moves every session at once and each loses its prompt cache.
    plus replay as today, now re-assigning this session; the account's other sessions follow on
    their own next request), (b) the account is no longer runnable for the pool: benched, needs a
    login or over its budget (the reserve is hard, so a running session does move at the budget),
-   or (c) the session was idle for `sessionIdleRepick = 60 * time.Minute` (the prompt cache is gone
+   or (c) (dropped on 02.12.2026, see below) the session was idle for `sessionIdleRepick = 60 * time.Minute` (the prompt cache is gone
    by then, the extended TTL is 1 h): the next request re-assigns by rule 2 with the margin in
    favour of the old account. A 401 on a parked account's token re-assigns the request once, the way
    a limit does, without a bench.
@@ -202,7 +205,7 @@ moves every session at once and each loses its prompt cache.
    it may have become the login meanwhile (review round 1).
 6. Assignments survive a restart in `stateDir()/sessions.json`, written when an assignment changes
    and when a session's "last seen" has moved `sessionSeenWrite = 10 * time.Minute` past what was
-   written, never on every request; entries not seen for 24 h are dropped. After a restart the
+   written, never on every request; entries not seen for 24 h are dropped (30 days since 02.12.2026). After a restart the
    stored "last seen" holds (review round 1: the first version restarted it, which made every
    remembered session live for an hour, and dropped a session running for a day without any other
    change).
@@ -211,7 +214,7 @@ moves every session at once and each loses its prompt cache.
    `monitor.penalise` backoff holds as for any poll. When the app's own proxy did not start (a
    separate `vibemon proxy` holds the port), the monitor reads that proxy's `sessions.json` for the
    counts and the fast poll, allowing for the up to `sessionSeenWrite` its Seen lags (review round 1).
-8. `autoRotate` stays as planned; it now matters for sessions off the proxy and for requests
+8. (Superseded on 02.12.2026, see below.) `autoRotate` stays as planned; it now matters for sessions off the proxy and for requests
    without a session id. A switch by hand no longer moves a session on the proxy: it keeps its
    account, and the switch notice says so.
 9. Codex proxy: unchanged (idle re-pick). A comparable Codex session header is a follow-up, not
@@ -224,6 +227,38 @@ dashboard show the sessions an account served in the last hour beside its turns.
 Settings decisions (MaPa, 02.12.2026): which accounts keep a reserve is chosen in the settings
 window, nothing is preset. The reserve input per account row (Claude and Codex) is off until its
 toggle is ticked, which sets 25; the number can then be changed.
+
+## 02.12.2026: sessions never move for balance
+
+MaPa got "Claude can't use thinking from another organization" in a running session right after the
+install re-placed it. Thinking blocks of Fable 5.2, Mythos 5.2, Sonnet 5.5 and Haiku 5.5 work only
+in the organization that produced them; on another one the API drops them without an error and
+Claude answers without that reasoning, and back on the original they are read again
+(https://platform.claude.com/docs/en/build-with-claude/preserved-thinking). Each of MaPa's Claude
+accounts is its own organization. So an account change costs a session its reasoning, not only its
+prompt cache, and the premise of the idle re-pick ("the cache is gone after an hour anyway") was
+wrong. Balancing now decides where new work starts, never where running work goes.
+
+- Sessions: no idle re-pick. A session keeps its account for as long as that account is runnable,
+  however long it was silent. One that had to move (a limit, a bench, its reserve's budget, a dead
+  login) stays on the new account; returning to the first one is an idea in `TODO.md`.
+  `sessionIdleRepick` became `sessionLoadWindow` (still 60 min), which only counts load for the
+  spread of new sessions and the panel's counts.
+- `sessionForget` is 30 days instead of 24 h, so a session resumed days later lands on its account
+  again. An entry is about 130 bytes, a write (marshal, fsync, rename) about 4 ms at a few hundred
+  entries and 8 ms at 10000; a busy month is a few thousand. `sessionBookCap = 10000` drops the
+  least recently seen beyond that, against a client that invents ids.
+- `autoRotate`: no balance switch of the login. With auto-switch armed the login is left only when
+  it is not usable (a limit, a bench, a dead login, over its budget and not held by hand), then for
+  the first account in the ranking as before, at most once per `autoSwitchCooldown`. The pace margin
+  for the login and `balanceDwell` are gone, and the monitor and `moveOffLimit` no longer pass the
+  login as `Current`. Three of MaPa's nine running sessions were off the proxy and followed the
+  login, so each balance switch took their reasoning. Review round 1's MINOR at monitor.go:404
+  ("consider leaving the login where it is unless it cannot go on") was right.
+- `stayPut` and `switchMargin` stay for the Codex proxy's idle re-pick and the spread of new
+  sessions. The Codex proxy is unchanged (`codexIdleRepick`).
+- The tray item reads "Auto-switch when the account runs out"; README, CLAUDE.md, the settings hint,
+  the switch notices and `vibemon proxy`'s help no longer promise a balance switch or a 60 min rule.
 
 ## Surfaces
 

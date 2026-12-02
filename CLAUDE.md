@@ -56,6 +56,15 @@ token the vault does not hold) is read again before it decides (`activeKey`). Th
 sessions off the proxy and requests without a session id still run on the login. When the keychain
 cannot be read at all, nothing is placed and nothing refreshed: the client's own credentials go out.
 
+**Never move running work for balance.** Thinking blocks of Fable 5.2, Mythos 5.2, Sonnet 5.5 and
+Haiku 5.5 are bound to the organization that produced them, and every Claude account is its own
+organization: on another account the API drops them without an error and Claude answers without that
+reasoning (https://platform.claude.com/docs/en/build-with-claude/preserved-thinking; MaPa got "Claude
+can't use thinking from another organization" in a running session on 02.12.2026, right after an
+install re-placed it). So a session on the proxy keeps its account for as long as that account can
+run, however long it was silent, and auto-switch leaves Claude Code's login only when it cannot go
+on, since the sessions off the proxy follow the login. Balancing decides where new work starts.
+
 Related: shell out to `/usr/bin/security` rather than calling `SecItem*` via cgo. Claude Code
 created the keychain item through that same binary, so its ACL already trusts it and reads/writes
 never prompt. A native call from our own binary is a different app and may raise a prompt.
@@ -140,17 +149,17 @@ ChatGPT logins are a second account kind and share none of the Claude machinery.
 | `accounts.go` | vault, account kinds, Claude Code state, switch/capture/forget, plan labels |
 | `api.go` | `/api/oauth/usage`, `/api/oauth/profile`, token refresh |
 | `codex.go` | Codex homes, `auth.json` read and refresh, wham usage, the `codex login` wrapper, child env |
-| `monitor.go` | the poll loop (accounts serving proxied sessions every tick, like the active one), auto-switch (first usable in the order with the active account as `Current`, balance switches `balanceDwell` apart, a login made by hand holds up to the real limit, `noteLogin` records one vibemon did not make), backoff and the state every view renders |
+| `monitor.go` | the poll loop (accounts serving proxied sessions every tick, like the active one), auto-switch (leaves the login only when it cannot go on, for the first usable in the order, at most once per `autoSwitchCooldown`; a login made by hand holds up to the real limit, `noteLogin` records one vibemon did not make), backoff and the state every view renders |
 | `gui.go` | macOS only: systray, panel and settings windows around a monitor |
 | `headless_linux.go` | a bare `vibemon` on Linux: proxies, monitor and dashboard in the foreground |
-| `prefs.go` | prefs.json: display, auto-switch, the account orders, reserves and per-project policies; `rankAccounts` expands the `auto` slot (by pace, highest first; `stayPut` keeps the account in use first within `switchMargin`); an empty order is the slot alone |
+| `prefs.go` | prefs.json: display, auto-switch, the account orders, reserves and per-project policies; `rankAccounts` expands the `auto` slot (by pace, highest first; `stayPut` keeps the account in use first within `switchMargin`, for the Codex proxy's sticky account); an empty order is the slot alone |
 | `pace.go` | the one place a limit window is judged: the gating windows, `spentGauge` against the budget (the ceiling, never past the reserve), a window's pace and an account's `standing` |
 | `exec.go` | `vibemon exec`: interactive pass-through or the headless limit-and-resume loop |
 | `fleet.go` | `fleet.json` ledger (turns, benches, usage cache, `loginRecord`: who made the login and whether by hand, the one source of a hold for the app and a separate proxy), flock-based locks, account ranking (`rank`, one function for exec, pick, auto-switch and both proxies: `judgeAll` gives every account its verdict and standing, then the order places them; `switchPick` is auto-switch and the auth proxy, `codexPick` the Codex proxy) |
 | `history.go` | `history.jsonl`: one usage sample per account per poll, feeds the dashboard charts |
 | `web.go` | the dashboard on `127.0.0.1:6660`: columns, rundown charts as server-side SVG, htmx swaps |
 | `proxy.go` | the auth proxy on `127.0.0.1:6661`: a request with a Claude Code session id leaves with its session's account (`sessions.go`), any other with the active account's token (read-only, 5 s cache, dropped on a 401); a usage-limit 429 (`anthropic-ratelimit-unified-status: rejected`) benches the account and, when it is the active login, switches to the first usable one in the order (`moveOffLimit`, one switch per burst, never back to an account the same request was refused on, at most as many passes as accounts) and sends the request again, until an account answers; inside the proxy an account is its token, never its uuid; the replay pieces both proxies share. A switch writes the keychain first and `~/.claude.json` second, and the proxy takes no lock, so a read can tear: `activeCreds` re-reads the identity around the token, which only rules out an old token with a new identity; a new token with the old identity passes, and `moveOffLimit` catches it by deciding under vault.lock, by the refused token, which account was refused. That token decision is load-bearing: do not drop it as redundant with the uuid |
-| `sessions.go` | session affinity on the auth proxy: `sessionBook` (session id to account, `sessions.json`, written when an assignment changes and at most every 10 minutes per session otherwise, a day without the session forgets it), `assignSession` (named accounts in list order; among the auto slot's, the fewest live sessions within `switchMargin` of the first; an idle session's old account kept within the margin), `parkedCreds` and `refreshForSession` (rule 6, refreshes backed off by `backoffs`), `activeKey` (a read a switch may have torn is read again), `loginFallback` (the hard reserve: 429 from the proxy) |
+| `sessions.go` | session affinity on the auth proxy: `sessionBook` (session id to account, `sessions.json`, written when an assignment changes and at most every 10 minutes per session otherwise, 30 days without the session forget it, capped at `sessionBookCap`; a session keeps its account for as long as it can run, however long it was silent), `assignSession` (named accounts in list order; among the auto slot's, the fewest sessions seen within `sessionLoadWindow` within `switchMargin` of the first), `parkedCreds` and `refreshForSession` (rule 6, refreshes backed off by `backoffs`), `activeKey` (a read a switch may have torn is read again), `loginFallback` (the hard reserve: 429 from the proxy) |
 | `codexproxy.go` | the Codex auth proxy on `127.0.0.1:6662`: codex's model traffic leaves with a pooled ChatGPT account (exec's Codex order, sticky while requests keep coming; only after `codexIdleRepick` with nothing in flight does the next request pick by pace, so a conversation is never moved for balance), a limit benches and sends the request again on the next account, a reserve is never the last resort, WebSockets get 426 |
 | `limits.go` | limit message classifier and reset-time parser |
 | `icon.go` | macOS only: the CRT tray glyph, drawn in code |
@@ -242,7 +251,7 @@ recorded it on 31.10.2026 (status rejected, reset, claim seven_day), but the swi
 onto the next account have only run against local stand-ins, and so has a per-model or 5h refusal
 (assumed to carry status rejected too); the `auto` slot's tie handling, which assumes the API's
 jitter in a reset time stays sub-second (seen so, not documented); pace balancing against real usage
-(the 1.25 margin, the 15 minute dwell and the 10 minute Codex idle gap are judgement, not measured;
+(the 1.25 margin and the 10 minute Codex idle gap are judgement, not measured;
 a reserve was only ever exercised against cached numbers); session affinity against the real API:
 the session header was seen on Claude Code 2.1.334 requests against a capture server, but a
 session on a parked account's vault token, its refresh through the proxy, the spread of parallel

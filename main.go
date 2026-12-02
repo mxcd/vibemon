@@ -134,9 +134,9 @@ func usageText() {
                            the same for a ChatGPT account, under its own CODEX_HOME
   vibemon proxy            run both auth proxies in the foreground (the menu bar app runs them too):
                            with ANTHROPIC_BASE_URL=http://127.0.0.1:6661, each Claude Code
-                           session keeps its own account until a usage limit, the account's
-                           reserve or 60 minutes of silence moves it; requests without a
-                           session id use Claude Code's login;
+                           session keeps its own account, however long it is silent, until
+                           that account cannot run (a usage limit, a bench, its reserve);
+                           requests without a session id use Claude Code's login;
                            codex -c openai_base_url=http://127.0.0.1:6662/backend-api/codex
                            runs on the pooled ChatGPT accounts, moving on when a limit hits
   vibemon serve [--config <file>]
