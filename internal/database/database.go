@@ -180,6 +180,19 @@ func (d *Database) InTransaction(ctx context.Context, operation func(ctx context
 	return transaction.Commit(ctx)
 }
 
+// AfterCommit runs work once the transaction in ctx committed, never when it rolls back; without a
+// transaction at once. For what no rollback could undo: forgetting a credential in the vault (review
+// round 1, finding 26).
+func (d *Database) AfterCommit(ctx context.Context, work func()) {
+	if transaction := transactionFrom(ctx); transaction != nil {
+		transaction.mutex.Lock()
+		transaction.afterCommit = append(transaction.afterCommit, work)
+		transaction.mutex.Unlock()
+		return
+	}
+	work()
+}
+
 // Touch reports that a write changed tables: on the transaction in ctx, published when it commits,
 // or at once without one.
 func (d *Database) Touch(ctx context.Context, tables ...string) {

@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -137,5 +138,40 @@ func TestServeKeyRefusals(t *testing.T) {
 	// A run token still passes beside the keys.
 	if w := send(s, kindClaude, 1); w.Code != 200 {
 		t.Fatalf("a run token with keys admitted: %d %s", w.Code, w.Body)
+	}
+}
+
+// Review round 1, finding 19: one key runs at most keyRunsMaximum sessions at once.
+func TestServeKeysBoundTheirRuns(t *testing.T) {
+	s, _ := proxyServe(t, claudeLogins("a@x.io"), ordered(nil, "a@x.io"), nil)
+	var reads atomic.Int32
+	s.keys = keyAdmission(&reads, nil)
+	for i := range keyRunsMaximum {
+		if w := sendWithKey(s, "vmk_ada", fmt.Sprintf("session-%d", i)); w.Code != 200 {
+			t.Fatalf("session %d: %d", i, w.Code)
+		}
+	}
+	if w := sendWithKey(s, "vmk_ada", "one-too-many"); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("one session above the bound: %d %s", w.Code, w.Body)
+	}
+	if w := sendWithKey(s, "vmk_ada", "session-3"); w.Code != 200 {
+		t.Fatalf("a running session goes on: %d", w.Code)
+	}
+}
+
+// Finding 20: ForgetUsable makes the next request ask which accounts the user may use.
+func TestForgetUsableAsksAgain(t *testing.T) {
+	s, _ := proxyServe(t, claudeLogins("a@x.io", "b@x.io"), ordered(nil, "a@x.io", "b@x.io"), nil)
+	var reads atomic.Int32
+	s.keys = keyAdmission(&reads, map[string]bool{"u-b@x.io": true})
+	sendWithKey(s, "vmk_bob", "s1")
+	sendWithKey(s, "vmk_bob", "s1")
+	if reads.Load() != 1 {
+		t.Fatalf("read %d times within the cache", reads.Load())
+	}
+	(&Serve{server: s}).ForgetUsable()
+	sendWithKey(s, "vmk_bob", "s1")
+	if reads.Load() != 2 {
+		t.Fatalf("after ForgetUsable: read %d times", reads.Load())
 	}
 }

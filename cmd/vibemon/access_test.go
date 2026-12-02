@@ -48,7 +48,7 @@ func TestEveryRouteAuthorizes(t *testing.T) {
 			map[string]int{"admin": created, "admin write key": created}},
 		// Bob does not own the admins' account: he may not see it, so it does not exist for him.
 		{"PUT", "/api/v1/accounts/" + account + "/reserve", map[string]any{"percent": 20},
-			map[string]int{"user": 404, "admin": none, "write key": 404, "admin write key": none}},
+			map[string]int{"admin": none, "admin write key": none}},
 		{"POST", "/api/v1/accounts/" + account + "/shares", map[string]any{"userId": carolID},
 			map[string]int{"user": 404, "admin": none, "write key": 404, "admin write key": none}},
 		{"DELETE", "/api/v1/accounts/" + account + "/shares/" + carolID, nil,

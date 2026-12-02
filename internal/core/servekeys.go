@@ -36,12 +36,24 @@ var (
 // ended holo run.
 const keyRunIdle = 24 * time.Hour
 
+// keyRunsMaximum bounds the live runs of one key (review round 1, finding 19): every new session id
+// makes a run, and a run fills an account's share of live runs and lives in runs.json.
+const keyRunsMaximum = 32
+
 // usableFor caches a user's usable accounts briefly: pick runs per request and per move, and a share
 // taken back reaches the next request at most this late.
 const usableFor = 5 * time.Second
 
 // AdmitKeys lets users' API keys through the public listener.
 func (s *Serve) AdmitKeys(admission *KeyAdmission) { s.server.keys = admission }
+
+// ForgetUsable drops every cached list of usable accounts: a share, an owner or a role changed, and
+// the next request of every key asks again (review round 1, finding 20).
+func (s *Serve) ForgetUsable() {
+	s.server.mu.Lock()
+	defer s.server.mu.Unlock()
+	clear(s.server.usable)
+}
 
 // presentedCredential is what a request authenticates with: a bearer, else x-api-key.
 func presentedCredential(header http.Header) string {
@@ -106,6 +118,15 @@ func (s *server) enterAs(tok runToken, userID, keyID string) bool {
 	defer s.mu.Unlock()
 	r := s.runs[tok.Worker]
 	if r == nil {
+		live := 0
+		for worker, other := range s.runs {
+			if other.APIKeyID == keyID && s.liveLocked(worker, other, now) {
+				live++
+			}
+		}
+		if live >= keyRunsMaximum {
+			return false
+		}
 		r = &run{UserID: userID, APIKeyID: keyID, FirstAt: now}
 		s.runs[tok.Worker] = r
 	}

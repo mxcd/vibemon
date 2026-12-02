@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"log"
 	"slices"
 	"strings"
 
@@ -41,23 +42,26 @@ type PoolServiceOptions struct {
 	Pool              Pool
 	AccountRepository *repository.AccountRepository
 	UserRepository    *repository.UserRepository
+	UnitOfWork        UnitOfWork
 	Clock             Clock
 }
 
 // PoolService shows each user the accounts they may use and lets owners and admins change them.
 type PoolService struct {
-	pool     Pool
-	accounts *repository.AccountRepository
-	users    *repository.UserRepository
-	now      Clock
+	pool       Pool
+	accounts   *repository.AccountRepository
+	users      *repository.UserRepository
+	unitOfWork UnitOfWork
+	now        Clock
 }
 
 // NewPoolService builds the service.
 func NewPoolService(options *PoolServiceOptions) (*PoolService, error) {
-	if options == nil || options.Pool == nil || options.AccountRepository == nil || options.UserRepository == nil {
-		return nil, errors.New("service: PoolServiceOptions needs the Pool, the AccountRepository and the UserRepository")
+	if options == nil || options.Pool == nil || options.AccountRepository == nil || options.UserRepository == nil || options.UnitOfWork == nil {
+		return nil, errors.New("service: PoolServiceOptions needs the Pool, the AccountRepository, the UserRepository and the UnitOfWork")
 	}
-	return &PoolService{pool: options.Pool, accounts: options.AccountRepository, users: options.UserRepository, now: clockOr(options.Clock)}, nil
+	return &PoolService{pool: options.Pool, accounts: options.AccountRepository, users: options.UserRepository,
+		unitOfWork: options.UnitOfWork, now: clockOr(options.Clock)}, nil
 }
 
 // access is who owns and who shares every account, read once per call.
@@ -264,7 +268,8 @@ func (s *PoolService) AddAccount(ctx context.Context, input AddAccountInput) (*m
 	return &account, nil
 }
 
-// RemoveAccount forgets an account the acting user manages, with its owner and its shares.
+// RemoveAccount forgets an account the acting user manages, with its owner and its shares; the vault
+// forgets it once that committed, since no rollback brings a credential back.
 func (s *PoolService) RemoveAccount(ctx context.Context, key string) error {
 	if err := s.mustManage(ctx, key); err != nil {
 		return err
@@ -272,16 +277,29 @@ func (s *PoolService) RemoveAccount(ctx context.Context, key string) error {
 	if err := s.accounts.Forget(ctx, key); err != nil {
 		return err
 	}
-	return s.pool.Remove(key)
+	s.unitOfWork.AfterCommit(ctx, func() {
+		if err := s.pool.Remove(key); err != nil {
+			log.Printf("vibemon serve: forget %s in the vault: %v", key, err)
+		}
+	})
+	return nil
 }
 
-// SetReserve keeps a share of an account the acting user manages out of the pool.
+// SetReserve keeps a share of an account out of the pool; admins only, since it ranks every user's
+// runs (plan D8, review round 1, finding 28).
 func (s *PoolService) SetReserve(ctx context.Context, key string, percent float64) error {
 	if percent < 0 || percent > 100 {
 		return model.Invalid("a reserve is 0 to 100 percent")
 	}
-	if err := s.mustManage(ctx, key); err != nil {
+	who, err := acting(ctx)
+	if err != nil {
 		return err
+	}
+	if !who.Admin {
+		return model.ErrForbidden
+	}
+	if !s.exists(key) {
+		return model.ErrNotFound
 	}
 	return s.pool.SetReserve(key, percent)
 }

@@ -64,6 +64,9 @@ func (s *HandoverService) Import(ctx context.Context, raw []byte) (*HandoverRece
 	if err != nil {
 		return nil, model.Invalid(err.Error())
 	}
+	if !who.Admin {
+		handover.Reserves = nil // reserves rank every user's runs: an admin's to set (plan D8)
+	}
 	filing, err := s.pool.ImportHandover(handover, s.mayReplace(ctx, who.UserID, who.Admin))
 	if err != nil {
 		return nil, err

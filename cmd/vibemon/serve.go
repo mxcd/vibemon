@@ -116,6 +116,7 @@ func runServe(args []string) error {
 		defer app.close()
 		engine.MountApp(app.router)
 		engine.AdmitKeys(keyAdmission(app.services))
+		followAccessChanges(ctx, app, engine.ForgetUsable)
 		engine.AddReadiness(app.database.Ping)
 		if err := engine.UseHistory(startDatabaseHistory(ctx, app.repositories.history)); err != nil {
 			engine.Close()
@@ -286,7 +287,7 @@ func newServices(c *configuration, db *database.Database, repositories *reposito
 	set.keys, failures[1] = service.NewAPIKeyService(&service.APIKeyServiceOptions{APIKeyRepository: repositories.keys,
 		UserRepository: repositories.users})
 	set.pool, failures[2] = service.NewPoolService(&service.PoolServiceOptions{Pool: options.Pool, AccountRepository: repositories.accounts,
-		UserRepository: repositories.users})
+		UserRepository: repositories.users, UnitOfWork: db})
 	set.audit, failures[3] = service.NewAuditService(&service.AuditServiceOptions{AuditRepository: repositories.audit})
 	return &set, errors.Join(failures[:]...)
 }
@@ -389,6 +390,35 @@ func (h *databaseHistory) write(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// followAccessChanges acts on a committed change of who may do what (review round 1, finding 20): the
+// proxy asks again which accounts a key's user may use, and every socket re-validates its identity,
+// so an unshare, a demotion or a deactivation reaches inference and open pages at once.
+func followAccessChanges(ctx context.Context, app *application, forgetUsable func()) {
+	changed := make(chan struct{}, 1)
+	go func() {
+		_ = app.database.Feed().Run(ctx, func(change livewire.Change) {
+			switch change.Table {
+			case repository.TableUsers, repository.TableAccountOwners, repository.TableAccountShares, repository.TableAPIKeys:
+				forgetUsable()
+				select {
+				case changed <- struct{}{}:
+				default:
+				}
+			}
+		}, func() {})
+	}()
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-changed:
+				app.engine.RevalidateAll()
+			}
+		}
+	}()
 }
 
 // pumpPoolChanges publishes the virtual table pool when the engine's state changed, at most twice a

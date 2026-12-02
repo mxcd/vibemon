@@ -26,3 +26,6 @@ UPDATE users SET active = sqlc.arg(active), updated_at = sqlc.arg(updated_at) WH
 
 -- name: CountActiveAdmins :one
 SELECT count(*) FROM users WHERE role = 'admin' AND active;
+
+-- name: LockAdmins :exec
+UPDATE users SET updated_at = updated_at WHERE role = 'admin';

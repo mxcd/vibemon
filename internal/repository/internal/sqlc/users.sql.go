@@ -144,6 +144,15 @@ func (q *Queries) ListUsers(ctx context.Context, pageLimit int64) ([]User, error
 	return items, nil
 }
 
+const lockAdmins = `-- name: LockAdmins :exec
+UPDATE users SET updated_at = updated_at WHERE role = 'admin'
+`
+
+func (q *Queries) LockAdmins(ctx context.Context) error {
+	_, err := q.db.ExecContext(ctx, lockAdmins)
+	return err
+}
+
 const setUserActive = `-- name: SetUserActive :execrows
 UPDATE users SET active = ?1, updated_at = ?2 WHERE id = ?3
 `

@@ -84,10 +84,11 @@ func TestOwnersShareAccounts(t *testing.T) {
 	if err != nil || !usable[added.ID] || len(usable) != 1 {
 		t.Fatalf("carol may send with %v, %v", usable, err)
 	}
-	carol.must(http.MethodPut, "/api/v1/accounts/"+added.ID+"/reserve", map[string]any{"percent": 10}, http.StatusForbidden, nil)
 	carol.must(http.MethodDelete, "/api/v1/accounts/"+added.ID, nil, http.StatusForbidden, nil)
-	bob.must(http.MethodPut, "/api/v1/accounts/"+added.ID+"/reserve", map[string]any{"percent": 25}, http.StatusNoContent, nil)
-	bob.must(http.MethodPut, "/api/v1/accounts/"+added.ID+"/reserve", map[string]any{"percent": 101}, http.StatusBadRequest, nil)
+	// Reserves rank every user's runs: an admin's to set, not the owner's (plan D8).
+	bob.must(http.MethodPut, "/api/v1/accounts/"+added.ID+"/reserve", map[string]any{"percent": 25}, http.StatusForbidden, nil)
+	ada.must(http.MethodPut, "/api/v1/accounts/"+added.ID+"/reserve", map[string]any{"percent": 25}, http.StatusNoContent, nil)
+	ada.must(http.MethodPut, "/api/v1/accounts/"+added.ID+"/reserve", map[string]any{"percent": 101}, http.StatusBadRequest, nil)
 
 	if emails := ada.overview().emails(); len(emails) != 3 {
 		t.Fatalf("the admin sees every account: %v", emails)
@@ -121,7 +122,7 @@ func TestOwnersShareAccounts(t *testing.T) {
 		}
 		actions = append(actions, entry.Action)
 	}
-	for _, want := range []string{"createUser", "addAccount", "shareAccount", "setReserve", "unshareAccount", "removeAccount"} {
+	for _, want := range []string{"createUser", "addAccount", "shareAccount", "unshareAccount", "removeAccount"} {
 		if !slices.Contains(actions, want) {
 			t.Errorf("no %s in bob's audit: %v", want, actions)
 		}

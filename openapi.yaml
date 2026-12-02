@@ -1280,7 +1280,7 @@
     },
     "/api/v1/accounts/{id}/reserve": {
       "put": {
-        "description": "Keeps a percent of every window of an account the caller owns out of the pool; 0 removes it.",
+        "description": "Keeps a percent of every window of an account out of the pool; 0 removes it. Admins only.",
         "operationId": "setReserve",
         "parameters": [
           {

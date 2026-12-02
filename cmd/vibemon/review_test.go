@@ -1,9 +1,17 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"net/http"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/mxcd/vibemon/internal/actor"
+	"github.com/mxcd/vibemon/internal/model"
 )
 
 // Regression tests of review round 1: each proof of a BLOCKER or MAJOR finding, turned around.
@@ -108,5 +116,70 @@ func TestDashboardSecurityHeaders(t *testing.T) {
 		if !strings.Contains(response.Header.Get(header), want) {
 			t.Errorf("%s: %q", header, response.Header.Get(header))
 		}
+	}
+}
+
+// Finding 18: a user who is no admin gets the active users' ids and names, nothing more.
+func TestUsersListShowsNonAdminsNamesOnly(t *testing.T) {
+	app := startTestApplication(t, "")
+	ada, bob := app.signIn(t, "ada"), app.signIn(t, "bob")
+	var list struct {
+		Items []struct {
+			Email string `json:"email"`
+			Name  string `json:"name"`
+			Role  string `json:"role"`
+		} `json:"items"`
+	}
+	bob.must(http.MethodGet, "/api/v1/users", nil, http.StatusOK, &list)
+	for _, user := range list.Items {
+		if user.Email != "" || user.Role != "" || user.Name == "" {
+			t.Fatalf("bob sees %+v", user)
+		}
+	}
+	ada.must(http.MethodGet, "/api/v1/users", nil, http.StatusOK, &list)
+	if list.Items[0].Email == "" {
+		t.Fatal("the admin lost the emails")
+	}
+}
+
+// Finding 20: a committed change of a share tells the proxy to ask again.
+func TestAccessChangesReachTheProxyAtOnce(t *testing.T) {
+	app := startTestApplication(t, "")
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	var forgot atomic.Int32
+	followAccessChanges(ctx, app.application, func() { forgot.Add(1) })
+	time.Sleep(50 * time.Millisecond) // the feed's subscription is in place
+	ada := app.signIn(t, "ada")
+	carolID := app.signIn(t, "carol").me()
+	before := forgot.Load()
+	ada.must(http.MethodPost, "/api/v1/accounts/11111111-1111-4111-8111-111111111111/shares", map[string]any{"userId": carolID}, http.StatusNoContent, nil)
+	ada.must(http.MethodDelete, "/api/v1/accounts/11111111-1111-4111-8111-111111111111/shares/"+carolID, nil, http.StatusNoContent, nil)
+	deadline := time.Now().Add(5 * time.Second)
+	for forgot.Load() < before+2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if forgot.Load() < before+2 {
+		t.Fatalf("the proxy was told %d times", forgot.Load()-before)
+	}
+}
+
+// Finding 26: an account removed inside a transaction that rolls back stays in the vault.
+func TestRemovedAccountStaysWhenTheTransactionRollsBack(t *testing.T) {
+	app := startTestApplication(t, "")
+	ada := app.signIn(t, "ada")
+	adaID := ada.me()
+	failed := errors.New("a later call of the batch failed")
+	err := app.database.InTransaction(actor.WithUser(context.Background(), adaID, true), func(ctx context.Context) error {
+		if err := app.services.pool.RemoveAccount(ctx, "11111111-1111-4111-8111-111111111111"); err != nil {
+			return err
+		}
+		return failed
+	})
+	if !errors.Is(err, failed) {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(app.pool.Accounts(), func(a model.PoolAccount) bool { return a.Key == "11111111-1111-4111-8111-111111111111" }) {
+		t.Fatal("the vault forgot an account whose removal rolled back")
 	}
 }

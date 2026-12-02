@@ -99,8 +99,8 @@ func newRegistry(c *controllers, observer livewire.Observer, startUnit livewire.
 			Check:       authorization.CanWrite(), Handle: c.removeAccount,
 		}),
 		livewire.NewMutation("setReserve", http.MethodPut, "/accounts/{id}/reserve", &livewire.MutationOptions[api.AccountParameters, api.ReserveRequest, livewire.NoContent]{
-			Description: "Keeps a percent of every window of an account the caller owns out of the pool; 0 removes it.",
-			Check:       authorization.CanWrite(), Handle: c.setReserve,
+			Description: "Keeps a percent of every window of an account out of the pool; 0 removes it. Admins only.",
+			Check:       authorization.CanAdminister(), Handle: c.setReserve,
 		}),
 		livewire.NewMutation("shareAccount", http.MethodPost, "/accounts/{id}/shares", &livewire.MutationOptions[api.AccountParameters, api.ShareRequest, livewire.NoContent]{
 			Description: "Lets a user send model requests with an account the caller owns.",

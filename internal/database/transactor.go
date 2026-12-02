@@ -19,8 +19,9 @@ type Transaction struct {
 	tx       *sql.Tx
 	executor Executor
 
-	mutex   sync.Mutex
-	touched map[string]struct{}
+	mutex       sync.Mutex
+	touched     map[string]struct{}
+	afterCommit []func()
 }
 
 // Begin begins the engine's transaction (livewire.Transactor): a read is READ ONLY and, on
@@ -55,8 +56,12 @@ func (t *Transaction) Commit(context.Context) error {
 	}
 	t.mutex.Lock()
 	tables := slices.Sorted(maps.Keys(t.touched))
+	after := t.afterCommit
 	t.mutex.Unlock()
 	t.database.feed.Publish(tables...)
+	for _, run := range after {
+		run()
+	}
 	return nil
 }
 

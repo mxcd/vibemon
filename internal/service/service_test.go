@@ -281,3 +281,29 @@ func TestUnknownKeysCostNothingAKeyWaitsFor(t *testing.T) {
 		t.Fatalf("200 unknown keys and one real one took %s", took)
 	}
 }
+
+// Review round 1, finding 22: two admins demoting each other at once leave one admin, on both
+// dialects (the admins' rows are locked before they are counted).
+func TestTwoDemotionsAtOnceLeaveAnAdmin(t *testing.T) {
+	testdatabase.ForEachDialect(t, func(t *testing.T, db *database.Database) {
+		f := newFixture(t, db)
+		f.users.adminEmails = []string{"ada@example.com", "bob@example.com"}
+		adaContext, ada := f.login(t, "ada", "ada@example.com", true)
+		bobContext, bob := f.login(t, "bob", "bob@example.com", true)
+		for range 5 {
+			var wait sync.WaitGroup
+			wait.Go(func() { _, _ = f.users.SetRole(adaContext, bob.UserID.String(), model.RoleUser) })
+			wait.Go(func() { _, _ = f.users.SetRole(bobContext, ada.UserID.String(), model.RoleUser) })
+			wait.Wait()
+			if admins, err := f.userRepo.CountActiveAdmins(context.Background()); err != nil || admins != 1 {
+				t.Fatalf("admins after two demotions at once: %d, %v", admins, err)
+			}
+			// make both admins again for the next round
+			for _, id := range []string{ada.UserID.String(), bob.UserID.String()} {
+				if err := f.userRepo.SetRole(context.Background(), id, model.RoleAdmin, *f.clock); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	})
+}

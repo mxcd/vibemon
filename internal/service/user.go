@@ -136,12 +136,24 @@ func (s *UserService) Me(ctx context.Context) (*model.User, error) {
 	return s.users.Get(ctx, who.UserID)
 }
 
-// List returns every user: whoever shares an account picks the user from it.
+// List returns the users: every field to an admin; to anyone else the active users with their id and
+// name only, what picking a user to share an account with needs (review round 1, finding 18).
 func (s *UserService) List(ctx context.Context) ([]model.User, error) {
-	if _, err := acting(ctx); err != nil {
+	who, err := acting(ctx)
+	if err != nil {
 		return nil, err
 	}
-	return s.users.List(ctx)
+	users, err := s.users.List(ctx)
+	if err != nil || who.Admin {
+		return users, err
+	}
+	shown := make([]model.User, 0, len(users))
+	for _, user := range users {
+		if user.Active {
+			shown = append(shown, model.User{ID: user.ID, Name: user.Name, Active: true})
+		}
+	}
+	return shown, nil
 }
 
 // SetRole changes a user's role; admins only, and never the last active admin's away.
@@ -199,6 +211,9 @@ func (s *UserService) change(ctx context.Context, id string, apply func(ctx cont
 }
 
 func (s *UserService) notLastAdmin(ctx context.Context) error {
+	if err := s.users.LockAdmins(ctx); err != nil {
+		return err
+	}
 	admins, err := s.users.CountActiveAdmins(ctx)
 	if err != nil {
 		return err

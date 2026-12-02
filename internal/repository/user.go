@@ -97,6 +97,13 @@ func (r *UserRepository) SetActive(ctx context.Context, id string, active bool, 
 	return r.changed(ctx, changed, err)
 }
 
+// LockAdmins takes the row locks of every admin for the rest of the transaction (review round 1,
+// finding 22): on PostgreSQL two demotions at once then count one after the other; SQLite's write
+// transactions are serialized already.
+func (r *UserRepository) LockAdmins(ctx context.Context) error {
+	return mapError(sqlc.New(r.database.Executor(ctx)).LockAdmins(ctx))
+}
+
 // CountActiveAdmins counts the admins who can still sign in.
 func (r *UserRepository) CountActiveAdmins(ctx context.Context) (int, error) {
 	count, err := r.queries(ctx).CountActiveAdmins(ctx)
