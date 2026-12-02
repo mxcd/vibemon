@@ -350,7 +350,7 @@ func (m *menuBar) buildMenu() *application.Menu {
 	}
 
 	if switchable > 1 {
-		menu.AddCheckbox("Auto-switch to the first in the order", m.autoSwitch).
+		menu.AddCheckbox("Auto-switch when the account runs out", m.autoSwitch).
 			OnClick(func(*application.Context) { go m.setAutoSwitch(!m.autoSwitch) })
 	}
 	menu.AddSeparator()

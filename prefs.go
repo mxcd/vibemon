@@ -374,9 +374,8 @@ const (
 	minSwitchHeadroom = 2
 )
 
-// stayPut keeps current, the account in use, first in the pool while it is runnable: every switch of
-// the active login costs each running session its prompt cache, so the pool must not follow each
-// percent. Only an account whose pace beats current's by more than switchMargin, with at least
+// stayPut keeps current, the account in use, first in the pool while it is runnable: every move costs
+// the conversations on that account their prompt cache, so the pool must not follow each percent. Only an account whose pace beats current's by more than switchMargin, with at least
 // minSwitchHeadroom points left, goes ahead of it; the rest keep their order behind it. When current
 // is not runnable, the pool is taken as it is.
 func stayPut(pool []string, cands map[string]candidate, current string) []string {

@@ -264,9 +264,9 @@ func TestRankAccountsKeepsTheAccountInUse(t *testing.T) {
 	}
 }
 
-// The same through rank, on real numbers: the active login stays while another is a little further
-// behind its schedule and gives way once it is clearly so.
-func TestRankKeepsTheActiveLoginWithinTheMargin(t *testing.T) {
+// The same through rank, on real numbers: the account in use (the Codex proxy's sticky one) stays
+// while another is a little further behind its schedule and gives way once it is clearly so.
+func TestRankKeepsTheAccountInUseWithinTheMargin(t *testing.T) {
 	v := testVault()
 	soon := time.Now().Add(84 * time.Hour) // half the week left
 	st := &fleetState{Usage: map[string]Usage{

@@ -13,9 +13,9 @@ import (
 	"time"
 )
 
-// autoRotate on the sandbox's files: it switches only when armed and the active account is not
-// first, never inside the cooldown, records its own switches as not made by hand, and a login made by
-// hand holds until that account drops out.
+// autoRotate on the sandbox's files: armed, it leaves the login only when the login cannot go on
+// (not in ranked), never inside the cooldown, records its own switches as not made by hand, and a
+// login made by hand holds until that account drops out.
 func TestAutoRotateFollowsTheOrderAndHoldsAManualSwitch(t *testing.T) {
 	_, _, _, v := switchFixture(t)
 	later := time.Now().Add(24 * time.Hour).UnixMilli()
@@ -37,15 +37,15 @@ func TestAutoRotateFollowsTheOrderAndHoldsAManualSwitch(t *testing.T) {
 	login := func() *loginRecord { return readFleet().Login }
 	m := &monitor{vault: v}
 
-	if m.autoRotate("uuid-a", nil, order("uuid-b", "uuid-a"), usable) || active() != "uuid-a" {
+	if m.autoRotate("uuid-a", nil, order("uuid-b"), usable) || active() != "uuid-a" {
 		t.Fatal("disarmed, it must not switch")
 	}
 	m.autoSwitch = true
-	if m.autoRotate("uuid-a", nil, order("uuid-a", "uuid-b"), usable) || active() != "uuid-a" {
-		t.Fatal("the active account is first: nothing to do")
+	if m.autoRotate("uuid-a", nil, order("uuid-b", "uuid-a"), usable) || active() != "uuid-a" {
+		t.Fatal("a can go on: it stays, whoever ranks first")
 	}
-	if !m.autoRotate("uuid-a", nil, order("uuid-b", "uuid-a"), usable) || active() != "uuid-b" {
-		t.Fatalf("b is first and must take over, active is %s", active())
+	if !m.autoRotate("uuid-a", nil, order("uuid-b"), usable) || active() != "uuid-b" {
+		t.Fatalf("a cannot go on, b must take over, active is %s", active())
 	}
 	if !strings.Contains(m.state.Notice, "Auto-switched to b@x.io") {
 		t.Errorf("notice: %q", m.state.Notice)
@@ -53,22 +53,19 @@ func TestAutoRotateFollowsTheOrderAndHoldsAManualSwitch(t *testing.T) {
 	if l := login(); l == nil || l.Account != "uuid-b" || l.ByHand {
 		t.Errorf("auto-switch must record b as not made by hand: %+v", l)
 	}
-	if m.autoRotate("uuid-b", login(), order("uuid-a", "uuid-b"), usable) || active() != "uuid-b" {
+	if m.autoRotate("uuid-b", login(), order("uuid-a"), usable) || active() != "uuid-b" {
 		t.Fatal("inside the cooldown nothing switches")
 	}
 
-	// By hand back to a: a holds while it is usable, even though b ranks first and even when the
-	// order does not list a, and is left once it is not usable, which ends the hold.
+	// By hand back to a: a holds while it is usable by hand, past its budget and whether the order
+	// lists it or not, and is left once it is not usable, which ends the hold.
 	m.lastAutoSwitch = time.Time{}
 	if err := switchTo(v, "uuid-a"); err != nil {
 		t.Fatal(err)
 	}
 	recordLogin("uuid-a", true)
-	if m.autoRotate("uuid-a", login(), order("uuid-b", "uuid-a"), usable) || active() != "uuid-a" {
-		t.Fatal("a switch made by hand must hold while its account is usable")
-	}
 	if m.autoRotate("uuid-a", login(), order("uuid-b"), usable) || active() != "uuid-a" {
-		t.Fatal("a usable account held by hand must hold although the order does not list it")
+		t.Fatal("a usable account held by hand must hold although the pool has no place for it")
 	}
 	ok["uuid-a"] = false
 	if !m.autoRotate("uuid-a", login(), order("uuid-b"), usable) || active() != "uuid-b" {
@@ -123,33 +120,32 @@ func TestLoginHoldIsRecorded(t *testing.T) {
 	}
 }
 
-// A switch away from an account that could go on only balances the usage: such switches are
-// balanceDwell apart, while an account that can not go on is left after autoSwitchCooldown.
-func TestAutoRotateDwellsBetweenBalanceSwitches(t *testing.T) {
+// No balance switch of the login: sessions off the proxy follow it, and a switch costs them their
+// reasoning. However far behind its schedule another account is, a login that can go on stays; one
+// that cannot is left, however long ago the last switch was beyond the cooldown.
+func TestAutoRotateNeverBalancesTheLogin(t *testing.T) {
 	_, _, _, v := switchFixture(t)
 	later := time.Now().Add(24 * time.Hour).UnixMilli()
 	v["uuid-a"].OAuth.ExpiresAt, v["uuid-b"].OAuth.ExpiresAt = later, later
 	v["uuid-a"].OAuthAccount = json.RawMessage(`{"accountUuid":"uuid-a","emailAddress":"a@x.io"}`)
-	order := func(keys ...string) []candidate {
-		var out []candidate
-		for _, k := range keys {
-			out = append(out, candidate{Account: v[k]})
-		}
-		return out
-	}
 	usable := func(string) bool { return true }
-	m := &monitor{vault: v, autoSwitch: true, lastAutoSwitch: time.Now().Add(-10 * time.Minute)}
-
-	if m.autoRotate("uuid-a", nil, order("uuid-b", "uuid-a"), usable) {
-		t.Fatal("a can go on: ten minutes after the last switch is too soon to balance")
+	m := &monitor{vault: v, autoSwitch: true}
+	ranked := []candidate{
+		{Account: v["uuid-b"], standing: standing{Pace: 40, Headroom: 99}},
+		{Account: v["uuid-a"], standing: standing{Pace: 0.05, Headroom: 3}},
 	}
-	if !m.autoRotate("uuid-a", nil, order("uuid-b"), usable) {
-		t.Fatal("a can not go on: the cooldown is over, b must take over")
+	for _, ago := range []time.Duration{0, time.Hour, 48 * time.Hour} {
+		m.lastAutoSwitch = time.Now().Add(-ago)
+		if m.autoRotate("uuid-a", nil, ranked, usable) {
+			t.Fatalf("a can go on, %s after the last switch: it must stay whatever the paces", ago)
+		}
 	}
-	m.lastAutoSwitch = time.Now().Add(-16 * time.Minute)
-	v["uuid-a"].OAuth.ExpiresAt = later // the switch re-captured a's live token from the fixture
-	if !m.autoRotate("uuid-b", nil, order("uuid-a", "uuid-b"), usable) {
-		t.Fatal("b can go on, but the dwell is over: a, first in the order, must take over")
+	if c, _ := activeCreds(); c.uuid != "uuid-a" {
+		t.Fatalf("the login moved to %s", c.uuid)
+	}
+	m.lastAutoSwitch = time.Now().Add(-6 * time.Minute)
+	if !m.autoRotate("uuid-a", nil, ranked[:1], usable) {
+		t.Fatal("a cannot go on: b, first in the order, must take over")
 	}
 }
 

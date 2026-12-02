@@ -249,8 +249,8 @@ type pickOptions struct {
 	// Code's), not on a headless token, so that login must be there and not need re-auth.
 	Login bool
 	// Current is the account in use, which the auto slot keeps first while it can (stayPut): the
-	// active Claude login for auto-switch and the auth proxy, the Codex proxy's sticky account. exec
-	// and pick name none and take the highest pace.
+	// Codex proxy's sticky account after an idle gap. The Claude login is not balanced at all
+	// (autoRotate); exec and pick name none and take the highest pace.
 	Current string
 	// Server is vibemon serve's ranking: an account is usable when the server can send with it
 	// (unsendable), API-key accounts included, and key accounts the list does not name go last.

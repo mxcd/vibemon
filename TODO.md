@@ -107,22 +107,6 @@ with a second poll after a switch vibemon did not make, which must note it as by
 `cmdSwitch` test on the active account that checks `heldByHand`, and an `autoRotate` test where the
 held account turns unusable and no other can take over, which must leave the record not by hand.
 
-## The dwell counts only this process's own switches
-
-From review round 3, finding 6 (monitor.go:401).
-
-`autoRotate` waits `autoSwitchCooldown` or `balanceDwell` from `m.lastAutoSwitch`, the time of the
-last switch this monitor made. A switch made by a separate `vibemon proxy` (on a limit) is recorded
-in `fleet.json` with its time (`loginRecord.Since`), which nothing reads, so the app may balance away
-from the new login minutes after another process moved it there, and the sessions off the proxy lose
-their prompt cache twice.
-
-Why it waited: it needs a separate `vibemon proxy` beside the app, which only happens when the app's
-own proxy could not take the port.
-
-Fix: count the dwell from the later of `m.lastAutoSwitch` and the record's `Since` when the record is
-not by hand.
-
 ## Idea: a moved session returns to its first account
 
 From the change "sessions never move for balance" (02.12.2026).

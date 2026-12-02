@@ -25,10 +25,9 @@ const (
 	backoffCap  = 30 * time.Minute
 
 	// The least time between two automatic switches. Each one moves what runs on the active login,
-	// requests without a session id and sessions off the proxy, and costs them their prompt cache. A
-	// switch away from an account that could go on only balances the usage, and waits longer.
+	// requests without a session id and sessions off the proxy, and costs them their prompt cache and
+	// the reasoning bound to the account they leave.
 	autoSwitchCooldown = 5 * time.Minute
-	balanceDwell       = 15 * time.Minute
 
 	// Appended to every switch notice: a session on the auth proxy runs on the account it was placed
 	// on (sessions.go), a session off it holds its token until it restarts.
@@ -349,9 +348,7 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 	for k, u := range polled {
 		fleet.Usage[k] = u
 	}
-	o := switchPick
-	o.Current = active
-	ranked, _, _ := rank(v, saved, &fleet, o)
+	ranked, _, _ := rank(v, saved, &fleet, switchPick)
 	for i, c := range ranked {
 		for j := range accounts {
 			if accounts[j].UUID == c.Account.UUID {
@@ -390,27 +387,23 @@ func usableByHand(v Vault, st *fleetState, uuid string) bool {
 	return len(run) == 1
 }
 
-// autoRotate keeps Claude Code on the first account the order ranks usable (ranked, a switchPick with
-// the active account as Current) while auto-switch is armed. That covers the active account running
-// out, being benched or reaching its reserve, one listed ahead of it coming back, and another in the
-// auto slot falling clearly further behind its schedule (stayPut), which is what balances the
-// accounts. Leaving an account that cannot go on waits autoSwitchCooldown after the last switch, a
-// balance switch balanceDwell. A login made by hand (login, the record in fleet.json) holds until that
-// account is no longer usable (usable: usableByHand, up to its real limit, its reserve included).
-// Caller must hold m.mu.
+// autoRotate moves Claude Code off its login, while auto-switch is armed, only when the login cannot
+// go on: a limit, a bench, a dead login, or its reserve's budget unless it was chosen by hand. It
+// then goes to the first account the order ranks usable (ranked, a switchPick), at most once per
+// autoSwitchCooldown. A login that can go on is never left for balance, whatever the paces say:
+// sessions off the auth proxy and requests without a session id follow the login, and a switch
+// costs them their reasoning, which is bound to the account's organization. A login made by hand
+// (login, the record in fleet.json) holds until that account is no longer usable even past its
+// reserve (usable: usableByHand). Caller must hold m.mu.
 //
 // Requests without a session id follow at once and sessions off the proxy when they restart;
 // sessions on the proxy keep their own accounts.
 func (m *monitor) autoRotate(active string, login *loginRecord, ranked []candidate, usable func(uuid string) bool) bool {
 	// An account vibemon has not captured is never switched away from: its login exists nowhere else.
-	if !m.autoSwitch || active == "" {
+	if !m.autoSwitch || active == "" || slices.ContainsFunc(ranked, func(c candidate) bool { return c.Account.UUID == active }) {
 		return false
 	}
-	wait := autoSwitchCooldown
-	if slices.ContainsFunc(ranked, func(c candidate) bool { return c.Account.UUID == active }) {
-		wait = balanceDwell
-	}
-	if time.Since(m.lastAutoSwitch) < wait {
+	if time.Since(m.lastAutoSwitch) < autoSwitchCooldown {
 		return false
 	}
 	if held := login != nil && login.ByHand && login.Account == active; held {
