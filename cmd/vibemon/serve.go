@@ -229,7 +229,7 @@ func wireApplication(ctx context.Context, options *applicationOptions, db *datab
 		return nil, err
 	}
 	router, err := server.NewRouter(&server.Options{Engine: liveEngine, Authentication: identities, Emitter: emitter,
-		Metrics: metrics, Dashboard: web.Handler(), Handover: handover})
+		Metrics: metrics, Dashboard: web.Handler(), Handover: handover, Origin: c.PublicURL})
 	if err != nil {
 		return nil, err
 	}

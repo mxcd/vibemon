@@ -142,6 +142,7 @@ func (c *caller) do(method, path string, body any) (int, []byte) {
 	}
 	if method != http.MethodGet {
 		request.Header.Set("Idempotency-Key", uuid.NewString())
+		request.Header.Set("Origin", c.app.server.URL) // as a browser on the dashboard sends it
 	}
 	if c.key != "" {
 		request.Header.Set("Authorization", "Bearer "+c.key)

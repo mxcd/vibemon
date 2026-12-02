@@ -1,6 +1,8 @@
 // Vite for the dashboard (govengers/ui templates/project/vite.config.ts): `@` is src, the build goes
 // into internal/web/dist where the binary embeds it, and the dev server proxies the API, the socket
-// and the OIDC routes to a running vibemon serve (BACKEND_URL), so the browser sees one origin.
+// and the OIDC routes to a running vibemon serve (BACKEND_URL), so the browser sees one origin. Start
+// that serve with VIBEMON_PUBLIC_URL set to this dev server's origin: a session's changes must come
+// from it, and the IdP's callback must return to it.
 import { fileURLToPath, URL } from 'node:url'
 import vue from '@vitejs/plugin-vue'
 import { defineConfig } from 'vite'
