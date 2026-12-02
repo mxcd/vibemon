@@ -83,33 +83,35 @@ func claudeIdentity() identity {
 	return id
 }
 
-type tokenCache struct {
-	read func() (proxyCreds, error)
+// ttlCache keeps what read returned for proxyTokenTTL.
+type ttlCache[T any] struct {
+	read func() (T, error)
 	mu   sync.Mutex
-	c    proxyCreds
-	at   time.Time
+	v    T
+	at   time.Time // zero while empty
 }
 
 // get holds the lock across the read on purpose: a burst waits for one security(1) call instead of
 // starting one each.
-func (t *tokenCache) get() (proxyCreds, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.c.token != "" && time.Since(t.at) < proxyTokenTTL {
-		return t.c, nil
+func (c *ttlCache[T]) get() (T, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.at.IsZero() && time.Since(c.at) < proxyTokenTTL {
+		return c.v, nil
 	}
-	c, err := t.read()
+	v, err := c.read()
 	if err != nil {
-		return proxyCreds{}, err
+		var zero T
+		return zero, err
 	}
-	t.c, t.at = c, time.Now()
-	return c, nil
+	c.v, c.at = v, time.Now()
+	return v, nil
 }
 
-func (t *tokenCache) invalidate() {
-	t.mu.Lock()
-	t.c = proxyCreds{}
-	t.mu.Unlock()
+func (c *ttlCache[T]) invalidate() {
+	c.mu.Lock()
+	c.at = time.Time{}
+	c.mu.Unlock()
 }
 
 // moveOnFunc is what the proxy does once upstream refuses limited, the active account, for a usage
@@ -119,7 +121,7 @@ func (t *tokenCache) invalidate() {
 type moveOnFunc func(limited proxyCreds, earlier []proxyCreds, until time.Time, reason string) error
 
 type authProxy struct {
-	cache  *tokenCache
+	cache  *ttlCache[proxyCreds]
 	moveOn moveOnFunc
 	next   http.RoundTripper
 	// moving lets one request at a time act on a limit: requests refused together all carry the
@@ -132,7 +134,7 @@ type authProxy struct {
 // anthropic-beta stays as sent; Claude Code adds the oauth beta itself. read and moveOn are the seams
 // tests replace.
 func newAuthProxy(upstream *url.URL, read func() (proxyCreds, error), moveOn moveOnFunc) http.Handler {
-	p := &authProxy{cache: &tokenCache{read: read}, moveOn: moveOn, next: http.DefaultTransport}
+	p := &authProxy{cache: &ttlCache[proxyCreds]{read: read}, moveOn: moveOn, next: http.DefaultTransport}
 	rp := &httputil.ReverseProxy{
 		FlushInterval: -1, // SSE: each event goes out the moment it arrives
 		Rewrite:       func(pr *httputil.ProxyRequest) { pr.SetURL(upstream) },
