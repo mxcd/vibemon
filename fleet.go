@@ -242,8 +242,8 @@ func rank(v Vault, p prefs, st *fleetState, o pickOptions) (runnable, skipped []
 			if b, ok := st.benched(key); ok {
 				c.Reason, c.Until = b.Reason, b.Until
 			} else if c.Usage != nil {
-				if pct, gauge := spentGauge(c.Usage, o.Model, o.Ceiling, now); gauge != nil {
-					c.Reason = fmt.Sprintf("%s at %.0f%%", gauge.Label, pct)
+				if reason, gauge := spentGauge(c.Usage, o.Model, o.Ceiling, now); gauge != nil {
+					c.Reason = reason
 					if gauge.ResetsAt != nil {
 						c.Until = *gauge.ResetsAt
 					}
@@ -257,28 +257,6 @@ func rank(v Vault, p prefs, st *fleetState, o pickOptions) (runnable, skipped []
 		}
 	}
 	return runnable, skipped, project
-}
-
-// spentGauge returns the first window at or over the ceiling, counting the per-model window only
-// when it scopes the model about to run. Cached numbers are only trusted while their window is
-// still open; without a reset time, for six hours after the poll. The monitor may not be running.
-func spentGauge(u *Usage, model string, ceiling float64, now time.Time) (float64, *Gauge) {
-	live := func(g *Gauge) bool {
-		if g.ResetsAt != nil {
-			return g.ResetsAt.After(now)
-		}
-		return now.Sub(u.FetchedAt) < 6*time.Hour
-	}
-	if u.Session.Percent >= ceiling && live(&u.Session) {
-		return u.Session.Percent, &u.Session
-	}
-	if u.Weekly.Percent >= ceiling && live(&u.Weekly) {
-		return u.Weekly.Percent, &u.Weekly
-	}
-	if u.Scoped != nil && u.Scoped.Percent >= ceiling && live(u.Scoped) && (model == "" || strings.EqualFold(u.Scoped.Label, model)) {
-		return u.Scoped.Percent, u.Scoped
-	}
-	return 0, nil
 }
 
 func earliestReturn(skipped []candidate) (time.Time, bool) {
