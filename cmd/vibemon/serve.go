@@ -166,9 +166,13 @@ type application struct {
 func (a *application) close() {
 	closing, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	a.engine.Close(closing)
+	if err := a.engine.Close(closing); err != nil {
+		log.Printf("vibemon serve: live engine close: %v", err)
+	}
 	<-a.done
-	a.database.Close()
+	if err := a.database.Close(); err != nil {
+		log.Printf("vibemon serve: database close: %v", err)
+	}
 }
 
 // newApplication wires the database, the repositories, the services, the authentication, the live
@@ -187,8 +191,7 @@ func newApplication(ctx context.Context, options *applicationOptions) (*applicat
 	}
 	app, err := wireApplication(ctx, options, db, emitter, metrics)
 	if err != nil {
-		db.Close()
-		return nil, err
+		return nil, errors.Join(err, db.Close())
 	}
 	go func() {
 		defer close(app.done)
@@ -243,8 +246,7 @@ func openDatabase(ctx context.Context, databaseURL, sqlitePath string) (*databas
 		return nil, err
 	}
 	if err := db.Migrate(ctx); err != nil {
-		db.Close()
-		return nil, err
+		return nil, errors.Join(err, db.Close())
 	}
 	return db, nil
 }

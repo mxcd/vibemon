@@ -220,7 +220,9 @@ func TestChangesPublishOnCommitOnly(t *testing.T) {
 		feedContext, stop := context.WithCancel(ctx)
 		defer stop()
 		ready := make(chan struct{})
-		go db.Feed().Run(feedContext, func(change livewire.Change) { changes <- change.Table }, func() { close(ready) })
+		go func() {
+			_ = db.Feed().Run(feedContext, func(change livewire.Change) { changes <- change.Table }, func() { close(ready) })
+		}()
 		<-ready
 
 		failed := errors.New("rolled back")

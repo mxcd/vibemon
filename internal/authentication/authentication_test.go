@@ -98,7 +98,9 @@ func TestLoginSessionAndKeys(t *testing.T) {
 		Provider string `json:"provider"`
 		UserID   string `json:"userId"`
 	}
-	json.NewDecoder(response.Body).Decode(&keyMe)
+	if err := json.NewDecoder(response.Body).Decode(&keyMe); err != nil {
+		t.Fatal(err)
+	}
 	if keyMe.Provider != "apikey" || keyMe.UserID != me.UserID {
 		t.Fatalf("the key's identity: %+v, the user's %s", keyMe, me.UserID)
 	}

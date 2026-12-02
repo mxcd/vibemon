@@ -113,7 +113,7 @@ func (a *testApplication) signIn(t testing.TB, subject string) *caller {
 		t.Fatal(err)
 	}
 	body, _ := io.ReadAll(response.Body)
-	response.Body.Close()
+	_ = response.Body.Close()
 	if response.StatusCode != http.StatusOK || !strings.Contains(string(body), `"email"`) {
 		t.Fatalf("sign-in of %s: %d %s", subject, response.StatusCode, body)
 	}
@@ -152,7 +152,7 @@ func (c *caller) do(method, path string, body any) (int, []byte) {
 	if err != nil {
 		c.t.Fatal(err)
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 	raw, _ := io.ReadAll(response.Body)
 	return response.StatusCode, raw
 }

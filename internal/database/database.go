@@ -86,12 +86,10 @@ func openSQLite(ctx context.Context, path string) (*Database, error) {
 	}
 	db.SetMaxOpenConns(4)
 	if err := db.PingContext(ctx); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("database: open SQLite %s: %w", path, err)
+		return nil, errors.Join(fmt.Errorf("database: open SQLite %s: %w", path, err), db.Close())
 	}
 	if err := os.Chmod(path, 0o600); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("database: %w", err)
+		return nil, errors.Join(fmt.Errorf("database: %w", err), db.Close())
 	}
 	return &Database{dialect: SQLite, db: db, feed: NewChangeFeed()}, nil
 }

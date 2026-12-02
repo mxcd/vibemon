@@ -199,7 +199,7 @@ func (i *Issuer) token(writer http.ResponseWriter, request *http.Request) {
 func (i *Issuer) endSession(writer http.ResponseWriter, request *http.Request) {
 	target := request.URL.Query().Get("post_logout_redirect_uri")
 	if target == "" {
-		writer.Write([]byte("signed out\n"))
+		_, _ = writer.Write([]byte("signed out\n"))
 		return
 	}
 	http.Redirect(writer, request, target, http.StatusFound)
