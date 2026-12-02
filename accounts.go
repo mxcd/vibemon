@@ -844,7 +844,9 @@ func refreshParked(v Vault, a *Account) error {
 	return refreshLogin(v, a)
 }
 
-// refreshLogin renews a's login now and stores it in v; the caller holds lockVault.
+// refreshLogin renews a's login now and stores it in v; the caller holds lockVault. refreshParked
+// asks for it near expiry, the auth proxy for a parked token upstream has just rejected
+// (refreshForSession); never for the active account (rule 3).
 func refreshLogin(v Vault, a *Account) error {
 	refreshed, err := refreshToken(a.OAuth.RefreshToken)
 	if err != nil {

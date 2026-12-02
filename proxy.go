@@ -194,8 +194,10 @@ func newAuthProxy(upstream *url.URL, read func() (proxyCreds, error), hooks prox
 // session id, the active login's, and each time upstream refuses that account for a usage limit,
 // again on the account that replaces it, until one answers or none is left. Every pass benches one
 // account and an account refused once is not tried again, so there are at most as many passes as
-// accounts (moveOffLimit stops at that count as well). A 401 on a parked account's token moves the
-// request on once in the same way, without a bench. The decision is made on the status line, before
+// accounts (moveOffLimit stops at that count as well). A 401 on a parked account's token gets that
+// account a new token once (renewRejected) and the request goes out again on it; only when no new
+// token comes of it, or the new one is rejected too, does the request move on, once, without a
+// bench. The decision is made on the status line, before
 // the response goes back to the ReverseProxy, so nothing has reached the session yet. When the
 // keychain read fails, the client's own credentials go out and nothing is retried.
 //
@@ -222,7 +224,7 @@ func (p *authProxy) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	note := ""
 	var refused []proxyCreds
-	rejected := false
+	renewed, moved := map[string]bool{}, false
 attempts:
 	for readErr == nil {
 		var next proxyCreds
@@ -231,12 +233,19 @@ attempts:
 		case limited:
 			note += fmt.Sprintf("; %s: %s, benched until %s", c.email, reason, until.Local().Format("02.01. 15:04"))
 			next, err = p.afterLimit(id, c, refused, until, reason)
-		case resp.StatusCode == http.StatusUnauthorized && c.parked && !rejected:
-			rejected = true
+		case resp.StatusCode == http.StatusUnauthorized && c.parked && !moved:
 			p.cache.invalidate()
 			p.pool.invalidate()
 			note += "; " + c.email + ": token rejected"
-			next, err = p.sessionCreds(id, keysOf(append(refused, c)))
+			ok := false
+			if !renewed[c.uuid] {
+				renewed[c.uuid] = true
+				next, ok = p.renewRejected(c)
+			}
+			if !ok {
+				moved = true
+				next, err = p.sessionCreds(id, keysOf(append(refused, c)))
+			}
 		case resp.StatusCode == http.StatusUnauthorized:
 			p.cache.invalidate()
 			p.pool.invalidate()

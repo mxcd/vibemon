@@ -343,7 +343,7 @@ func (p *authProxy) unplaceable(view poolView, activeKey string) []string {
 func (p *authProxy) parkedCreds(a *Account) (proxyCreds, error) {
 	o := a.OAuth
 	if o.expiresSoon() && !p.refreshHeld(a.UUID) {
-		fresh, err := p.refreshForSession(a)
+		fresh, err := p.refreshForSession(a, "")
 		switch {
 		case err == nil:
 			o = fresh
@@ -371,8 +371,9 @@ func (p *authProxy) refreshHeld(key string) bool {
 // the token the vault holds afterwards, refreshed or not. The backoff is checked again and the
 // result recorded while the lock is held, so a burst of requests on one account asks the token
 // endpoint once: the first refreshes, the rest find the token fresh or the backoff its failure set.
-// A refresh that works clears the backoff.
-func (p *authProxy) refreshForSession(a *Account) (o OAuth, err error) {
+// A refresh that works clears the backoff. rejected, when set, is a token upstream has just answered
+// 401 to: it is refreshed although it has not expired yet, unless the vault holds another one by now.
+func (p *authProxy) refreshForSession(a *Account, rejected string) (o OAuth, err error) {
 	unlock := lockVault()
 	defer unlock()
 	held := false
@@ -405,10 +406,38 @@ func (p *authProxy) refreshForSession(a *Account) (o OAuth, err error) {
 	case active == "":
 		return OAuth{}, errors.New("Claude Code's login is not one the vault holds, so it cannot be told from this account: nothing refreshed")
 	}
+	if rejected != "" && fresh.OAuth.AccessToken != rejected {
+		return fresh.OAuth, nil // refreshed meanwhile, by a poll or another request
+	}
 	if held = p.refreshHeld(a.UUID); held {
 		return fresh.OAuth, nil
 	}
-	return fresh.OAuth, refreshParked(v, fresh)
+	if rejected != "" {
+		err = refreshLogin(v, fresh)
+	} else {
+		err = refreshParked(v, fresh)
+	}
+	return fresh.OAuth, err
+}
+
+// renewRejected is a new token for c's account after upstream answered 401 to c's token: the one the
+// vault holds by now, or one refreshed under vault.lock with the refresh backoff (refreshForSession).
+// ok is false when none came of it: the login is dead (refreshParked flags it), or the refresh is
+// held back or failed.
+func (p *authProxy) renewRejected(c proxyCreds) (next proxyCreds, ok bool) {
+	view, err := p.pool.get()
+	if err != nil {
+		return proxyCreds{}, false
+	}
+	a, found := view.v[c.uuid]
+	if !found {
+		return proxyCreds{}, false
+	}
+	o, err := p.refreshForSession(a, c.token)
+	if err != nil || o.AccessToken == "" || o.AccessToken == c.token || o.expired() {
+		return proxyCreds{}, false
+	}
+	return proxyCreds{token: o.AccessToken, email: c.email, uuid: c.uuid, parked: true}, true
 }
 
 // shortID keeps log lines readable; a session id is no secret.

@@ -1063,3 +1063,56 @@ func TestSessionBookIsCapped(t *testing.T) {
 		}
 	}
 }
+
+// A 401 on a parked account's token does not move the session: the token is refreshed once and the
+// request goes out again on the same account, which keeps the session. Only a dead login, or the
+// new token rejected too, moves it. (Review of session-stays-put, round 1: one 401 moved it for good.)
+func TestSessionRejectedTokenIsRenewedFirst(t *testing.T) {
+	t.Run("renewed", func(t *testing.T) {
+		r := sessionProxy(t)
+		fakeTokens(t)
+		if err := savePrefs(prefs{Order: []string{"uuid-b", "uuid-c"}}); err != nil {
+			t.Fatal(err)
+		}
+		postSession(t, r.base, "s1")
+		r.set(func(r *sessionRig) { r.rejected = []string{"B-ACCESS"} })
+		if status := postSession(t, r.base, "s1"); status != 200 {
+			t.Errorf("status %d", status)
+		}
+		postSession(t, r.base, "s1")
+		postSession(t, r.base, "s2")
+		if got := strings.Join(r.seen(), " "); got != "B-ACCESS:s1 B-ACCESS:s1 B-FRESH:s1 B-FRESH:s1 B-FRESH:s2" {
+			t.Errorf("upstream saw %s", got)
+		}
+	})
+	t.Run("rejected again", func(t *testing.T) {
+		r := sessionProxy(t)
+		fakeTokens(t)
+		if err := savePrefs(prefs{Order: []string{"uuid-b", "uuid-c"}}); err != nil {
+			t.Fatal(err)
+		}
+		r.set(func(r *sessionRig) { r.rejected = []string{"B-ACCESS", "B-FRESH"} })
+		if status := postSession(t, r.base, "s1"); status != 200 {
+			t.Errorf("status %d", status)
+		}
+		if got := strings.Join(r.seen(), " "); got != "B-ACCESS:s1 B-FRESH:s1 C-ACCESS:s1" {
+			t.Errorf("upstream saw %s", got)
+		}
+	})
+	t.Run("dead login", func(t *testing.T) {
+		r := sessionProxy(t)
+		tokenEndpoint(t, http.StatusBadRequest, "")
+		if err := savePrefs(prefs{Order: []string{"uuid-b", "uuid-c"}}); err != nil {
+			t.Fatal(err)
+		}
+		r.set(func(r *sessionRig) { r.rejected = []string{"B-ACCESS"} })
+		postSession(t, r.base, "s1")
+		postSession(t, r.base, "s1")
+		if got := strings.Join(r.seen(), " "); got != "B-ACCESS:s1 C-ACCESS:s1 C-ACCESS:s1" {
+			t.Errorf("upstream saw %s", got)
+		}
+		if stored, _ := loadVault(); !stored["uuid-b"].NeedsReauth {
+			t.Error("a refresh the token endpoint rejects flags the login as dead")
+		}
+	})
+}
