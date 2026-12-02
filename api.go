@@ -57,6 +57,9 @@ type Gauge struct {
 	Percent  float64    `json:"percent"`
 	Severity string     `json:"severity"`
 	ResetsAt *time.Time `json:"resetsAt,omitempty"`
+	// WindowSeconds is the window's length when the API names it (Codex); 0 means the usual length
+	// for its slot (gatingWindows).
+	WindowSeconds int64 `json:"windowSeconds,omitempty"`
 }
 
 // Usage is the normalised, UI-facing view of one account's limits.

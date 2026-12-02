@@ -279,7 +279,7 @@ type codexUsageResponse struct {
 const weekSeconds = 7 * 24 * 60 * 60
 
 func codexGauge(w *codexWindow, reached bool, now time.Time) Gauge {
-	g := Gauge{Percent: w.UsedPercent, Severity: "normal"}
+	g := Gauge{Percent: w.UsedPercent, Severity: "normal", WindowSeconds: w.LimitWindowSeconds}
 	if reached || w.UsedPercent >= 100 {
 		g.Severity = "critical"
 	}

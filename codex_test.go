@@ -84,20 +84,20 @@ func TestNormalizeCodexUsage(t *testing.T) {
 	}{
 		{"weekly spent", codexFixtureWeeklySpent, Usage{
 			Session: Gauge{Label: "Session", Severity: "normal"},
-			Weekly:  Gauge{Label: "Weekly", Percent: 100, Severity: "critical", ResetsAt: at(1789495170)},
+			Weekly:  Gauge{Label: "Weekly", Percent: 100, Severity: "critical", ResetsAt: at(1789495170), WindowSeconds: weekSeconds},
 		}},
 		{"pro, both windows", codexFixtureProBothWindows, Usage{
-			Session: Gauge{Label: "Session", Percent: 42, Severity: "normal", ResetsAt: at(1789150000)},
-			Weekly:  Gauge{Label: "Weekly", Percent: 17, Severity: "normal", ResetsAt: at(1789640000)},
+			Session: Gauge{Label: "Session", Percent: 42, Severity: "normal", ResetsAt: at(1789150000), WindowSeconds: 18000},
+			Weekly:  Gauge{Label: "Weekly", Percent: 17, Severity: "normal", ResetsAt: at(1789640000), WindowSeconds: weekSeconds},
 		}},
 		{"per-model limits", codexFixtureAdditional, Usage{
 			Session: Gauge{Label: "Session", Severity: "normal"},
-			Weekly:  Gauge{Label: "Weekly", Percent: 100, Severity: "critical", ResetsAt: at(1789495170)},
-			Extra:   []Gauge{{Label: "GPT-5.3-Codex-Spark", Percent: 60, Severity: "normal", ResetsAt: at(1789160000)}},
+			Weekly:  Gauge{Label: "Weekly", Percent: 100, Severity: "critical", ResetsAt: at(1789495170), WindowSeconds: weekSeconds},
+			Extra:   []Gauge{{Label: "GPT-5.3-Codex-Spark", Percent: 60, Severity: "normal", ResetsAt: at(1789160000), WindowSeconds: 18000}},
 		}},
 		{"reset_after only", codexFixtureResetAfterOnly, Usage{
 			Session: Gauge{Label: "Session", Severity: "normal"},
-			Weekly:  Gauge{Label: "Weekly", Percent: 5, Severity: "normal", ResetsAt: at(now.Add(time.Hour).Unix())},
+			Weekly:  Gauge{Label: "Weekly", Percent: 5, Severity: "normal", ResetsAt: at(now.Add(time.Hour).Unix()), WindowSeconds: weekSeconds},
 		}},
 	}
 	for _, tc := range cases {
