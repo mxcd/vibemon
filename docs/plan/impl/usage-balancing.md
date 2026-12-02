@@ -259,6 +259,32 @@ wrong. Balancing now decides where new work starts, never where running work goe
   sessions. The Codex proxy is unchanged (`codexIdleRepick`).
 - The tray item reads "Auto-switch when the account runs out"; README, CLAUDE.md, the settings hint,
   the switch notices and `vibemon proxy`'s help no longer promise a balance switch or a 60 min rule.
+- Consequence, spelled out in the README: the login no longer returns to an account listed ahead of
+  it once that one can run again, and after a limit it can land on an account listed after the slot
+  and stay there until that one is spent; a reserve on such an account makes the login leave it at
+  its budget.
+
+Review of this change, round 1 (REJECT, 1 MAJOR, 8 MINOR), fixed in its own commits, each closing a
+path that still moved a session or the login while its account could run:
+
+- The login's keychain token, expired while Claude Code sat idle, got 401 at the usage poll and
+  flagged the login account as needing a new login, which moved every session on it. An expired
+  keychain token is not polled now, and a 401 flags the active account only while the token it went
+  out with is still the keychain's and has not expired (`usageFor`, `activeLoginDead`). Rule 3
+  stands: vibemon never refreshes that token.
+- Auto-switch judges the login by itself, listed in the order or not (`runsAlone`); "not ranked" is
+  not "cannot go on". The ranking only says where to go.
+- A 401 on a parked token gets that account one refresh under `vault.lock` (the guarded path with its
+  backoff) and a resend on it; the session moves only when the refresh finds the login dead, no new
+  token comes of it, or the new one is rejected too.
+- A session that has an account never goes out on another one unrecorded: when the vault or the
+  keychain cannot be read it gets the proxy's 503 (retryable, no bench, no move); with nothing in the
+  pool to place it on it runs on the login, which is recorded like any move and kept while the login
+  can serve (`loginServes`).
+- The proxy reads the request's model from the kept body and judges accounts by it, so a full
+  per-model window stops only the requests for that model. A model it does not know is judged as
+  before. A per-model refusal upstream still benches the whole account (`TODO.md`).
+- The cap of the session book stays as built.
 
 ## Surfaces
 

@@ -347,7 +347,7 @@ so a conversation keeps its prompt cache and is never moved to balance the usage
 chatgpt.com accepts a conversation's encrypted reasoning under another account is unverified. Only
 after 10 minutes with nothing in flight (a stream counts until it ends) does the next request pick
 again by pace, and even then the sticky account stays unless another is clearly further behind its
-schedule (the margin auto-switch uses). In between, only a failure moves it:
+schedule (the Codex proxy's own margin, 1.25 times its pace). In between, only a failure moves it:
 
 - **A usage limit** (a 429 from upstream) benches the account in `fleet.json` until the reset it
   names, as exec does, and the same request goes out again on the next account before codex sees
@@ -451,7 +451,10 @@ most once every 5 minutes. A login that can go on is never left for balance, how
 schedule another account is: the sessions off the proxy and the requests without a session id
 follow the login, and a switch costs them their reasoning (see
 [each session on one account](#switching-running-sessions-the-auth-proxy)). A session on the proxy
-keeps its own account either way. A switch you make by hand (panel, tray or `vibemon switch`) holds until that
+keeps its own account either way. It also means the login does not return to an account listed ahead
+of it once that one can run again, and that after a limit it can land on an account listed after the
+`auto` slot, a last resort, and stay there until that one is spent: give such an account a reserve,
+and the login leaves it at its budget. A switch you make by hand (panel, tray or `vibemon switch`) holds until that
 account is no longer usable, listed in the order or not, up to its real limit even past a reserve;
 turning auto-switch on hands the choice back to the order. Every switch records who made it in
 `fleet.json`, so a hold survives a restart of the app and a separate `vibemon proxy` honours it too;
