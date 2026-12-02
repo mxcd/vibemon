@@ -287,15 +287,15 @@ func runInteractive(v Vault, p prefs, o execOptions) int {
 	if c.Account.kind() == kindClaude && o.Model != "" && flagValue(argv, "--model") == "" {
 		argv = append(slices.Clone(argv), "--model", o.Model)
 	}
-	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Dir = o.Dir
-	cmd.Env = c.Account.childEnv()
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	lock, release, err := markTurn(c.Account.UUID)
+	lock, release, account, err := takeTurn(c.Account)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "vibemon:", err)
 		return 1
 	}
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Dir = o.Dir
+	cmd.Env = account.childEnv()
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.ExtraFiles = []*os.File{lock}
 	err, _ = runChild(cmd)
 	release()
@@ -375,20 +375,20 @@ func runHeadless(v Vault, p prefs, o execOptions) int {
 		fmt.Fprintf(os.Stderr, "vibemon: attempt %d as %s%s%s\n", len(attempts)+1, c.Account.Email,
 			modelNote(model), projectNote(project))
 
+		lock, release, account, err := takeTurn(c.Account)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "vibemon:", err)
+			return 1
+		}
 		cmd := exec.Command(argv[0], argv[1:]...)
 		cmd.Dir = o.Dir
-		cmd.Env = c.Account.childEnv()
+		cmd.Env = account.childEnv()
 		if len(stdin) > 0 {
 			cmd.Stdin = bytes.NewReader(stdin) // nil means /dev/null: the CLI waits 3 s on an empty pipe
 		}
 		var out, errb bytes.Buffer
 		cmd.Stdout = &out
 		cmd.Stderr = io.MultiWriter(&errb, os.Stderr)
-		lock, release, err := markTurn(c.Account.UUID)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "vibemon:", err)
-			return 1
-		}
 		cmd.ExtraFiles = []*os.File{lock}
 		runErr, interrupted := runChild(cmd)
 		release()
@@ -663,4 +663,24 @@ func untilNote(t time.Time) string {
 		return ""
 	}
 	return " until " + t.Local().Format("15:04")
+}
+
+// takeTurn takes the account's turn lock and then reads the account again: a turn that waited for a
+// handover finds the account gone instead of starting on a login this Mac just forgot (review round
+// 3, finding 4).
+func takeTurn(picked *Account) (lock *os.File, release func(), account *Account, err error) {
+	lock, release, err = markTurn(picked.UUID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	v, err := vaultLoader()
+	if err != nil {
+		release()
+		return nil, nil, nil, err
+	}
+	if account = v[picked.UUID]; account == nil {
+		release()
+		return nil, nil, nil, fmt.Errorf("%s is no longer in the vault (handed over or removed); run the turn again", picked.Email)
+	}
+	return lock, release, account, nil
 }

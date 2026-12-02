@@ -126,7 +126,8 @@ func TestHandoverWaitsForRunningTurns(t *testing.T) {
 		r()
 	}
 	release()
-	if !errors.Is(err, errTurnRuns) {
+	if !errors.Is(err, errTurnRuns) || !strings.Contains(err.Error(), "lsof "+turnLockPath("codex:d@x.io")) ||
+		!strings.Contains(err.Error(), "nothing was handed over") {
 		t.Fatalf("a turn in flight: %v", err)
 	}
 }
@@ -506,4 +507,27 @@ func TestRemoveFailsClosedWithoutTheLock(t *testing.T) {
 	if v, _ := loadVault(); v["key:k1"] == nil {
 		t.Fatal("the account went without the lock")
 	}
+}
+
+// Review round 3, finding 4: a turn takes its lock before it reads the account, so a turn that waited
+// for a handover finds the account gone instead of starting on a forgotten login.
+func TestATurnAfterAHandoverFindsTheAccountGone(t *testing.T) {
+	sandbox(t)
+	picked := &Account{UUID: "codex:d@x.io", Kind: kindCodex, Email: "d@x.io"}
+	vaultLoader = func() (Vault, error) { return Vault{}, nil } // the handover forgot it meanwhile
+	t.Cleanup(func() { vaultLoader = loadVault })
+	if _, _, _, err := takeTurn(picked); err == nil || !strings.Contains(err.Error(), "no longer in the vault") {
+		t.Fatalf("a turn on a forgotten account: %v", err)
+	}
+	if hold, err := noTurnRuns("codex:d@x.io"); err != nil {
+		t.Fatalf("the refused turn kept its lock: %v", err)
+	} else {
+		hold()
+	}
+	vaultLoader = func() (Vault, error) { return Vault{picked.UUID: picked}, nil }
+	_, release, account, err := takeTurn(picked)
+	if err != nil || account != picked {
+		t.Fatalf("a turn on a held account: %v", err)
+	}
+	release()
 }

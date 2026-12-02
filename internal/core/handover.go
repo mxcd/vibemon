@@ -323,6 +323,20 @@ func cmdHandover(args []string) error {
 	} else {
 		listener.Close()
 	}
+	// Ask first, holding nothing: an exec turn on these accounts would otherwise wait for the person at
+	// the prompt (review round 3, finding 4). Then take the locks, read again and gather.
+	listed, err := handoverList(flags.Args())
+	if err != nil {
+		return err
+	}
+	fmt.Printf("hand over to %s, which becomes their only refresher:\n", base)
+	for _, a := range listed {
+		fmt.Printf("  %-6s %s\n", a.kind(), a.Email)
+	}
+	fmt.Println("  no vibemon exec started by a build from before this one may run on them: those take no turn lock")
+	if !*yes && !confirmed("this Mac forgets them once the server confirmed it holds them; go on? [y/N] ") {
+		return errors.New("nothing handed over")
+	}
 	unlock, err := vaultLock(true)
 	if err != nil {
 		return fmt.Errorf("vault.lock: %w", err)
@@ -341,15 +355,10 @@ func cmdHandover(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("hand over to %s, which becomes their only refresher:\n", base)
-	for _, account := range bundle.Accounts {
-		fmt.Printf("  %-6s %s\n", account.Entry.kind(), account.Entry.Email)
+	if !slices.Equal(accountKeys(listed), bundleKeysOf(bundle)) {
+		return errors.New("the accounts changed while you answered; nothing handed over, run it again")
 	}
-	fmt.Printf("  and %d usage samples of them\n", len(bundle.History))
-	fmt.Println("  no vibemon exec started by a build from before this one may run on them: those take no turn lock")
-	if !*yes && !confirmed("this Mac forgets them once the server confirmed it holds them; go on? [y/N] ") {
-		return errors.New("nothing handed over")
-	}
+	fmt.Printf("sending them with %d usage samples\n", len(bundle.History))
 	held, sendErr := sendHandover(base, key, bundle)
 	forgotten, forgetErr := forgetHandedOver(v, bundle, held)
 	switch {
@@ -412,7 +421,8 @@ func handoverOf(v Vault, emails []string) (*handoverBundle, []func(), error) {
 		}
 		release, err := noTurnRuns(a.UUID)
 		if err != nil {
-			return nil, releases, fmt.Errorf("%s: %w; hand over once it ended", a.Email, err)
+			return nil, releases, fmt.Errorf("%s: %w, or a process a turn left behind holds its lock (lsof %s names it); nothing was handed over, hand over once it ended",
+				a.Email, err, turnLockPath(a.UUID))
 		}
 		releases = append(releases, release)
 		account := handoverAccount{Entry: a}
@@ -613,4 +623,46 @@ func confirmed(prompt string) bool {
 	fmt.Print(prompt)
 	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
 	return strings.EqualFold(strings.TrimSpace(line), "y") || strings.EqualFold(strings.TrimSpace(line), "yes")
+}
+
+// handoverList is the accounts a handover would send, read without any lock, for the question.
+func handoverList(emails []string) ([]*Account, error) {
+	v, err := loadVault()
+	if err != nil {
+		return nil, err
+	}
+	own, err := claudeCodesOwn(v)
+	if err != nil {
+		return nil, err
+	}
+	var listed []*Account
+	for _, a := range v.sorted() {
+		if len(emails) > 0 && !slices.ContainsFunc(emails, func(e string) bool { return strings.EqualFold(e, a.Email) }) {
+			continue
+		}
+		if own[a.UUID] || a.kind() == kindCodex && a.APIKey == "" && isOwnCodexHome(codexHome(a.Email)) {
+			continue
+		}
+		listed = append(listed, a)
+	}
+	if len(listed) == 0 {
+		return nil, errors.New("no account to hand over")
+	}
+	return listed, nil
+}
+
+func accountKeys(accounts []*Account) []string {
+	keys := make([]string, 0, len(accounts))
+	for _, a := range accounts {
+		keys = append(keys, a.UUID)
+	}
+	return keys
+}
+
+func bundleKeysOf(bundle *handoverBundle) []string {
+	keys := make([]string, 0, len(bundle.Accounts))
+	for _, account := range bundle.Accounts {
+		keys = append(keys, account.Entry.UUID)
+	}
+	return keys
 }
