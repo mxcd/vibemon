@@ -179,7 +179,10 @@ The data:
 - **Traffic**: `sessionWatch` (new, `sessionwatch.go`) wraps the auth proxy's handler after its Host
   check: a request counts as in flight from its arrival until the ReverseProxy has copied the last
   byte of the response, streams included; its status is recorded when the header is written,
-  including the proxy's own 429 and 502. Each change wakes the streams.
+  including the proxy's own 429 and 502. Each change wakes the streams. Idle sessions are pruned
+  after an hour and beyond `sessionBookCap`, in a goroutine a request starts at most once a minute,
+  so the request path only compares a time (fix round 1: the first build scanned every session
+  under the lock on every request).
 - **Proxy elsewhere** (`m.proxyElsewhere`, a separate `vibemon proxy` holds the port): the book is
   read from `sessions.json`, which knows account and last seen (up to 10 minutes behind, so an awake
   session can read as idle) and nothing in flight; the detail says so.

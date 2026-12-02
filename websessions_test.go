@@ -341,16 +341,28 @@ func TestAPIKeyRow(t *testing.T) {
 	}
 }
 
-// A client inventing session ids cannot grow the watch past the book's own cap.
+// A client inventing session ids cannot grow the watch past the book's own cap for longer than a
+// prune interval, and a request never prunes on its own path: it only starts one beside it.
 func TestSessionWatchIsBounded(t *testing.T) {
 	w := newSessionWatch(nil)
+	w.pruned = time.Now() // no prune starts during the burst
 	for i := range sessionBookCap + 50 {
 		id := fmt.Sprintf("s%05d", i)
 		w.begin(id)
 		w.end(id)
 	}
-	if n := len(w.snapshot()); n > sessionBookCap {
-		t.Errorf("%d sessions held, cap %d", n, sessionBookCap)
+	w.begin("old")
+	w.end("old")
+	w.mu.Lock()
+	w.sessions["old"].At = time.Now().Add(-2 * restingAfter)
+	w.mu.Unlock()
+	if n := len(w.snapshot()); n != sessionBookCap+51 {
+		t.Fatalf("%d sessions before the prune, want all %d: a request must not prune", n, sessionBookCap+51)
+	}
+	w.prune(time.Now())
+	got := w.snapshot()
+	if _, kept := got["old"]; kept || len(got) > sessionBookCap {
+		t.Errorf("after the prune: %d sessions (cap %d), the idle one kept: %v", len(got), sessionBookCap, kept)
 	}
 }
 

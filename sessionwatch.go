@@ -14,7 +14,12 @@ type sessionWatch struct {
 	mu       sync.Mutex
 	sessions map[string]*sessionTraffic // "" holds the requests without a session id
 	onChange func()
+	pruned   time.Time // when the last prune was started
 }
+
+// watchPruneEvery is how often a request starts a prune, which then runs beside it: the request
+// path only compares a time.
+const watchPruneEvery = time.Minute
 
 type sessionTraffic struct {
 	InFlight int
@@ -50,7 +55,14 @@ func (w *sessionWatch) change(id string, f func(*sessionTraffic)) {
 	}
 	f(t)
 	t.At = time.Now()
+	prune := t.At.Sub(w.pruned) >= watchPruneEvery
+	if prune {
+		w.pruned = t.At
+	}
 	w.mu.Unlock()
+	if prune {
+		go w.prune(t.At)
+	}
 	if w.onChange != nil {
 		w.onChange()
 	}
@@ -62,17 +74,19 @@ func (w *sessionWatch) answered(id string, status int) {
 	w.change(id, func(t *sessionTraffic) { t.Status = status })
 }
 
-// end also forgets the sessions idle past restingAfter, whose status the dashboard no longer lists,
-// and beyond sessionBookCap the longest idle ones, so ids a client invents cannot grow the map.
-func (w *sessionWatch) end(id string) {
-	w.change(id, func(t *sessionTraffic) { t.InFlight-- })
+func (w *sessionWatch) end(id string) { w.change(id, func(t *sessionTraffic) { t.InFlight-- }) }
+
+// prune forgets the sessions idle past restingAfter, whose status the dashboard no longer lists,
+// and beyond sessionBookCap the longest idle ones, so ids a client invents cannot grow the map
+// for longer than watchPruneEvery.
+func (w *sessionWatch) prune(now time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	var idle []string
 	for k, t := range w.sessions {
 		switch {
 		case t.InFlight > 0:
-		case time.Since(t.At) >= restingAfter:
+		case now.Sub(t.At) >= restingAfter:
 			delete(w.sessions, k)
 		default:
 			idle = append(idle, k)
