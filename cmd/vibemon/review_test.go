@@ -83,7 +83,7 @@ func TestSessionChangesNeedTheOwnOriginAndJSON(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		response.Body.Close()
+		_ = response.Body.Close()
 		return response.StatusCode
 	}
 	if status := send(ada.client, "https://evil.mxcd.de", "text/plain", ""); status != http.StatusForbidden {
@@ -111,7 +111,7 @@ func TestDashboardSecurityHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	response.Body.Close()
+	_ = response.Body.Close()
 	for header, want := range map[string]string{
 		"Content-Security-Policy": "frame-ancestors 'none'", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin",
 	} {
@@ -240,7 +240,7 @@ func TestSessionsOutliveARestartOnPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	response.Body.Close()
+	_ = response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("the session after a restart: %d", response.StatusCode)
 	}

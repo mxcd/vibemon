@@ -29,7 +29,8 @@ func sameOrigin(origin string) gin.HandlerFunc {
 			return
 		}
 		sent := request.Header.Get("Origin")
-		if sent != origin && !(sent == "" && request.Header.Get("Sec-Fetch-Site") == "same-origin") {
+		sameSite := sent == origin || sent == "" && request.Header.Get("Sec-Fetch-Site") == "same-origin"
+		if !sameSite {
 			auth.WriteError(ginContext.Writer, &auth.Error{Kind: auth.ErrForbidden, Code: "forbidden", Reason: "cross-origin change"})
 			ginContext.Abort()
 			return
