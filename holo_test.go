@@ -549,3 +549,34 @@ func TestRetention(t *testing.T) {
 		t.Fatalf("dropped %v:\n%s", n, logs)
 	}
 }
+
+// Before the listener admits, one grants read per endpoint: an ended run is refused from the first
+// request even with runs.json lost. A holo that does not answer holds the start for the bound only.
+func TestFirstGrantsBeforeAdmission(t *testing.T) {
+	stub := &holoStub{grants: map[string]func() (int, string){holoEndpointX: grantsOf(200, testWorker), holoEndpointY: grantsOf(200)}}
+	s := holoServe(t, stub)
+	s.firstGrants(10 * time.Second)
+	if w := call(s, "POST", "/v1/messages", claudeToken(), nil); w.Code != 401 || !strings.Contains(w.Body.String(), "ended") {
+		t.Fatalf("the first request of an ended run: %d %s", w.Code, w.Body)
+	}
+
+	logs := captureLog(t)
+	hang := make(chan struct{})
+	hs := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-hang }))
+	defer hs.Close()
+	defer close(hang) // before Close, which waits for the handler
+	s = holoServe(t, &holoStub{})
+	for _, h := range s.cfg.holos {
+		h.URL = hs.URL
+	}
+	done := make(chan struct{})
+	go func() { s.firstGrants(50 * time.Millisecond); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a hanging holo must hold the start for the bound only")
+	}
+	if !strings.Contains(logs.String(), "admitting with the last stored list") {
+		t.Fatalf("the start without grants is logged:\n%s", logs)
+	}
+}
