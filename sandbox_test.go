@@ -80,7 +80,7 @@ func TestEveryPathResolvesInsideTheSandbox(t *testing.T) {
 		for name, p := range map[string]string{
 			"credentials": store.path(ccService), "vault": store.path(vaultService),
 			".claude.json": claudeJSONPath(), "state": stateDir(), "prefs": prefs,
-			"fleet": fleetPath(), "history": historyPath(), "codex homes": codexHomesDir(),
+			"fleet": fleetPath(), "history": historyPath(), "codex homes": codexHomesDir(), "sessions": sessionsPath(),
 		} {
 			if rel, err := filepath.Rel(root, p); err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
 				t.Errorf("%s resolves to %s, outside %s", name, p, root)

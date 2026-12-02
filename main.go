@@ -86,8 +86,8 @@ func usageText() {
                            both auth proxies, the usage monitor and the dashboard (127.0.0.1:6660)
   vibemon capture         store the account Claude Code is currently logged into
   vibemon list             list stored accounts (* marks the active one)
-  vibemon switch <email>   make an account active: sessions on the auth proxy follow at once,
-                           others on their next start
+  vibemon switch <email>   make an account Claude Code's login: sessions off the auth proxy use it
+                           from their next start, sessions on it keep their own accounts
   vibemon remove [--kind claude|codex] <email>
                            forget an account (does not log Claude Code or codex out)
   vibemon usage            show usage for every stored account
@@ -120,7 +120,7 @@ func usageText() {
 // taken is reported and the other keeps serving.
 func serveProxies() error {
 	errs := make(chan error, 2)
-	go func() { errs <- serveProxy(moveOnLimit) }()
+	go func() { errs <- serveProxy(moveOnLimit, loadSessionBook(sessionsPath(), time.Now())) }()
 	go func() { errs <- serveCodexProxy() }()
 	fmt.Fprintln(os.Stderr, "vibemon:", <-errs)
 	return <-errs
@@ -314,7 +314,7 @@ func cmdSwitch(email string) error {
 	if err := switchTo(v, target.UUID); err != nil {
 		return err
 	}
-	fmt.Printf("switched to %s: sessions on the auth proxy follow on their next request, others need a restart\n", target.Email)
+	fmt.Printf("switched to %s: sessions off the auth proxy use it after a restart, sessions on it keep their own accounts\n", target.Email)
 	return nil
 }
 

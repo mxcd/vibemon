@@ -23,14 +23,15 @@ const (
 	backoffBase = 2 * time.Minute
 	backoffCap  = 30 * time.Minute
 
-	// The least time between two automatic switches. Each one costs the sessions on the auth proxy
-	// their prompt cache. A switch away from an account that could go on only balances the usage,
-	// and waits longer.
+	// The least time between two automatic switches. Each one moves what runs on the active login,
+	// requests without a session id and sessions off the proxy, and costs them their prompt cache. A
+	// switch away from an account that could go on only balances the usage, and waits longer.
 	autoSwitchCooldown = 5 * time.Minute
 	balanceDwell       = 15 * time.Minute
 
-	// Appended to every switch notice: only sessions outside the auth proxy hold their token.
-	switchHint = "Sessions on the auth proxy follow now, others after a restart."
+	// Appended to every switch notice: a session on the auth proxy runs on the account it was placed
+	// on (sessions.go), a session off it holds its token until it restarts.
+	switchHint = "Sessions on the auth proxy run on their own accounts, others follow after a restart."
 )
 
 type panelAccount struct {
@@ -101,6 +102,8 @@ type monitor struct {
 	// switched wakes the poll loop for a re-poll after the auth proxy moved accounts. nil in a
 	// monitor no loop runs for (tests), where the wake-up is dropped.
 	switched chan struct{}
+	// sessions is the auth proxy's session affinity, which this process serves.
+	sessions *sessionBook
 	// Per-account "do not call before" state, so one failing account cannot keep hammering the API.
 	backoff map[string]backoffState
 }
@@ -158,7 +161,8 @@ func (m *monitor) prefs() prefs {
 
 func newMonitor() *monitor {
 	saved := loadPrefs()
-	return &monitor{density: saved.Density, autoSwitch: saved.AutoSwitch, switched: make(chan struct{}, 1)}
+	return &monitor{density: saved.Density, autoSwitch: saved.AutoSwitch, switched: make(chan struct{}, 1),
+		sessions: loadSessionBook(sessionsPath(), time.Now())}
 }
 
 // run is everything the app does besides showing itself: the dashboard, both auth proxies and the
@@ -166,7 +170,7 @@ func newMonitor() *monitor {
 // one server, not the app.
 func (m *monitor) run() {
 	go m.serveWeb()
-	claude := func() error { return serveProxy(m.moveOnLimit) }
+	claude := func() error { return serveProxy(m.moveOnLimit, m.sessions) }
 	for _, serve := range []func() error{claude, serveCodexProxy} {
 		go func() {
 			if err := serve(); err != nil {
@@ -374,7 +378,8 @@ func usableByHand(v Vault, st *fleetState, uuid string) bool {
 // balance switch balanceDwell. A switch made by hand holds until that account is no longer usable
 // (usable: usableByHand, up to its real limit, its reserve included). Caller must hold m.mu.
 //
-// Sessions on the auth proxy follow at once; any other keeps its token until it restarts.
+// Requests without a session id follow at once and sessions off the proxy when they restart;
+// sessions on the proxy keep their own accounts.
 //
 // ponytail: "made by hand" is every switch this monitor did not make, so a switch by a separate
 // `vibemon proxy` (only when the app's own proxy could not take the port) is held too. Upgrade path:

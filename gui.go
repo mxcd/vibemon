@@ -189,8 +189,8 @@ func (m *monitor) switchTo(uuid string) {
 	}
 	msg := "Switched to " + target.Email + ". " + switchHint
 	if running > 0 {
-		msg = fmt.Sprintf("Switched to %s. %d running session(s) keep the old account until restarted, unless on the auth proxy.",
-			target.Email, running)
+		msg = fmt.Sprintf("Switched to %s. %d running session(s) off the auth proxy keep the old account until restarted; "+
+			"sessions on the proxy run on their own accounts.", target.Email, running)
 	}
 	m.notify(msg)
 	m.poll(true)

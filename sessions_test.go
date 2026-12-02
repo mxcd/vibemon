@@ -1,0 +1,359 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestAssignSession(t *testing.T) {
+	pool := func(paces ...float64) []candidate {
+		var out []candidate
+		for i, p := range paces {
+			k := string(rune('a' + i))
+			out = append(out, candidate{Account: &Account{UUID: k}, standing: standing{Pace: p}})
+		}
+		return out
+	}
+	cases := []struct {
+		name string
+		pool []candidate
+		live map[string]int
+		old  string
+		want string
+	}{
+		{"nothing runnable", nil, nil, "", ""},
+		{"equal accounts: the first", pool(1, 1), nil, "", "a"},
+		{"equal accounts: the one with fewer sessions", pool(1, 1), map[string]int{"a": 1}, "", "b"},
+		{"within the margin counts as equal", pool(1.2, 1), map[string]int{"a": 2, "b": 1}, "", "b"},
+		{"outside it does not", pool(1.3, 1), map[string]int{"a": 5}, "", "a"},
+		{"the run stops at the first account outside the margin", pool(1.2, 0.9, 1.0), map[string]int{"a": 1, "b": 1}, "", "a"},
+		{"a named account ahead of the slot keeps its priority", pool(0.5, 2, 2), map[string]int{"a": 3}, "", "a"},
+		{"an idle session keeps its account within the margin", pool(1.2, 1), map[string]int{"b": 4}, "b", "b"},
+		{"and leaves it past the margin", pool(1.3, 1), nil, "b", "a"},
+		{"an old account no longer runnable is no claim", pool(1, 1), map[string]int{"a": 1}, "z", "b"},
+	}
+	for _, tc := range cases {
+		if got := assignSession(tc.pool, tc.live, tc.old); got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// sessionProxy is the auth proxy with session affinity on the sandbox's files, with no 5 s caching:
+// a is Claude Code's login (OLD-ACCESS in the keychain, a stale copy in the vault), b and c are
+// parked with tokens good for a day, nothing has usage numbers. upstream answers like
+// limitedAccounts, refusing the named tokens. moved counts the switches of the login.
+func sessionProxy(t *testing.T, refused ...string) (base string, v Vault, book *sessionBook, seen func() []string, moved *int) {
+	t.Helper()
+	_, _, _, v = switchFixture(t)
+	old := proxyTokenTTL
+	proxyTokenTTL = 0
+	t.Cleanup(func() { proxyTokenTTL = old })
+	later := time.Now().Add(24 * time.Hour).UnixMilli()
+	v["uuid-b"].OAuth.ExpiresAt = later
+	v["uuid-c"] = &Account{UUID: "uuid-c", Email: "c@x.io", OAuth: OAuth{AccessToken: "C-ACCESS", ExpiresAt: later},
+		OAuthAccount: json.RawMessage(`{"accountUuid":"uuid-c","emailAddress":"c@x.io"}`)}
+	if err := saveVault(v); err != nil {
+		t.Fatal(err)
+	}
+	if len(refused) == 0 {
+		refused = []string{"nobody"}
+	}
+	upstream, seen := limitedAccounts(t, time.Now().Add(5*time.Hour), refused...)
+	up := httptest.NewServer(upstream)
+	t.Cleanup(up.Close)
+	u, _ := url.Parse(up.URL)
+	book = loadSessionBook(sessionsPath(), time.Now())
+	moved = new(int)
+	moveOn := func(limited proxyCreds, earlier []proxyCreds, until time.Time, reason string) error {
+		*moved++
+		return moveOnLimit(limited, earlier, until, reason)
+	}
+	p := httptest.NewServer(newAuthProxy(u, activeCreds, moveOn, book))
+	t.Cleanup(p.Close)
+	return p.URL, v, book, seen, moved
+}
+
+// postSession sends one request of session id, with the id as its body so upstream's record names
+// the session beside the token.
+func postSession(t *testing.T, base, id string) int {
+	t.Helper()
+	req, _ := http.NewRequest("POST", base+"/v1/messages", strings.NewReader(id))
+	if id != "" {
+		req.Header.Set("X-Claude-Code-Session-Id", id)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	return resp.StatusCode
+}
+
+func setUsage(t *testing.T, u map[string]Usage) {
+	t.Helper()
+	if _, err := updateFleet(func(st *fleetState) {
+		for k, x := range u {
+			st.Usage[k] = x
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func keychainToken(t *testing.T) string {
+	t.Helper()
+	o, err := ccOAuth()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return o.AccessToken
+}
+
+// A session stays on its account while another account falls further behind its schedule; a new
+// session goes to that one, and the keychain is never written for either.
+func TestSessionKeepsItsAccount(t *testing.T) {
+	base, _, _, seen, _ := sessionProxy(t)
+	half := time.Now().Add(84 * time.Hour)
+	setUsage(t, map[string]Usage{"uuid-a": weekly(50, &half), "uuid-b": weekly(50, &half), "uuid-c": weekly(60, &half)})
+
+	postSession(t, base, "s1")
+	setUsage(t, map[string]Usage{"uuid-b": weekly(10, &half)}) // b's pace rises to 1.8
+	postSession(t, base, "s1")
+	postSession(t, base, "s2")
+
+	if want := "OLD-ACCESS:s1 OLD-ACCESS:s1 B-ACCESS:s2"; strings.Join(seen(), " ") != want {
+		t.Errorf("upstream saw %v, want %s", seen(), want)
+	}
+	if tok := keychainToken(t); tok != "OLD-ACCESS" {
+		t.Errorf("the keychain was written: %s", tok)
+	}
+}
+
+// Two new sessions on two equal accounts spread over both before any usage number has moved.
+func TestNewSessionsSpread(t *testing.T) {
+	base, _, _, seen, _ := sessionProxy(t)
+	if err := savePrefs(prefs{Order: []string{"uuid-a", "uuid-b"}}); err != nil {
+		t.Fatal(err)
+	}
+	postSession(t, base, "s1")
+	postSession(t, base, "s2")
+	postSession(t, base, "s1")
+	if want := "OLD-ACCESS:s1 B-ACCESS:s2 OLD-ACCESS:s1"; strings.Join(seen(), " ") != want {
+		t.Errorf("upstream saw %v, want %s", seen(), want)
+	}
+}
+
+// A limit on a parked account benches it and moves the session on; the login is not switched and
+// the keychain is not touched.
+func TestSessionLimitOnAParkedAccount(t *testing.T) {
+	base, _, book, seen, moved := sessionProxy(t, "B-ACCESS")
+	if err := savePrefs(prefs{Order: []string{"uuid-b", "uuid-c"}}); err != nil {
+		t.Fatal(err)
+	}
+	if status := postSession(t, base, "s1"); status != 200 {
+		t.Fatalf("status %d, want c's answer", status)
+	}
+	if want := "B-ACCESS:s1 C-ACCESS:s1"; strings.Join(seen(), " ") != want {
+		t.Errorf("upstream saw %v, want %s", seen(), want)
+	}
+	if st := readFleet(); st.Bench["uuid-b"].Until.IsZero() {
+		t.Error("b must be benched")
+	}
+	if *moved != 0 || keychainToken(t) != "OLD-ACCESS" {
+		t.Errorf("the login moved (%d) or the keychain changed (%s)", *moved, keychainToken(t))
+	}
+	if n := book.counts(time.Now().Add(-time.Minute)); n["uuid-c"] != 1 || n["uuid-b"] != 0 {
+		t.Errorf("the session must be on c now: %v", n)
+	}
+}
+
+// A limit on the active account still switches the login, and the session goes along to whatever
+// it is placed on next, read from the keychain once that account is the active one.
+func TestSessionLimitOnTheActiveAccount(t *testing.T) {
+	base, _, _, seen, moved := sessionProxy(t, "OLD-ACCESS")
+	if err := savePrefs(prefs{Order: []string{"uuid-a", "uuid-b"}}); err != nil {
+		t.Fatal(err)
+	}
+	if status := postSession(t, base, "s1"); status != 200 {
+		t.Fatalf("status %d", status)
+	}
+	if want := "OLD-ACCESS:s1 B-ACCESS:s1"; strings.Join(seen(), " ") != want {
+		t.Errorf("upstream saw %v, want %s", seen(), want)
+	}
+	if *moved != 1 || keychainToken(t) != "B-ACCESS" {
+		t.Errorf("the login must move to b: moves %d, keychain %s", *moved, keychainToken(t))
+	}
+	if st := readFleet(); st.Bench["uuid-a"].Until.IsZero() {
+		t.Error("a must be benched")
+	}
+}
+
+// The reserve is hard: a running session leaves its account on the next request once the account
+// is at its budget.
+func TestSessionMovesAtTheReserve(t *testing.T) {
+	base, _, _, seen, _ := sessionProxy(t)
+	if err := savePrefs(prefs{Order: []string{"uuid-b", "uuid-c"}, Reserve: map[string]float64{"uuid-b": 30}}); err != nil {
+		t.Fatal(err)
+	}
+	half := time.Now().Add(84 * time.Hour)
+	setUsage(t, map[string]Usage{"uuid-b": weekly(60, &half)})
+	postSession(t, base, "s1")
+	setUsage(t, map[string]Usage{"uuid-b": weekly(70, &half)})
+	postSession(t, base, "s1")
+	if want := "B-ACCESS:s1 C-ACCESS:s1"; strings.Join(seen(), " ") != want {
+		t.Errorf("upstream saw %v, want %s", seen(), want)
+	}
+}
+
+// A session silent for an hour has lost its prompt cache: its next request is placed afresh, still
+// with the margin in favour of its account. Before that it stays.
+func TestSessionIdleRepick(t *testing.T) {
+	base, _, book, seen, _ := sessionProxy(t)
+	half := time.Now().Add(84 * time.Hour)
+	setUsage(t, map[string]Usage{"uuid-a": weekly(50, &half), "uuid-b": weekly(55, &half), "uuid-c": weekly(55, &half)})
+	postSession(t, base, "s1") // a, pace 1
+	silent := func(d time.Duration) {
+		book.mu.Lock()
+		e := book.entries["s1"]
+		e.Seen = time.Now().Add(-d)
+		book.entries["s1"] = e
+		book.mu.Unlock()
+	}
+	setUsage(t, map[string]Usage{"uuid-b": weekly(20, &half)}) // b's pace 1.6
+	silent(59 * time.Minute)
+	postSession(t, base, "s1")
+	silent(61 * time.Minute)
+	postSession(t, base, "s1")
+	if want := "OLD-ACCESS:s1 OLD-ACCESS:s1 B-ACCESS:s1"; strings.Join(seen(), " ") != want {
+		t.Errorf("upstream saw %v, want %s", seen(), want)
+	}
+
+	// Within the margin an idle session keeps its account.
+	setUsage(t, map[string]Usage{"uuid-c": weekly(10, &half)}) // c 1.8 against b's 1.6
+	silent(2 * time.Hour)
+	postSession(t, base, "s1")
+	if got := seen()[3]; got != "B-ACCESS:s1" {
+		t.Errorf("after a second idle hour: %s, want b kept", got)
+	}
+}
+
+// A request without a session id goes out as the active login, whatever the pool would pick.
+func TestRequestWithoutASessionUsesTheActiveLogin(t *testing.T) {
+	base, _, _, seen, _ := sessionProxy(t)
+	if err := savePrefs(prefs{Order: []string{"uuid-b", "uuid-c"}}); err != nil {
+		t.Fatal(err)
+	}
+	postSession(t, base, "")
+	if want := "OLD-ACCESS:"; strings.Join(seen(), " ") != want {
+		t.Errorf("upstream saw %v, want %s", seen(), want)
+	}
+}
+
+// The token of a session's account comes from the keychain whenever that account is the active
+// login (here Claude Code has refreshed it since the switch), from the vault otherwise.
+func TestSessionOnTheActiveAccountReadsTheKeychain(t *testing.T) {
+	base, v, _, seen, _ := sessionProxy(t)
+	if err := savePrefs(prefs{Order: []string{"uuid-b", "uuid-a"}}); err != nil {
+		t.Fatal(err)
+	}
+	postSession(t, base, "s1") // b, parked: the vault's B-ACCESS
+	if err := switchTo(v, "uuid-b"); err != nil {
+		t.Fatal(err)
+	}
+	v["uuid-a"].OAuth.ExpiresAt = time.Now().Add(24 * time.Hour).UnixMilli() // the fixture's token is long expired
+	if err := saveVault(v); err != nil {
+		t.Fatal(err)
+	}
+	blob, err := readCCBlob()
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := swapOAuth(blob, OAuth{AccessToken: "B-LIVE", RefreshToken: "B-LIVE-R"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := secrets.write(ccService, string(next)); err != nil {
+		t.Fatal(err)
+	}
+	postSession(t, base, "s1")
+	if err := savePrefs(prefs{Order: []string{"uuid-a"}}); err != nil {
+		t.Fatal(err)
+	}
+	postSession(t, base, "s2") // a, parked now: the vault's copy, which the switch re-captured
+	if want := "B-ACCESS:s1 B-LIVE:s1 OLD-ACCESS:s2"; strings.Join(seen(), " ") != want {
+		t.Errorf("upstream saw %v, want %s", seen(), want)
+	}
+}
+
+// A parked account's token about to expire is refreshed into the vault before it goes out; the
+// active account's never is (rule 3), whatever its stale vault copy says.
+func TestSessionRefreshesOnlyAParkedToken(t *testing.T) {
+	base, v, _, seen, _ := sessionProxy(t)
+	fakeTokens(t)
+	v["uuid-b"].OAuth.ExpiresAt = time.Now().Add(time.Minute).UnixMilli()
+	if err := saveVault(v); err != nil {
+		t.Fatal(err)
+	}
+	if err := savePrefs(prefs{Order: []string{"uuid-a", "uuid-b"}}); err != nil {
+		t.Fatal(err)
+	}
+	postSession(t, base, "s1") // a: STALE-A in the vault has no expiry, OLD-ACCESS goes out
+	postSession(t, base, "s2") // b: refreshed first
+	if want := "OLD-ACCESS:s1 B-FRESH:s2"; strings.Join(seen(), " ") != want {
+		t.Errorf("upstream saw %v, want %s", seen(), want)
+	}
+	stored, err := loadVault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored["uuid-b"].OAuth.RefreshToken != "B-REFRESH-2" || stored["uuid-a"].OAuth.AccessToken != "STALE-A" {
+		t.Errorf("vault: b %q, a %q", stored["uuid-b"].OAuth.RefreshToken, stored["uuid-a"].OAuth.AccessToken)
+	}
+}
+
+// Assignments survive a restart, counting as seen at the restart, are written only when one changes,
+// and go once not seen for a day.
+func TestSessionBookPersists(t *testing.T) {
+	sandbox(t)
+	now := time.Now()
+	run := []candidate{{Account: &Account{UUID: "a"}, standing: standing{Pace: 1}}, {Account: &Account{UUID: "b"}, standing: standing{Pace: 1}}}
+	book := loadSessionBook(sessionsPath(), now)
+	book.place("s1", run, nil, now.Add(-10*time.Minute))
+	book.place("s2", run, nil, now)
+
+	if err := os.Remove(sessionsPath()); err != nil {
+		t.Fatal(err)
+	}
+	book.place("s2", run, nil, now.Add(time.Minute))
+	if _, err := os.Stat(sessionsPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("a request that changes no assignment must not write")
+	}
+	book.place("s3", run, nil, now.Add(time.Minute))
+
+	again := loadSessionBook(sessionsPath(), now.Add(time.Hour))
+	if e := again.entries["s1"]; e.Account != "a" || !e.Seen.Equal(now.Add(time.Hour)) {
+		t.Errorf("s1 after the restart: %+v", e)
+	}
+	if again.entries["s2"].Account != "b" || again.entries["s3"].Account == "" {
+		t.Errorf("assignments lost: %+v", again.entries)
+	}
+	if later := loadSessionBook(sessionsPath(), now.Add(25*time.Hour)); len(later.entries) != 0 {
+		t.Errorf("a day later nothing is left: %+v", later.entries)
+	}
+	// A session not seen for a day goes with the next write.
+	book.mu.Lock()
+	book.entries["s1"] = sessionEntry{Account: "a", Seen: now.Add(-25 * time.Hour)}
+	book.mu.Unlock()
+	book.place("s4", run, nil, now.Add(2*time.Minute))
+	if _, ok := loadSessionBook(sessionsPath(), now.Add(3*time.Minute)).entries["s1"]; ok {
+		t.Error("s1 must be dropped after a day unseen")
+	}
+}
