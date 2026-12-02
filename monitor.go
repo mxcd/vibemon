@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -367,30 +366,36 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 	if err := saveVault(v); err != nil {
 		m.state.Notice = "vault save failed: " + err.Error()
 	}
+	goesOn := func(uuid string) bool { return runsAlone(v, saved, &fleet, uuid) }
 	usable := func(uuid string) bool { return usableByHand(v, &fleet, uuid) }
-	switched = m.autoRotate(active, noteLogin(active, fleet.Login), ranked, usable)
+	switched = m.autoRotate(active, noteLogin(active, fleet.Login), ranked, goesOn, usable)
 	m.publish()
 	return switched
 }
 
-// usableByHand judges an account switched to by hand as the switch pick would, listed in the order
-// or not, but against its real limit rather than its budget: working on a reserve account by hand is
-// what the reserve is kept for.
-func usableByHand(v Vault, st *fleetState, uuid string) bool {
+// runsAlone judges one account as the switch pick would, listed in the order or not, under p's
+// reserves.
+func runsAlone(v Vault, p prefs, st *fleetState, uuid string) bool {
 	a, ok := v[uuid]
 	if !ok {
 		return false
 	}
 	o := switchPick
 	o.Only = a.Email
-	run, _, _ := rank(v, prefs{}, st, o)
+	run, _, _ := rank(v, p, st, o)
 	return len(run) == 1
 }
 
+// usableByHand is runsAlone against the account's real limit rather than its budget: working on a
+// reserve account by hand is what the reserve is kept for.
+func usableByHand(v Vault, st *fleetState, uuid string) bool {
+	return runsAlone(v, prefs{}, st, uuid)
+}
+
 // autoRotate moves Claude Code off its login, while auto-switch is armed, only when the login cannot
-// go on: a limit, a bench, a dead login, or its reserve's budget unless it was chosen by hand. It
-// then goes to the first account the order ranks usable (ranked, a switchPick), at most once per
-// autoSwitchCooldown. A login that can go on is never left for balance, whatever the paces say:
+// go on (goesOn, judged by itself, listed in the order or not): a limit, a bench, a dead login, or
+// its reserve's budget unless it was chosen by hand. It then goes to the first account the order
+// ranks usable (ranked, a switchPick), at most once per autoSwitchCooldown. A login that can go on is never left for balance, whatever the paces say:
 // sessions off the auth proxy and requests without a session id follow the login, and a switch
 // costs them their reasoning, which is bound to the account's organization. A login made by hand
 // (login, the record in fleet.json) holds until that account is no longer usable even past its
@@ -398,9 +403,9 @@ func usableByHand(v Vault, st *fleetState, uuid string) bool {
 //
 // Requests without a session id follow at once and sessions off the proxy when they restart;
 // sessions on the proxy keep their own accounts.
-func (m *monitor) autoRotate(active string, login *loginRecord, ranked []candidate, usable func(uuid string) bool) bool {
+func (m *monitor) autoRotate(active string, login *loginRecord, ranked []candidate, goesOn, usable func(uuid string) bool) bool {
 	// An account vibemon has not captured is never switched away from: its login exists nowhere else.
-	if !m.autoSwitch || active == "" || slices.ContainsFunc(ranked, func(c candidate) bool { return c.Account.UUID == active }) {
+	if !m.autoSwitch || active == "" || goesOn(active) {
 		return false
 	}
 	if time.Since(m.lastAutoSwitch) < autoSwitchCooldown {

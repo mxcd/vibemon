@@ -153,7 +153,7 @@ ChatGPT logins are a second account kind and share none of the Claude machinery.
 | `accounts.go` | vault, account kinds, Claude Code state, switch/capture/forget, plan labels |
 | `api.go` | `/api/oauth/usage`, `/api/oauth/profile`, token refresh |
 | `codex.go` | Codex homes, `auth.json` read and refresh, wham usage, the `codex login` wrapper, child env |
-| `monitor.go` | the poll loop (accounts serving proxied sessions every tick, like the active one), auto-switch (leaves the login only when it cannot go on, for the first usable in the order, at most once per `autoSwitchCooldown`; a login made by hand holds up to the real limit, `noteLogin` records one vibemon did not make), backoff and the state every view renders |
+| `monitor.go` | the poll loop (accounts serving proxied sessions every tick, like the active one), auto-switch (leaves the login only when it cannot go on, judged by itself whether the order lists it or not (`runsAlone`), for the first usable in the order, at most once per `autoSwitchCooldown`; a login made by hand holds up to the real limit, `noteLogin` records one vibemon did not make), backoff and the state every view renders |
 | `gui.go` | macOS only: systray, panel and settings windows around a monitor |
 | `headless_linux.go` | a bare `vibemon` on Linux: proxies, monitor and dashboard in the foreground |
 | `prefs.go` | prefs.json: display, auto-switch, the account orders, reserves and per-project policies; `rankAccounts` expands the `auto` slot (by pace, highest first; `stayPut` keeps the account in use first within `switchMargin`, for the Codex proxy's sticky account); an empty order is the slot alone |

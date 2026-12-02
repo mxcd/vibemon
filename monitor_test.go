@@ -14,8 +14,8 @@ import (
 )
 
 // autoRotate on the sandbox's files: armed, it leaves the login only when the login cannot go on
-// (not in ranked), never inside the cooldown, records its own switches as not made by hand, and a
-// login made by hand holds until that account drops out.
+// (goesOn), never inside the cooldown, records its own switches as not made by hand, and a login
+// made by hand holds until that account drops out, when the hold ends whether a switch follows or not.
 func TestAutoRotateFollowsTheOrderAndHoldsAManualSwitch(t *testing.T) {
 	_, _, _, v := switchFixture(t)
 	later := time.Now().Add(24 * time.Hour).UnixMilli()
@@ -32,19 +32,24 @@ func TestAutoRotateFollowsTheOrderAndHoldsAManualSwitch(t *testing.T) {
 		c, _ := activeCreds()
 		return c.uuid
 	}
-	ok := map[string]bool{"uuid-a": true, "uuid-b": true}
+	goes := map[string]bool{"uuid-a": true, "uuid-b": true} // under the budget
+	ok := map[string]bool{"uuid-a": true, "uuid-b": true}   // up to the real limit
+	goesOn := func(k string) bool { return goes[k] }
 	usable := func(k string) bool { return ok[k] }
 	login := func() *loginRecord { return readFleet().Login }
 	m := &monitor{vault: v}
 
-	if m.autoRotate("uuid-a", nil, order("uuid-b"), usable) || active() != "uuid-a" {
+	goes["uuid-a"] = false
+	if m.autoRotate("uuid-a", nil, order("uuid-b"), goesOn, usable) || active() != "uuid-a" {
 		t.Fatal("disarmed, it must not switch")
 	}
 	m.autoSwitch = true
-	if m.autoRotate("uuid-a", nil, order("uuid-b", "uuid-a"), usable) || active() != "uuid-a" {
+	goes["uuid-a"] = true
+	if m.autoRotate("uuid-a", nil, order("uuid-b", "uuid-a"), goesOn, usable) || active() != "uuid-a" {
 		t.Fatal("a can go on: it stays, whoever ranks first")
 	}
-	if !m.autoRotate("uuid-a", nil, order("uuid-b"), usable) || active() != "uuid-b" {
+	goes["uuid-a"] = false
+	if !m.autoRotate("uuid-a", nil, order("uuid-b"), goesOn, usable) || active() != "uuid-b" {
 		t.Fatalf("a cannot go on, b must take over, active is %s", active())
 	}
 	if !strings.Contains(m.state.Notice, "Auto-switched to b@x.io") {
@@ -53,8 +58,10 @@ func TestAutoRotateFollowsTheOrderAndHoldsAManualSwitch(t *testing.T) {
 	if l := login(); l == nil || l.Account != "uuid-b" || l.ByHand {
 		t.Errorf("auto-switch must record b as not made by hand: %+v", l)
 	}
-	if m.autoRotate("uuid-b", login(), order("uuid-a"), usable) || active() != "uuid-b" {
-		t.Fatal("inside the cooldown nothing switches")
+	goes["uuid-b"], goes["uuid-a"] = false, true
+	v["uuid-a"].OAuth.ExpiresAt = later // the switch re-captured a's live token from the fixture
+	if m.autoRotate("uuid-b", login(), order("uuid-a"), goesOn, usable) || active() != "uuid-b" {
+		t.Fatal("b cannot go on either, but inside the cooldown nothing switches")
 	}
 
 	// By hand back to a: a holds while it is usable by hand, past its budget and whether the order
@@ -64,23 +71,30 @@ func TestAutoRotateFollowsTheOrderAndHoldsAManualSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	recordLogin("uuid-a", true)
-	if m.autoRotate("uuid-a", login(), order("uuid-b"), usable) || active() != "uuid-a" {
-		t.Fatal("a usable account held by hand must hold although the pool has no place for it")
+	goes["uuid-a"], goes["uuid-b"] = false, true
+	if m.autoRotate("uuid-a", login(), order("uuid-b"), goesOn, usable) || active() != "uuid-a" {
+		t.Fatal("a usable account held by hand must hold although it is over its budget")
 	}
 	ok["uuid-a"] = false
-	if !m.autoRotate("uuid-a", login(), order("uuid-b"), usable) || active() != "uuid-b" {
+	if !m.autoRotate("uuid-a", login(), order("uuid-b"), goesOn, usable) || active() != "uuid-b" {
 		t.Fatalf("a is no longer usable, b must take over, active is %s", active())
 	}
 	if l := login(); l.Account != "uuid-b" || l.ByHand {
 		t.Errorf("the hold must end with the move: %+v", l)
 	}
 
-	// Nothing usable: say so, switch nothing. An account vibemon has not captured is never left.
+	// Held, no longer usable, and nothing to take over: the hold ends all the same, and the panel says
+	// why nothing switched. An account vibemon has not captured is never left.
 	m.lastAutoSwitch = time.Time{}
-	if m.autoRotate("uuid-b", login(), nil, usable) || !strings.Contains(m.state.Notice, "No Claude account is usable") {
+	recordLogin("uuid-b", true)
+	goes["uuid-b"], ok["uuid-b"] = false, false
+	if m.autoRotate("uuid-b", login(), nil, goesOn, usable) || !strings.Contains(m.state.Notice, "No Claude account is usable") {
 		t.Errorf("no account: notice %q", m.state.Notice)
 	}
-	if m.autoRotate("", login(), order("uuid-a"), usable) || active() != "uuid-b" {
+	if l := login(); l.Account != "uuid-b" || l.ByHand {
+		t.Errorf("a held login that cannot go on must lose its hold: %+v", l)
+	}
+	if m.autoRotate("", login(), order("uuid-a"), goesOn, usable) || active() != "uuid-b" {
 		t.Error("an uncaptured login must never be switched away from")
 	}
 }
@@ -129,6 +143,8 @@ func TestAutoRotateNeverBalancesTheLogin(t *testing.T) {
 	v["uuid-a"].OAuth.ExpiresAt, v["uuid-b"].OAuth.ExpiresAt = later, later
 	v["uuid-a"].OAuthAccount = json.RawMessage(`{"accountUuid":"uuid-a","emailAddress":"a@x.io"}`)
 	usable := func(string) bool { return true }
+	goes := true
+	goesOn := func(k string) bool { return k == "uuid-a" && goes }
 	m := &monitor{vault: v, autoSwitch: true}
 	ranked := []candidate{
 		{Account: v["uuid-b"], standing: standing{Pace: 40, Headroom: 99}},
@@ -136,7 +152,7 @@ func TestAutoRotateNeverBalancesTheLogin(t *testing.T) {
 	}
 	for _, ago := range []time.Duration{0, time.Hour, 48 * time.Hour} {
 		m.lastAutoSwitch = time.Now().Add(-ago)
-		if m.autoRotate("uuid-a", nil, ranked, usable) {
+		if m.autoRotate("uuid-a", nil, ranked, goesOn, usable) {
 			t.Fatalf("a can go on, %s after the last switch: it must stay whatever the paces", ago)
 		}
 	}
@@ -144,7 +160,8 @@ func TestAutoRotateNeverBalancesTheLogin(t *testing.T) {
 		t.Fatalf("the login moved to %s", c.uuid)
 	}
 	m.lastAutoSwitch = time.Now().Add(-6 * time.Minute)
-	if !m.autoRotate("uuid-a", nil, ranked[:1], usable) {
+	goes = false
+	if !m.autoRotate("uuid-a", nil, ranked[:1], goesOn, usable) {
 		t.Fatal("a cannot go on: b, first in the order, must take over")
 	}
 }
@@ -273,5 +290,31 @@ func TestActiveUsage401FlagsOnlyAStillCurrentToken(t *testing.T) {
 				t.Errorf("NeedsReauth %v, want %v (err %v)", a.NeedsReauth, tc.dead, err)
 			}
 		})
+	}
+}
+
+// A healthy login the order does not name is not left: not being ranked is not being unable to go
+// on. (Review of session-stays-put, round 1.)
+func TestAutoRotateKeepsAnUnlistedHealthyLogin(t *testing.T) {
+	_, _, _, v := switchFixture(t)
+	v["uuid-b"].OAuth.ExpiresAt = time.Now().Add(24 * time.Hour).UnixMilli()
+	if err := saveVault(v); err != nil {
+		t.Fatal(err)
+	}
+	setKeychainToken(t, "OLD-ACCESS")
+	if err := savePrefs(prefs{Order: []string{"uuid-b"}, AutoSwitch: true}); err != nil {
+		t.Fatal(err)
+	}
+	recordLogin("uuid-a", false)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		io.WriteString(w, `{"seven_day":{"utilization":10,"resets_at":"2099-01-01T00:00:00Z"}}`)
+	}))
+	t.Cleanup(srv.Close)
+	old := usageURL
+	usageURL = srv.URL
+	t.Cleanup(func() { usageURL = old })
+	m := &monitor{autoSwitch: true, sessions: loadSessionBook(sessionsPath(), time.Now())}
+	if m.pollOnce(true) || keychainToken(t) != "OLD-ACCESS" {
+		t.Errorf("the unlisted login at 10%% was left: keychain %s, notice %q", keychainToken(t), m.state.Notice)
 	}
 }
