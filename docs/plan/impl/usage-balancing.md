@@ -139,7 +139,8 @@ moves every session at once and each loses its prompt cache.
 
 1. The proxy keeps `session id -> account key` (`sessionBook`). A session's first request is
    assigned an account, later ones use it. A request without the header goes out as the active
-   login, as today.
+   login, as today, and so does one whose id is longer than 128 bytes or not printable ASCII: the
+   header comes from the client and ends up in memory and on disk (review round 1).
 2. Assignment (`assignSession`): `rank` with the switch pick's options (own login, budget with the
    reserve), no `Current`. Accounts named in the list are taken strictly in list order: one named
    ahead of the auto slot first, one named after it only when the slot's accounts and everything

@@ -740,3 +740,25 @@ func TestSessionTornSwitchRead(t *testing.T) {
 		t.Errorf("a's session left as %s, want a's own token from the vault", got)
 	}
 }
+
+// A session id is a client header kept in memory and on disk: one longer than 128 bytes or with
+// anything but printable ASCII is no session id, and the request goes out as the active login.
+func TestSessionIDIsChecked(t *testing.T) {
+	r := sessionProxy(t)
+	if err := savePrefs(prefs{Order: []string{"uuid-b"}}); err != nil {
+		t.Fatal(err)
+	}
+	ok := strings.Repeat("x", 128)
+	for _, id := range []string{strings.Repeat("x", 129), "s\u00fc1", "s\t1", ok} {
+		postSession(t, r.base, id)
+	}
+	got := r.seen()
+	for i, want := range []string{"OLD-ACCESS", "OLD-ACCESS", "OLD-ACCESS", "B-ACCESS"} {
+		if !strings.HasPrefix(got[i], want+":") {
+			t.Errorf("request %d went out as %s, want %s", i, strings.SplitN(got[i], ":", 2)[0], want)
+		}
+	}
+	if n := r.book.counts(time.Now().Add(-time.Minute)); n["uuid-b"] != 1 || len(n) != 1 {
+		t.Errorf("only the well-formed id may be kept: %v", n)
+	}
+}

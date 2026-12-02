@@ -212,7 +212,7 @@ func (p *authProxy) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	id := ""
 	if p.sessions != nil {
-		id = req.Header.Get(sessionHeader)
+		id = sessionID(req)
 	}
 	c, readErr := p.creds(id)
 	if _, full := readErr.(*allReservedError); full {

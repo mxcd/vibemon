@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -33,6 +34,22 @@ const (
 )
 
 func sessionsPath() string { return filepath.Join(stateDir(), "sessions.json") }
+
+// sessionID is the request's session id, or "" when it carries none or one that no session id looks
+// like: longer than 128 bytes, or anything but printable ASCII. The header comes from the client and
+// is kept in memory and in sessions.json.
+func sessionID(req *http.Request) string {
+	id := req.Header.Get(sessionHeader)
+	if len(id) > 128 {
+		return ""
+	}
+	for i := range len(id) {
+		if id[i] < 0x20 || id[i] > 0x7e {
+			return ""
+		}
+	}
+	return id
+}
 
 // sessionBook is which account each session runs on. It is written to path when an assignment
 // changes and when a session's Seen has moved sessionSeenWrite past what was written, never on every
