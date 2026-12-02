@@ -340,28 +340,32 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 	if err := saveVault(v); err != nil {
 		m.state.Notice = "vault save failed: " + err.Error()
 	}
-	// One account judged as the switch pick would, listed in the order or not.
-	usable := func(uuid string) bool {
-		a, ok := v[uuid]
-		if !ok {
-			return false
-		}
-		o := switchPick
-		o.Only = a.Email
-		run, _, _ := rank(v, saved, &fleet, o)
-		return len(run) == 1
-	}
+	usable := func(uuid string) bool { return usableByHand(v, &fleet, uuid) }
 	switched = m.autoRotate(active, ranked, usable)
 	m.publish()
 	return switched
+}
+
+// usableByHand judges an account switched to by hand as the switch pick would, listed in the order
+// or not, but against its real limit rather than its budget: working on a reserve account by hand is
+// what the reserve is kept for.
+func usableByHand(v Vault, st *fleetState, uuid string) bool {
+	a, ok := v[uuid]
+	if !ok {
+		return false
+	}
+	o := switchPick
+	o.Only = a.Email
+	run, _, _ := rank(v, prefs{}, st, o)
+	return len(run) == 1
 }
 
 // autoRotate keeps Claude Code on the first account the order ranks usable (ranked, a switchPick)
 // while auto-switch is armed. That covers the active account running out or being benched, one
 // listed ahead of it coming back, and its weekly window resetting, which sends it to the back of the
 // auto slot. Nothing else moves the ranking, so this does not switch back and forth. A switch made by
-// hand holds until that account is no longer usable (usable, the same judgement, whether the order
-// lists the account or not). Caller must hold m.mu.
+// hand holds until that account is no longer usable (usable: usableByHand, up to its real limit, its
+// reserve included). Caller must hold m.mu.
 //
 // Sessions on the auth proxy follow at once; any other keeps its token until it restarts.
 //

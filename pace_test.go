@@ -56,6 +56,55 @@ func TestStandingOf(t *testing.T) {
 	}
 }
 
+func TestBudget(t *testing.T) {
+	cases := []struct {
+		name             string
+		ceiling, reserve float64
+		want             float64
+	}{
+		{"exec's ceiling", defaultCeiling, 0, 90},
+		{"the switch pick drains to the limit", 100, 0, 100},
+		{"a reserve lowers it", 100, 25, 75},
+		{"a ceiling below the reserve's budget wins", defaultCeiling, 5, 90},
+		{"no ceiling still stops at the limit", math.Inf(1), 0, 100},
+		{"nor past a reserve", math.Inf(1), 25, 75},
+	}
+	for _, tc := range cases {
+		if got := budget(tc.ceiling, tc.reserve); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// One definition of spent: at or over the budget while the window is open, and the reason says
+// when the reserve, not the ceiling or the limit, is what stopped the account.
+func TestSpentGaugeNamesTheReserve(t *testing.T) {
+	now := time.Now()
+	reset := now.Add(48 * time.Hour)
+	at := func(pct float64) *Usage {
+		return &Usage{Weekly: Gauge{Label: "Weekly", Percent: pct, ResetsAt: &reset}, FetchedAt: now}
+	}
+	cases := []struct {
+		name             string
+		usage            *Usage
+		ceiling, reserve float64
+		want             string
+	}{
+		{"under the budget", at(70), 100, 25, ""},
+		{"the reserve stops it", at(76), 100, 25, "Weekly at 76% (25% kept in reserve)"},
+		{"the ceiling would have stopped it anyway", at(92), defaultCeiling, 25, "Weekly at 92%"},
+		{"the limit itself", at(100), math.Inf(1), 5, "Weekly at 100%"},
+		{"no reserve, no ceiling: the limit", at(100), math.Inf(1), 0, "Weekly at 100%"},
+		{"no reserve, under the limit", at(99), math.Inf(1), 0, ""},
+	}
+	for _, tc := range cases {
+		reason, g := spentGauge(tc.usage, "", tc.ceiling, tc.reserve, now)
+		if reason != tc.want || (g == nil) != (tc.want == "") {
+			t.Errorf("%s: %q (%v), want %q", tc.name, reason, g, tc.want)
+		}
+	}
+}
+
 // One window driven at its even rate stays at pace 1 to its reset and lands exactly on the budget.
 func TestPaceOfAWindowDrivenEvenly(t *testing.T) {
 	start := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)

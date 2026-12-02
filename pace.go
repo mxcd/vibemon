@@ -49,12 +49,23 @@ func gatingWindows(u *Usage, model string) []window {
 	return out
 }
 
-// spentGauge returns the first gating window at or over the ceiling and the reason it stops the
-// account.
-func spentGauge(u *Usage, model string, ceiling float64, now time.Time) (reason string, g *Gauge) {
+// budget is the percent of each window the pool may use: the ceiling, and never what the account
+// keeps in reserve.
+func budget(ceiling, reserve float64) float64 {
+	return min(ceiling, 100-reserve)
+}
+
+// spentGauge returns the first gating window at or over its budget and the reason it stops the
+// account, which names the reserve when that, not the ceiling or the limit itself, is what stopped
+// it.
+func spentGauge(u *Usage, model string, ceiling, reserve float64, now time.Time) (reason string, g *Gauge) {
 	for _, w := range gatingWindows(u, model) {
-		if w.Percent >= ceiling && windowOpen(w.Gauge, u.FetchedAt, now) {
-			return fmt.Sprintf("%s at %.0f%%", w.Label, w.Percent), w.Gauge
+		if w.Percent >= budget(ceiling, reserve) && windowOpen(w.Gauge, u.FetchedAt, now) {
+			reason = fmt.Sprintf("%s at %.0f%%", w.Label, w.Percent)
+			if reserve > 0 && w.Percent < min(ceiling, 100) {
+				reason += fmt.Sprintf(" (%.0f%% kept in reserve)", reserve)
+			}
+			return reason, w.Gauge
 		}
 	}
 	return "", nil

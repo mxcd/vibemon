@@ -194,7 +194,7 @@ type pickOptions struct {
 	Model   string
 	Only    string   // force one account by email
 	Exclude []string // emails
-	Ceiling float64  // usage percent at which an account counts as spent
+	Ceiling float64  // usage percent at which an account counts as spent, lowered by its reserve (budget)
 	// Login: a Claude account runs on its own login (the auth proxy and auto-switch make it Claude
 	// Code's), not on a headless token, so that login must be there and not need re-auth.
 	Login bool
@@ -203,7 +203,8 @@ type pickOptions struct {
 // switchPick is how the active Claude account is chosen, by the auth proxy on a limit and by
 // auto-switch: the global order ("/" is a directory no project names, and there is one login for
 // all of them), on the account's own login, and drained to its limit rather than stopped at exec's
-// ceiling, because what is left at a reset is lost and a refused request moves on by itself.
+// ceiling, because what is left at a reset is lost and a refused request moves on by itself. Only
+// the account's reserve stops it sooner.
 var switchPick = pickOptions{Dir: "/", Kind: kindClaude, Ceiling: 100, Login: true}
 
 // rank walks the priority list for dir and returns every account with its verdict, runnable ones
@@ -242,7 +243,7 @@ func rank(v Vault, p prefs, st *fleetState, o pickOptions) (runnable, skipped []
 			if b, ok := st.benched(key); ok {
 				c.Reason, c.Until = b.Reason, b.Until
 			} else if c.Usage != nil {
-				if reason, gauge := spentGauge(c.Usage, o.Model, o.Ceiling, now); gauge != nil {
+				if reason, gauge := spentGauge(c.Usage, o.Model, o.Ceiling, p.reserve(key), now); gauge != nil {
 					c.Reason = reason
 					if gauge.ResetsAt != nil {
 						c.Until = *gauge.ResetsAt

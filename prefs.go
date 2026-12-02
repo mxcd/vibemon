@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -41,7 +42,38 @@ type prefs struct {
 	Order      []string        `json:"order,omitempty"`      // default priority for Claude accounts, may hold autoSlot
 	CodexOrder []string        `json:"codexOrder,omitempty"` // the same, for ChatGPT (Codex) accounts
 	Projects   []projectPolicy `json:"projects,omitempty"`
-	Web        webPrefs        `json:"web"` // the dashboard's column and chart selection
+	// Reserve is, by vault key, the percent of every gating window the pool leaves to others (the
+	// phone, coworkers): it never takes the account past 100 minus that. Their usage counts as used,
+	// so the pool's share shrinks when they draw on it and grows when they do not.
+	Reserve map[string]float64 `json:"reserve,omitempty"`
+	Web     webPrefs           `json:"web"` // the dashboard's column and chart selection
+}
+
+// maxReserve leaves the pool at least a tenth of every account it lists.
+const maxReserve = 90
+
+// reserve is the percent the account keeps back, 0 when none is set.
+func (p prefs) reserve(key string) float64 {
+	return min(max(p.Reserve[key], 0), maxReserve)
+}
+
+// setReserve keeps pct of the account under key back from the pool; 0 removes the entry. Entries of
+// accounts that have left the vault go with it.
+func (p *prefs) setReserve(v Vault, key string, pct float64) error {
+	if !(pct >= 0 && pct <= maxReserve) {
+		return fmt.Errorf("a reserve is 0 to %d percent, not %g", maxReserve, pct)
+	}
+	next := map[string]float64{}
+	for k, r := range p.Reserve {
+		if _, ok := v[k]; ok && k != key {
+			next[k] = r
+		}
+	}
+	if pct > 0 {
+		next[key] = pct
+	}
+	p.Reserve = next
+	return nil
 }
 
 // webPrefs is what the dashboard's column picker saves. Configured is false until the page has
@@ -75,6 +107,7 @@ func loadPrefs() prefs {
 	p.Order = stored.Order
 	p.CodexOrder = stored.CodexOrder
 	p.Projects = stored.Projects
+	p.Reserve = stored.Reserve
 	p.Web = stored.Web
 	return p
 }
@@ -101,7 +134,8 @@ func savePrefs(p prefs) error {
 }
 
 // migrateAccountKey follows a vault re-key (a token-only stub captured as a real login) through
-// every place the old key is referenced, so project policies and benches survive the capture.
+// every place the old key is referenced, so project policies, reserves and benches survive the
+// capture.
 func migrateAccountKey(old, next string) {
 	if old == next {
 		return
@@ -118,6 +152,10 @@ func migrateAccountKey(old, next string) {
 	swap(p.CodexOrder)
 	for i := range p.Projects {
 		swap(p.Projects[i].Accounts)
+	}
+	if r, ok := p.Reserve[old]; ok {
+		p.Reserve[next] = r
+		delete(p.Reserve, old)
 	}
 	_ = savePrefs(p)
 	_, _ = updateFleet(func(st *fleetState) {

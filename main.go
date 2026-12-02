@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -58,6 +59,8 @@ func main() {
 			break
 		}
 		err = cmdCodexAdd(os.Args[3:])
+	case "reserve":
+		err = cmdReserve(os.Args[2:])
 	case "pick":
 		err = cmdPick(os.Args[2:])
 	case "exec":
@@ -92,6 +95,10 @@ func usageText() {
   vibemon token <email>               print an account's headless token (for scripts)
   vibemon codex add [<email>]         track a ChatGPT account: adopts an existing
                                       ~/.vibemon/codex/<email>, else runs 'codex login' there
+  vibemon reserve [<email> <percent> [--kind claude|codex]]
+                           list the reserves, or keep a percent of every window of an account
+                           for others (the phone, coworkers); exec, the proxies and auto-switch
+                           never use it past 100 minus that. 0 removes it
   vibemon pick [--kind claude|codex|all] [--workdir d] [--model m] [--json]
                            show which account exec would use there, and why the others are skipped
   vibemon exec [flags] [--] [claude args...]
@@ -430,6 +437,71 @@ func cmdToken(email string) error {
 		return fmt.Errorf("%s has no headless token: `claude setup-token` as that account, then `vibemon add-token %s`", a.Email, a.Email)
 	}
 	fmt.Println(a.HeadlessToken)
+	return nil
+}
+
+const reserveUsage = "usage: vibemon reserve [<email> <percent> [--kind claude|codex]]"
+
+// cmdReserve lists the reserves, or sets one by email (findByEmail, as every command does).
+func cmdReserve(args []string) error {
+	kind := ""
+	var rest []string
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == "--kind" && i+1 < len(args):
+			kind = args[i+1]
+			i++
+		case strings.HasPrefix(args[i], "-"):
+			return errors.New(reserveUsage)
+		default:
+			rest = append(rest, args[i])
+		}
+	}
+	switch kind {
+	case "", kindClaude, kindCodex:
+	default:
+		return fmt.Errorf("unknown --kind %q: claude or codex", kind)
+	}
+	v, err := loadVault()
+	if err != nil {
+		return err
+	}
+	p := loadPrefs()
+	if len(rest) == 0 {
+		listed := false
+		for _, a := range v.sorted() {
+			if r := p.reserve(a.UUID); r > 0 && (kind == "" || a.kind() == kind) {
+				fmt.Printf("  %-7s %-34s %3.0f%%\n", a.kind(), a.Email, r)
+				listed = true
+			}
+		}
+		if !listed {
+			fmt.Println("no reserves: every account may be used up to its limit")
+		}
+		return nil
+	}
+	if len(rest) != 2 {
+		return errors.New(reserveUsage)
+	}
+	a, err := findByEmail(v, kind, rest[0])
+	if err != nil {
+		return err
+	}
+	pct, err := strconv.ParseFloat(strings.TrimSuffix(rest[1], "%"), 64)
+	if err != nil {
+		return fmt.Errorf("%q is not a percent", rest[1])
+	}
+	if err := p.setReserve(v, a.UUID, pct); err != nil {
+		return err
+	}
+	if err := savePrefs(p); err != nil {
+		return err
+	}
+	if pct == 0 {
+		fmt.Printf("%s keeps nothing in reserve\n", a.Email)
+		return nil
+	}
+	fmt.Printf("%s keeps %.0f%% in reserve: the pool stops at %.0f%% of each window\n", a.Email, pct, 100-pct)
 	return nil
 }
 

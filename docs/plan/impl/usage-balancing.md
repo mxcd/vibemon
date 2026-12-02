@@ -57,7 +57,8 @@ Exception: the account Claude Code was switched to by hand (the monitor's `held`
 real limit, not its budget. MaPa working on a reserve account himself is the reserve's purpose.
 
 `migrateAccountKey` moves a reserve entry with its key. An entry whose account left the vault is
-dropped on the next save.
+dropped the next time a reserve is saved (`vibemon reserve`, the settings window): `savePrefs` is
+called from many places and never reads the vault, so it does not prune.
 
 ## The auto slot ranks by pace
 
@@ -101,8 +102,8 @@ unverified, so the Codex proxy must not move a running conversation for balance.
 ## Surfaces
 
 - `candidate.Pace` (`"pace"` in `pick --json`, 2 decimals), `vibemon pick` prints it per row.
-- CLI: `vibemon reserve` lists the reserves; `vibemon reserve <email> <percent> [--kind codex]` sets
-  one (0 removes it). Same email lookup as the other commands (`findByEmail`).
+- CLI: `vibemon reserve` lists the reserves; `vibemon reserve <email> <percent> [--kind claude|codex]`
+  sets one (0 removes it). Same email lookup as the other commands (`findByEmail`).
 - Settings window: a small percent input per account row in both default order lists ("keep N %");
   the hint texts say what the auto slot does now. Panel and dashboard: the weekly and session bars
   show the reserve as a marker when one is set. Keep it small; no new screens.

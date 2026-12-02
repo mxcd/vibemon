@@ -61,6 +61,13 @@ func (f fakeRun) attempts(t *testing.T) []string {
 // runExec captures what exec prints on stdout.
 func runExec(t *testing.T, args ...string) (code int, stdout string) {
 	t.Helper()
+	stdout = captureStdout(t, func() { code = cmdExec(args) })
+	return code, stdout
+}
+
+// captureStdout returns what run prints on stdout.
+func captureStdout(t *testing.T, run func()) string {
+	t.Helper()
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -80,10 +87,10 @@ func runExec(t *testing.T, args ...string) (code int, stdout string) {
 		}
 		done <- b.String()
 	}()
-	code = cmdExec(args)
+	run()
 	w.Close()
 	os.Stdout = old
-	return code, <-done
+	return <-done
 }
 
 func TestExecResumesUnderNextAccountOnLimit(t *testing.T) {
