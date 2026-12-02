@@ -186,7 +186,8 @@ Assignments survive a restart (`sessions.json` beside `prefs.json`, written when
 most every 10 minutes per session otherwise) and are forgotten a day after the session was last
 seen. The panel and the dashboard show how many
 sessions each account served in the last hour, and an account serving sessions is polled every 3
-minutes like the active one.
+minutes like the active one. When a separate `vibemon proxy` holds the port, the app reads that
+proxy's `sessions.json` for both.
 
 Credentials: the active login's token comes from the keychain, or the credentials file on Linux
 (cached for 5 seconds, re-read after a 401), and the proxy never refreshes it; any other account's

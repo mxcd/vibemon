@@ -106,8 +106,11 @@ type monitor struct {
 	// switched wakes the poll loop for a re-poll after the auth proxy moved accounts. nil in a
 	// monitor no loop runs for (tests), where the wake-up is dropped.
 	switched chan struct{}
-	// sessions is the auth proxy's session affinity, which this process serves.
-	sessions *sessionBook
+	// sessions is the auth proxy's session affinity, which this process serves. proxyElsewhere: its own
+	// proxy did not start or stopped, so a separate `vibemon proxy` may hold the port, and its book on
+	// disk is read instead.
+	sessions       *sessionBook
+	proxyElsewhere atomic.Bool
 	// Per-account "do not call before" state, so one failing account cannot keep hammering the API.
 	backoff backoffs
 }
@@ -190,7 +193,11 @@ func (m *monitor) run() {
 	go m.serveWeb()
 	hooks := proxyHooks{moveOn: m.moveOnLimit, held: func(key string) bool { return m.held.get() == key },
 		notify: func(msg string) { go m.notify(msg) }}
-	claude := func() error { return serveProxy(hooks, m.sessions) }
+	claude := func() error {
+		err := serveProxy(hooks, m.sessions)
+		m.proxyElsewhere.Store(true)
+		return err
+	}
 	for _, serve := range []func() error{claude, serveCodexProxy} {
 		go func() {
 			if err := serve(); err != nil {
@@ -296,8 +303,12 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 	}
 	fleet := readFleet()
 	polled := map[string]Usage{}
-	serving := m.sessions.counts(time.Now().Add(-activePollInterval))
-	sessions := m.sessions.counts(time.Now().Add(-sessionIdleRepick))
+	book, recent := m.sessions, activePollInterval
+	if m.proxyElsewhere.Load() {
+		book, recent = loadSessionBook(sessionsPath(), time.Now()), activePollInterval+sessionSeenWrite // Seen on disk lags
+	}
+	serving := book.counts(time.Now().Add(-recent))
+	sessions := book.counts(time.Now().Add(-sessionIdleRepick))
 
 	accounts := make([]panelAccount, 0, len(v))
 	for _, a := range v.sorted() {

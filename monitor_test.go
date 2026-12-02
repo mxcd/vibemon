@@ -2,7 +2,13 @@ package main
 
 import (
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -102,5 +108,59 @@ func TestAutoRotateDwellsBetweenBalanceSwitches(t *testing.T) {
 	v["uuid-a"].OAuth.ExpiresAt = later // the switch re-captured a's live token from the fixture
 	if !m.autoRotate("uuid-b", order("uuid-a", "uuid-b"), usable) {
 		t.Fatal("b can go on, but the dwell is over: a, first in the order, must take over")
+	}
+}
+
+// An account serving sessions on the auth proxy is polled every tick like the active one, parked
+// accounts that serve none on the slow interval; with the port held by a separate vibemon proxy, the
+// book that proxy keeps on disk says which accounts serve.
+func TestPollOnceFollowsServingAccounts(t *testing.T) {
+	_, _, _, v := switchFixture(t)
+	v["uuid-b"].OAuth.ExpiresAt = time.Now().Add(24 * time.Hour).UnixMilli()
+	if err := saveVault(v); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var polled []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		polled = append(polled, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+		mu.Unlock()
+		io.WriteString(w, `{"seven_day":{"utilization":10,"resets_at":"2099-01-01T00:00:00Z"}}`)
+	}))
+	t.Cleanup(srv.Close)
+	old := usageURL
+	usageURL = srv.URL
+	t.Cleanup(func() { usageURL = old })
+	tick := func(m *monitor) string {
+		t.Helper()
+		mu.Lock()
+		polled = nil
+		mu.Unlock()
+		m.lastParkedPoll = time.Now()
+		m.pollOnce(false)
+		mu.Lock()
+		defer mu.Unlock()
+		slices.Sort(polled)
+		return strings.Join(polled, " ")
+	}
+	run := []candidate{{Account: v["uuid-b"], Pooled: true, standing: standing{Pace: 1}}}
+
+	m := &monitor{sessions: loadSessionBook(sessionsPath(), time.Now())}
+	if got := tick(m); got != "OLD-ACCESS" {
+		t.Errorf("nothing served: polled %q, want the active account only", got)
+	}
+	m.sessions.place("s1", run, nil, time.Now())
+	if got := tick(m); got != "B-ACCESS OLD-ACCESS" {
+		t.Errorf("b served a session: polled %q", got)
+	}
+	if m.state.Accounts[1].Sessions != 1 {
+		t.Errorf("b's session count: %+v", m.state.Accounts[1])
+	}
+
+	other := &monitor{sessions: loadSessionBook(filepath.Join(t.TempDir(), "none.json"), time.Now())}
+	other.proxyElsewhere.Store(true)
+	if got := tick(other); got != "B-ACCESS OLD-ACCESS" {
+		t.Errorf("a separate proxy's book on disk: polled %q", got)
 	}
 }

@@ -192,7 +192,9 @@ moves every session at once and each loses its prompt cache.
    change).
 7. An account that served a proxied session within the last `activePollInterval` is polled like the
    active one, not on the 20 min parked interval: its numbers move and drive pace and budget.
-   `monitor.penalise` backoff holds as for any poll.
+   `monitor.penalise` backoff holds as for any poll. When the app's own proxy did not start (a
+   separate `vibemon proxy` holds the port), the monitor reads that proxy's `sessions.json` for the
+   counts and the fast poll, allowing for the up to `sessionSeenWrite` its Seen lags (review round 1).
 8. `autoRotate` stays as planned; it now matters for sessions off the proxy and for requests
    without a session id. A switch by hand no longer moves a session on the proxy: it keeps its
    account, and the switch notice says so.
