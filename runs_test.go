@@ -39,7 +39,7 @@ func addRun(s *server, n int, kind string) string {
 
 func mustPick(t *testing.T, s *server, worker, kind string, refused map[string]bool) string {
 	t.Helper()
-	a, err := s.pick(worker, kind, refused)
+	a, err := s.pick(worker, kind, "", refused)
 	if err != nil {
 		t.Fatalf("pick %s: %v", worker, err)
 	}
@@ -134,7 +134,7 @@ func TestPickSkipsBenchedSpentAndUnsendable(t *testing.T) {
 	if got := mustPick(t, s, addRun(s, 1, kindClaude), kindClaude, nil); got != "ok@x.io" {
 		t.Fatalf("got %s", got)
 	}
-	_, err := s.pick(addRun(s, 2, kindClaude), kindClaude, map[string]bool{"u-ok@x.io": true})
+	_, err := s.pick(addRun(s, 2, kindClaude), kindClaude, "", map[string]bool{"u-ok@x.io": true})
 	none, ok := err.(*noAccountError)
 	if !ok || none.until.IsZero() || none.until.After(time.Now().Add(2*time.Minute)) {
 		t.Fatalf("nothing left: want the earliest return (this process's bench), got %v", err)
@@ -179,13 +179,13 @@ func TestPickCodexRunKeepsItsSort(t *testing.T) {
 	codexHomes(t, "max@x.io")
 	w := addRun(s, 1, kindCodex)
 	mustPick(t, s, w, kindCodex, nil)
-	if _, err := s.pick(w, kindCodex, map[string]bool{"codex:max@x.io": true}); err == nil {
+	if _, err := s.pick(w, kindCodex, "", map[string]bool{"codex:max@x.io": true}); err == nil {
 		t.Fatal("a run on a login must not move to a key")
 	}
 	k := addRun(s, 2, kindCodex)
 	s.runs[k].Account = "codex:key:alpha"
 	s.benchedHere["codex:key:alpha"] = time.Now().Add(time.Hour)
-	if _, err := s.pick(k, kindCodex, nil); err == nil {
+	if _, err := s.pick(k, kindCodex, "", nil); err == nil {
 		t.Fatal("a run on a key must not move to a login")
 	}
 	// A new run takes either.
@@ -200,6 +200,7 @@ func TestRunsSurviveARestart(t *testing.T) {
 	mustPick(t, s, w, kindClaude, nil)
 	endpoint := s.cfg.endpointOf[claudeKeyID]
 	s.setEnded(endpoint, []string{workerID(9)})
+	s.recordUsage(w, kindClaude, &Account{UUID: "key:k", Email: "k", APIKey: "sk"}, usage{Model: "claude-opus-5-5", Input: 10}, true)
 	if err := s.saveRuns(); err != nil {
 		t.Fatal(err)
 	}
@@ -218,6 +219,9 @@ func TestRunsSurviveARestart(t *testing.T) {
 	r := again.runs[w]
 	if r == nil || r.Account != "u-a@x.io" || r.EndpointID != endpoint || r.KeyID != claudeKeyID {
 		t.Fatalf("run after a restart: %+v", r)
+	}
+	if u := r.Usage; len(u) != 1 || u[0].Tokens["input"] != 10 || u[0].Billing != "billed" || again.spend["key:k"].MicroUSD != 40 {
+		t.Errorf("totals and spend after a restart: %+v %+v", u, again.spend)
 	}
 	tok := runToken{KeyID: "claude-2", Worker: workerID(9)}
 	if !again.endedLocked(tok) {

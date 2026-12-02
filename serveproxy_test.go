@@ -648,3 +648,186 @@ func TestServe401WithAFailingRefreshIsSentOnceMore(t *testing.T) {
 		t.Error("no needsReauth either")
 	}
 }
+
+func sse(body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, body)
+	}
+}
+
+func jsonAnswer(body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, body)
+	}
+}
+
+// A run's answers are metered into its totals per model and billing, priced by the table; a key
+// account's spend grows; count_tokens bills nothing.
+func TestServeMetersARun(t *testing.T) {
+	v := claudeLogins("a@x.io")
+	answers := map[string]http.HandlerFunc{"tok-a@x.io": sse(anthropicStream)}
+	s, _ := proxyServe(t, v, prefs{}, answers)
+	if w := send(s, kindClaude, 1); w.Code != 200 || w.Body.String() != anthropicStream {
+		t.Fatalf("%d, body changed", w.Code)
+	}
+	call(s, "POST", "/v1/messages/count_tokens", tokenFor(kindClaude, 1), nil)
+	r := s.runs[workerID(1)]
+	if len(r.Usage) != 1 {
+		t.Fatalf("usage %+v", r.Usage)
+	}
+	u := r.Usage[0]
+	p, _, _ := s.cfg.prices.priceOf(kindClaude, "claude-haiku-5-5")
+	want := costMicroUSD(p, usage{Input: 4, Output: 8, CacheRead: 34856, CacheWrite5m: 900, CacheWrite1h: 1500})
+	if u.Model != "claude-haiku-5-5" || u.Billing != "list" || u.Unpriced || u.Tokens["cache-read"] != 34856 ||
+		u.Tokens["cache-write"] != 2400 || u.CostMicroUSD["cache-write"] != want["cache-write"] {
+		t.Fatalf("total %+v, want cost %v", u, want)
+	}
+	if got := s.metrics.get("vibemon_usage_tokens_total", "harness", "claude", "account", "a@x.io", "model", "claude-haiku-5-5", "kind", "output"); got != 8 {
+		t.Errorf("tokens counter %v", got)
+	}
+	// A second answer adds to the same total.
+	send(s, kindClaude, 1)
+	if r.Usage[0].Tokens["output"] != 16 || len(r.Usage) != 1 {
+		t.Errorf("totals must add up: %+v", r.Usage)
+	}
+
+	// codex on an OpenAI key: the compaction is a billed model call too, and the key's spend grows.
+	ckey := Vault{"codex:key:o1": {UUID: "codex:key:o1", Email: "o1", Kind: kindCodex, APIKey: "sk-proj-o", BudgetUSD: 100}}
+	answers = map[string]http.HandlerFunc{"sk-proj-o": jsonAnswer(`{"model":"gpt-4.1-2025-04-14","usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":0},"output_tokens":100}}`)}
+	s, _ = proxyServe(t, ckey, prefs{CodexOrder: []string{"codex:key:o1"}}, answers)
+	call(s, "POST", "/backend-api/codex/responses/compact", tokenFor(kindCodex, 1), nil)
+	u = s.runs[workerID(1)].Usage[0]
+	if u.Billing != "billed" || u.Model != "gpt-4.1-2025-04-14" || u.CostMicroUSD["input"] != 2000 || u.CostMicroUSD["output"] != 800 {
+		t.Fatalf("compact on a key: %+v", u)
+	}
+	if sp := s.spend["codex:key:o1"]; sp.MicroUSD != 2800 || sp.Month != month(time.Now()) {
+		t.Fatalf("spend %+v", sp)
+	}
+}
+
+// An answer the meter cannot read (an encoding, no usage) records nothing and is counted; an unpriced
+// model is counted at the highest prices and marked.
+func TestServeUnreadableAndUnpriced(t *testing.T) {
+	answers := map[string]http.HandlerFunc{"tok-a@x.io": func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Encoding", "br")
+		io.WriteString(w, "\x00\x01")
+	}}
+	s, _ := proxyServe(t, claudeLogins("a@x.io"), prefs{}, answers)
+	send(s, kindClaude, 1)
+	if s.metrics.get("vibemon_usage_unreadable_total", "harness", "claude") != 1 || len(s.runs[workerID(1)].Usage) != 0 {
+		t.Fatal("an encoded answer must count as unreadable")
+	}
+	answers["tok-a@x.io"] = jsonAnswer(`{"model":"claude-new-9","usage":{"input_tokens":10,"output_tokens":1}}`)
+	send(s, kindClaude, 1)
+	u := s.runs[workerID(1)].Usage[0]
+	if !u.Unpriced || u.CostMicroUSD["input"] == 0 || s.metrics.get("vibemon_usage_unpriced_tokens_total", "harness", "claude") != 11 ||
+		s.metrics.get("vibemon_usage_tokens_total", "harness", "claude", "account", "a@x.io", "model", "other", "kind", "input") != 10 {
+		t.Fatalf("unpriced %+v", u)
+	}
+}
+
+func TestPickBudget(t *testing.T) {
+	v := Vault{
+		"key:k1": {UUID: "key:k1", Email: "k1", APIKey: "sk-ant-api03-a", BudgetUSD: 1},
+		"key:k2": {UUID: "key:k2", Email: "k2", APIKey: "sk-ant-api03-b"},
+	}
+	s := pickServe(t, v, prefs{Order: []string{"key:k1", "key:k2"}})
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+	w := addRun(s, 1, kindClaude)
+	s.runs[w].Expires = now.Add(time.Hour).Unix()
+	s.runs[w].LastAt = now
+	if got := mustPick(t, s, w, kindClaude, nil); got != "k1" {
+		t.Fatalf("below its ceiling: %s", got)
+	}
+	// An unpriced model is counted at the vendor's highest prices: the ceiling is reached early.
+	s.recordUsage(w, kindClaude, v["key:k1"], usage{Model: "claude-new-9", Output: 20000}, true)
+	if sp := s.spend["key:k1"]; sp.MicroUSD < 1e6 {
+		t.Fatalf("20k output tokens of an unpriced model must reach $1: %+v", sp)
+	}
+	if got := mustPick(t, s, w, kindClaude, nil); got != "k2" {
+		t.Fatalf("over its ceiling: %s", got)
+	}
+	// Only k1 left: no account, back on the first of next month.
+	_, err := s.pick(w, kindClaude, "", map[string]bool{"key:k2": true})
+	if none, ok := err.(*noAccountError); !ok || !none.until.Equal(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("%v", err)
+	}
+	// A new month clears it.
+	now = time.Date(2027, 1, 1, 0, 0, 1, 0, time.UTC)
+	s.runs[w].Expires, s.runs[w].LastAt = now.Add(time.Hour).Unix(), now
+	s.dropRankings()
+	if got := mustPick(t, s, w, kindClaude, map[string]bool{"key:k2": true}); got != "k1" {
+		t.Fatalf("a new month: %s", got)
+	}
+}
+
+// A setup-token alone has no usage poll: its windows come from the answers' headers, a fraction
+// stored times 100, at most once a minute.
+func TestStandingFromHeaders(t *testing.T) {
+	v := Vault{"tok@x.io": {UUID: "tok@x.io", Email: "tok@x.io", HeadlessToken: "sk-ant-oat01-t"}}
+	reset := time.Now().Add(3 * time.Hour).Unix()
+	util := "0.05"
+	answers := map[string]http.HandlerFunc{"sk-ant-oat01-t": func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Anthropic-Ratelimit-Unified-5h-Utilization", util)
+		w.Header().Set("Anthropic-Ratelimit-Unified-5h-Reset", strconv.FormatInt(reset, 10))
+		w.Header().Set("Anthropic-Ratelimit-Unified-7d-Utilization", "0.5")
+		io.WriteString(w, "{}")
+	}}
+	s, _ := proxyServe(t, v, prefs{}, answers)
+	send(s, kindClaude, 1)
+	st := readFleet()
+	u, ok := st.Usage["tok@x.io"]
+	if !ok || u.Session.Percent != 5 || u.Weekly.Percent != 50 || u.Session.ResetsAt == nil || u.Session.ResetsAt.Unix() != reset {
+		t.Fatalf("usage %+v", u)
+	}
+	util = "0.9"
+	send(s, kindClaude, 1)
+	if st := readFleet(); st.Usage["tok@x.io"].Session.Percent != 5 {
+		t.Error("within a minute nothing is written again")
+	}
+}
+
+// The server judges accounts for the model a request asks for (MaPa's 88a15ae on the desktop): an
+// account full on Fable's window serves Sonnet, not Fable.
+func TestServeJudgesTheRequestsModel(t *testing.T) {
+	s, stub := proxyServe(t, claudeLogins("a@x.io", "b@x.io"), ordered(nil, "a@x.io", "b@x.io"), nil)
+	reset := time.Now().Add(48 * time.Hour)
+	updateFleet(func(st *fleetState) {
+		st.Usage["u-a@x.io"] = Usage{Session: Gauge{Label: "Session"}, Weekly: Gauge{Label: "Weekly", Percent: 10},
+			Scoped: &Gauge{Label: "Fable", Percent: 100, ResetsAt: &reset}, FetchedAt: time.Now()}
+	})
+	body := func(model string) func(*http.Request) {
+		return func(r *http.Request) {
+			r.Body = io.NopCloser(strings.NewReader(`{"model":"` + model + `","messages":[]}`))
+		}
+	}
+	call(s, "POST", "/v1/messages", tokenFor(kindClaude, 1), body("claude-sonnet-5-5"))
+	call(s, "POST", "/v1/messages", tokenFor(kindClaude, 2), body("claude-fable-5-2"))
+	got := []string{credOf(stub.requests()[0]), credOf(stub.requests()[1])}
+	if got[0] != "tok-a@x.io" || got[1] != "tok-b@x.io" {
+		t.Fatalf("sonnet must go to a, fable to b: %v", got)
+	}
+}
+
+// Carried from #4: a refresh backing off benches nothing, so a login filed during the backoff is used
+// by the next request.
+func TestServeFreshLoginDuringARefreshBackoff(t *testing.T) {
+	v := claudeLogins("a@x.io")
+	v["u-a@x.io"].OAuth.ExpiresAt = time.Now().Add(-time.Minute).UnixMilli()
+	s, stub := proxyServe(t, v, prefs{}, nil)
+	failingTokenEndpoint(t)
+	if w := send(s, kindClaude, 1); w.Code != 503 {
+		t.Fatalf("an expired login whose refresh fails: %d", w.Code)
+	}
+	fresh := claudeLogins("a@x.io")
+	fresh["u-a@x.io"].OAuth.AccessToken = "FILED"
+	saveVault(fresh) // vibemon capture --stdin, or the poll's refresh
+	offset := proxyTokenTTL + time.Second
+	s.now = func() time.Time { return time.Now().Add(offset) } // the ranking's cache has run out
+	if w := send(s, kindClaude, 1); w.Code != 200 || credOf(stub.requests()[0]) != "FILED" {
+		t.Fatalf("the filed login must be used at once: %d", w.Code)
+	}
+}
