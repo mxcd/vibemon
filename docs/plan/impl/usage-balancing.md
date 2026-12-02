@@ -119,6 +119,61 @@ and exec agree on the order wherever the auto slot puts the accounts. The uncapp
 too, `min(+Inf, 100 - reserve)`, so an account at 100% is no longer a last resort even without a
 reserve; upstream would refuse it anyway.
 
+## Session affinity on the Claude proxy
+
+Scope addition from MaPa, 02.12.2026: one Claude Code session stays on one account as long as
+possible. Every `/v1/messages` request of Claude Code 2.1.334 carries `x-claude-code-session-id:
+<uuid>` (seen against a capture server; the body's `metadata.user_id` holds the same id, the header
+is what the proxy reads). Today every request leaves with the active login's token, so one switch
+moves every session at once and each loses its prompt cache.
+
+1. The proxy keeps `session id -> account key` (`sessionBook`). A session's first request is
+   assigned an account, later ones use it. A request without the header goes out as the active
+   login, as today.
+2. Assignment (`assignSession`): `rank` with the switch pick's options (own login, budget with the
+   reserve), no `Current`. Of the leading run of runnable accounts whose pace is within
+   `switchMargin` of the first one's, the one with the fewest sessions seen in the last
+   `sessionIdleRepick` wins, then rank order. That spreads parallel sessions before the usage
+   numbers have moved. "The first one" is the account rank puts first, and the run stops at the
+   first account outside the margin, so an account named ahead of the slot keeps its priority.
+3. A session leaves its account only when (a) the account is refused with a usage limit (bench
+   plus replay as today, now re-assigning this session; the account's other sessions follow on
+   their own next request), (b) the account is no longer runnable for the pool: benched, needs a
+   login or over its budget (the reserve is hard, so a running session does move at the budget),
+   or (c) the session was idle for `sessionIdleRepick = 60 * time.Minute` (the prompt cache is gone
+   by then, the extended TTL is 1 h): the next request re-assigns by rule 2 with the margin in
+   favour of the old account. A 401 on a parked account's token re-assigns the request once, the way
+   a limit does, without a bench.
+4. Tokens: the active account's comes from the keychain exactly as today (`activeCreds`, CLAUDE.md
+   rule 3, never refreshed by vibemon). Any other account's comes from the vault, refreshed through
+   the parked path (`refreshParked`) under `vault.lock` when about to expire, as `takeOver` does
+   before a switch, and only after checking under that lock that it is still parked. The proxy never
+   writes the Claude Code keychain item for a session's sake. Which account is active is re-read
+   per request through the existing 5 s cache: a `vibemon switch` or auto-switch can make a
+   session's account the active one or park it.
+5. The keychain login is switched by a limit only when the refused account is the active one
+   (`moveOn`, as today: sessions off the proxy and requests without a session id depend on it). A
+   limit on any other account benches it and re-assigns.
+6. Assignments survive a restart in `stateDir()/sessions.json`, written only when an assignment
+   changes, never per request; entries not seen for 24 h are dropped. After a restart "last seen"
+   starts at the restart.
+7. An account that served a proxied session within the last `activePollInterval` is polled like the
+   active one, not on the 20 min parked interval: its numbers move and drive pace and budget.
+   `monitor.penalise` backoff holds as for any poll.
+8. `autoRotate` stays as planned; it now matters for sessions off the proxy and for requests
+   without a session id. A switch by hand no longer moves a session on the proxy: it keeps its
+   account, and the switch notice says so.
+9. Codex proxy: unchanged (idle re-pick). A comparable Codex session header is a follow-up, not
+   built.
+
+The vault, prefs and fleet the session path assigns from are read at most every 5 s (`poolView`,
+the same short cache the keychain read uses, made generic: `ttlCache`). The panel and the
+dashboard show the sessions an account served in the last hour beside its turns.
+
+Settings decisions (MaPa, 02.12.2026): which accounts keep a reserve is chosen in the settings
+window, nothing is preset. The reserve input per account row (Claude and Codex) is off until its
+toggle is ticked, which sets 25; the number can then be changed.
+
 ## Surfaces
 
 - `candidate.Pace` (`"pace"` in `pick --json`, 2 decimals), `vibemon pick` prints it per row.
@@ -135,7 +190,7 @@ reserve; upstream would refuse it anyway.
 - A reserve per window or one that shrinks toward the reset.
 - Weighting accounts by plan size (percent of an Ultra week is more tokens than of a Max week): pace
   is relative to each account's own budget, which is what "saturate before its reset" asks for.
-- The request's model when the proxy picks (existing gap), per-session stickiness.
+- The request's model when the proxy picks (existing gap), per-session stickiness for Codex.
 - `just install`, prefs changes on MaPa's machine: Riker does those after the merge.
 
 ## Tests
@@ -149,6 +204,14 @@ re-pick after idle, 503 with only reserve-spent accounts), prefs round trip and 
 `pick --json` field. Existing tests that assert the soonest-reset order are rewritten to the new
 rule, not deleted. `just check` green with `-race`.
 
+Session affinity: `assignSession` table-driven (spread, margin, named priority, idle old account);
+a session keeps its account across requests while another account's pace rises; two new sessions
+spread over two equal accounts; a limit on a non-active account re-assigns without touching the
+keychain; a limit on the active account still switches the login; an account at its reserve
+budget moves the session on the next request; idle re-pick after 60 min and not before; a request
+without the header uses the active login; assignments reload after a restart and drop after 24 h;
+a session whose account became active reads the keychain token, not the vault's.
+
 ## Commits
 
 1. `refactor(pace)`: `spentGauge` and the window judgement into `pace.go`, no behaviour change
@@ -159,6 +222,16 @@ rule, not deleted. `just check` green with `-race`.
 6. `feat(codexproxy)`: re-pick by pace after an idle gap, reserve is never last resort
 7. `feat(settings)`: reserve inputs, pace in pick, reserve marker
 8. `docs`: README, CLAUDE.md
+
+Session affinity was added after commit 8 had landed, so it follows the docs instead of coming
+between commits 6 and 7:
+
+9. `docs(plan)`: session affinity on the Claude proxy
+10. `refactor(proxy)`: one short-lived cache type for the keychain read
+11. `feat(proxy)`: session affinity on the Claude proxy
+12. `feat(monitor)`: accounts serving sessions are polled like the active one, session counts
+13. `feat(settings)`: a reserve is off until ticked, then 25
+14. `docs`: session affinity, its credential rules
 
 As built, the settings page's Codex `AUTO` row and the slot's hint texts landed with commit 4 (the
 page would otherwise have listed Codex accounts under the Claude slot in between), and two small
