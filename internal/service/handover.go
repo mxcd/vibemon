@@ -74,10 +74,11 @@ func (s *HandoverService) Import(ctx context.Context, raw []byte) (*HandoverRece
 	if !who.Admin {
 		handover.Reserves = nil // reserves rank every user's runs: an admin's to set (plan D8)
 	}
-	// The owners are read on a connection reserved before vault.lock is taken: under the lock nothing
-	// waits for the pool, which mutations holding vault.lock's waiters may have emptied (review round 2, J).
+	// The owners are read, and the new keys claimed, under vault.lock and before the vault is written,
+	// on a connection reserved before the lock (review round 2, J): an admin's write that waits for the
+	// lock finds the key already the sender's (review round 3, finding 1).
 	var filing *model.HandoverFiling
-	err = s.unitOfWork.WithConnection(ctx, func(ctx context.Context) error {
+	err = s.unitOfWork.Exclusive(ctx, func(ctx context.Context) error {
 		var err error
 		filing, err = s.pool.ImportHandover(handover, s.mayReplace(ctx, who))
 		return err
@@ -90,11 +91,6 @@ func (s *HandoverService) Import(ctx context.Context, raw []byte) (*HandoverRece
 	ctx = context.WithoutCancel(ctx)
 	receipt := &HandoverReceipt{Transfer: filing.Transfer, Accounts: filing.Accounts}
 	now := s.now()
-	for _, key := range filing.New {
-		if err := claimFresh(ctx, s.accounts, key, who.UserID, now); err != nil {
-			receipt.OwnershipError = "the accounts are held, owning them failed: an admin owns them now"
-		}
-	}
 	inBundle := map[string]bool{}
 	for _, filed := range filing.Accounts {
 		inBundle[filed.Key] = true
@@ -151,11 +147,11 @@ func (s *HandoverService) HeldBy(ctx context.Context, transfer string, keys []st
 }
 
 // mayReplace is the admission of a handover: a key the vault holds is written only as writableBy
-// allows; a new key is claimed once the vault holds it.
+// allows; a new key is claimed for the sender here, before the vault holds it.
 func (s *HandoverService) mayReplace(ctx context.Context, who actor.Actor) Admit {
 	return func(key string, exists bool) error {
 		if !exists {
-			return nil
+			return claimFresh(ctx, s.accounts, key, who.UserID, s.now())
 		}
 		return writableBy(ctx, s.accounts, s.users, who, key)
 	}

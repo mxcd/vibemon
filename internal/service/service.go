@@ -19,6 +19,7 @@ type UnitOfWork interface {
 	InTransaction(ctx context.Context, operation func(ctx context.Context) error) error
 	AfterCommit(ctx context.Context, work func())
 	WithConnection(ctx context.Context, operation func(ctx context.Context) error) error
+	Exclusive(ctx context.Context, operation func(ctx context.Context) error) error
 }
 
 // Clock is the time a service records; tests pass a fixed one.
@@ -50,7 +51,7 @@ func writableBy(ctx context.Context, accounts *repository.AccountRepository, use
 	switch {
 	case errors.Is(err, model.ErrNotFound):
 		if !who.Admin {
-			return model.ErrForbidden // the admins' account
+			return notYours // the admins' account
 		}
 		return nil
 	case err != nil:
@@ -58,27 +59,28 @@ func writableBy(ctx context.Context, accounts *repository.AccountRepository, use
 	case owner.UserID == who.UserID:
 		return nil
 	case !who.Admin:
-		return model.ErrForbidden
+		return notYours
 	}
 	name := "another user"
 	if user, err := users.Get(ctx, owner.UserID); err == nil {
 		name = displayOf(user)
 	}
-	return model.Invalid("that account belongs to " + name + ": they remove it first")
+	return model.Invalid("that account belongs to " + name + ": remove it first, or leave it to them")
 }
 
-// claimFresh makes the user the owner of a key the vault did not hold. An owner row that outlived its
-// account (the vault forgot it outside the dashboard) is dropped with its shares first, so it never
-// decides who owns the next account under that key (review round 2, D).
+// notYours is a user's refusal for an existing account of another user or of the admins: it says
+// why without naming whose it is (review round 3, finding 5).
+var notYours = model.Invalid("an account of that email or name exists and is not yours: ask an admin")
+
+// claimFresh makes the user the owner of a key the vault does not hold. Every row of that key, an
+// owner or a share, outlived its account (the vault forgot it outside the dashboard) and is dropped
+// first, so none of them reaches the next account under that key (review rounds 2 and 3, D and 2).
+// The caller holds vault.lock and runs it before the vault is written.
 func claimFresh(ctx context.Context, accounts *repository.AccountRepository, key, userID string, at time.Time) error {
-	claimed, err := accounts.Claim(ctx, key, userID, at)
-	if err != nil || claimed {
-		return err
-	}
 	if err := accounts.Forget(ctx, key); err != nil {
 		return err
 	}
-	claimed, err = accounts.Claim(ctx, key, userID, at)
+	claimed, err := accounts.Claim(ctx, key, userID, at)
 	if err == nil && !claimed {
 		err = errors.New("the account's owner could not be recorded")
 	}

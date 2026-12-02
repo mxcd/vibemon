@@ -78,7 +78,7 @@ func TestHandoverRefusesTheAdminsAccount(t *testing.T) {
 	app := startTestApplication(t, "")
 	bob := app.signIn(t, "bob")
 	const admins = "11111111-1111-4111-8111-111111111111"
-	bob.withKey("write").must(http.MethodPost, "/api/v1/handover", bundleOf(admins, "evil@example.com", admins), http.StatusForbidden, nil)
+	bob.withKey("write").must(http.MethodPost, "/api/v1/handover", bundleOf(admins, "evil@example.com", admins), http.StatusBadRequest, nil)
 	if emails := bob.overview().emails(); len(emails) != 0 {
 		t.Fatalf("bob took it: %v", emails)
 	}
@@ -95,7 +95,7 @@ func TestHandoverRefusesAForeignAccount(t *testing.T) {
 	ada, bob, carol := app.signIn(t, "ada"), app.signIn(t, "bob"), app.signIn(t, "carol")
 	const key = "44444444-4444-4444-8444-444444444444"
 	bob.withKey("write").must(http.MethodPost, "/api/v1/handover", bundleOf(key, "bob-mac@example.com", key), http.StatusOK, nil)
-	carol.must(http.MethodPost, "/api/v1/handover", bundleOf(key, "carol-was-here@example.com", key), http.StatusForbidden, nil)
+	carol.must(http.MethodPost, "/api/v1/handover", bundleOf(key, "carol-was-here@example.com", key), http.StatusBadRequest, nil)
 	if emails := bob.overview().emails(); !slices.Equal(emails, []string{"bob-mac@example.com"}) {
 		t.Fatalf("bob's account changed: %v", emails)
 	}

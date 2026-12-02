@@ -171,6 +171,18 @@ func (d *Database) Executor(ctx context.Context) Executor {
 
 type connectionKey struct{}
 
+// Exclusive runs operation so that every owner row it writes is seen by any other writer before that
+// writer decides anything (review round 3, finding 1): on SQLite in one transaction (BEGIN IMMEDIATE:
+// every other writer waits for its end, as a mutation's own transaction does), on PostgreSQL on a
+// reserved connection whose statements commit one by one. Either way operation waits for no pool
+// connection, and the database's write lock is taken before any lock operation takes.
+func (d *Database) Exclusive(ctx context.Context, operation func(ctx context.Context) error) error {
+	if d.dialect == SQLite {
+		return d.InTransaction(ctx, operation)
+	}
+	return d.WithConnection(ctx, operation)
+}
+
 // WithConnection runs operation with one connection of the pool reserved for it: what operation reads
 // while it holds a lock others wait for under a connection of their own (vault.lock) needs no second
 // connection then (review round 2, J). Inside a transaction it is the transaction's.

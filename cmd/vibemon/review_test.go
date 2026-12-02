@@ -26,11 +26,11 @@ func TestAddAccountRefusesAForeignAccount(t *testing.T) {
 	bob.must(http.MethodPost, "/api/v1/accounts", map[string]any{"kind": "claude", "method": "token", "credential": "sk-ant-oat01-bob",
 		"email": "bob.max@example.com"}, http.StatusCreated, &added)
 	carol.must(http.MethodPost, "/api/v1/accounts", map[string]any{"kind": "claude", "method": "token", "credential": "sk-ant-oat01-carol",
-		"email": "bob.max@example.com"}, http.StatusForbidden, nil)
+		"email": "bob.max@example.com"}, http.StatusBadRequest, nil)
 	carol.must(http.MethodPost, "/api/v1/accounts", map[string]any{"kind": "claude", "method": "key", "credential": "sk-ant-api03-c",
 		"name": "shared-key"}, http.StatusCreated, nil)
 	bob.must(http.MethodPost, "/api/v1/accounts", map[string]any{"kind": "claude", "method": "key", "credential": "sk-ant-api03-b",
-		"name": "shared-key"}, http.StatusForbidden, nil)
+		"name": "shared-key"}, http.StatusBadRequest, nil)
 	if emails := carol.overview().emails(); len(emails) != 1 || emails[0] != "shared-key" {
 		t.Fatalf("carol sees %v", emails)
 	}
@@ -43,8 +43,12 @@ func TestAddAccountNeverFilesIntoASquattedAccount(t *testing.T) {
 	bob, carol := app.signIn(t, "bob"), app.signIn(t, "carol")
 	carol.must(http.MethodPost, "/api/v1/accounts", map[string]any{"kind": "claude", "method": "token", "credential": "sk-ant-oat01-squat",
 		"email": "victim@example.com"}, http.StatusCreated, nil)
-	bob.must(http.MethodPost, "/api/v1/accounts", map[string]any{"kind": "claude", "method": "token", "credential": "sk-ant-oat01-real",
-		"email": "victim@example.com"}, http.StatusForbidden, nil)
+	// bob is told why, without learning whose it is (review round 3, finding 5)
+	status, body := bob.do(http.MethodPost, "/api/v1/accounts", map[string]any{"kind": "claude", "method": "token", "credential": "sk-ant-oat01-real",
+		"email": "victim@example.com"})
+	if status != http.StatusBadRequest || !strings.Contains(string(body), "is not yours: ask an admin") || strings.Contains(string(body), "Carol") {
+		t.Fatalf("bob's token for the squatted email: %d %s", status, body)
+	}
 	for _, account := range app.pool.Accounts() {
 		if account.Email == "victim@example.com" && !account.HasToken {
 			t.Fatal("the squatted account changed")
@@ -350,4 +354,55 @@ func TestARefusedChangeHasASentence(t *testing.T) {
 		}
 	}
 	t.Fatalf("no sentence for the refused order: %+v", audit.Items)
+}
+
+// Review round 3, finding 1 (proof R1): a handover claims its new keys before the vault holds them,
+// so an admin's write that lands right after the vault write finds the key the sender's and is
+// refused instead of being claimed by the sender.
+func TestHandoverClaimsBeforeTheVaultWrite(t *testing.T) {
+	t.Run("sqlite", func(t *testing.T) { handoverClaimsBeforeTheVaultWrite(t, "") })
+	t.Run("postgres", func(t *testing.T) { handoverClaimsBeforeTheVaultWrite(t, testdatabase.PostgresURL(t)) })
+}
+
+func handoverClaimsBeforeTheVaultWrite(t *testing.T, databaseURL string) {
+	app := startTestApplication(t, databaseURL)
+	ada, carol := app.signIn(t, "ada"), app.signIn(t, "carol")
+	carolKey := carol.withKey("write")
+	const key = "88888888-8888-4888-8888-888888888888"
+	publish := app.pool.onChange
+	var fired atomic.Bool
+	var adminStatus int
+	var adminBody []byte
+	admin := make(chan struct{})
+	app.pool.onChange = func() {
+		publish()
+		if fired.CompareAndSwap(false, true) { // the pool holds carol's entry: the admin writes now, beside her request
+			go func() {
+				defer close(admin)
+				adminStatus, adminBody = ada.do(http.MethodPost, "/api/v1/accounts", map[string]any{"kind": "claude", "method": "token",
+					"credential": "sk-ant-oat01-the-admins-real-token", "email": "boss@example.com"})
+			}()
+		}
+	}
+	carolKey.must(http.MethodPost, "/api/v1/handover", bundleOf(key, "boss@example.com", key), http.StatusOK, nil)
+	<-admin
+	if adminStatus != http.StatusBadRequest || !strings.Contains(string(adminBody), "belongs to Carol Shaw") {
+		t.Fatalf("the admin's write right after the vault write: %d %s", adminStatus, adminBody)
+	}
+}
+
+// Review round 3, finding 2 (proof R1b): a share row that outlived its account never reaches the
+// next account under that key.
+func TestAnOrphanShareNeverReachesTheNextAccount(t *testing.T) {
+	app := startTestApplication(t, "")
+	ada, bob, carol := app.signIn(t, "ada"), app.signIn(t, "bob"), app.signIn(t, "carol")
+	const admins = "11111111-1111-4111-8111-111111111111"
+	ada.must(http.MethodPost, "/api/v1/accounts/"+admins+"/shares", map[string]any{"userId": carol.me()}, http.StatusNoContent, nil)
+	if err := app.pool.Remove(admins); err != nil { // the CLI on the server: the vault forgets, the share row stays
+		t.Fatal(err)
+	}
+	bob.withKey("write").must(http.MethodPost, "/api/v1/handover", bundleOf(admins, "bobs-own-login@example.com", admins), http.StatusOK, nil)
+	if emails := carol.overview().emails(); len(emails) != 0 {
+		t.Fatalf("carol reaches bob's account through an old share: %v", emails)
+	}
 }

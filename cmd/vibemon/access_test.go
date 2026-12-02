@@ -43,9 +43,10 @@ func TestEveryRouteAuthorizes(t *testing.T) {
 		{"GET", "/api/v1/keys", nil, map[string]int{"user": ok, "admin": ok}},
 		{"POST", "/api/v1/keys", map[string]any{"name": "x", "scopes": []string{"read"}}, map[string]int{"user": created, "admin": created}},
 		{"POST", "/api/v1/refresh", nil, map[string]int{"user": none, "admin": none, "write key": none, "admin write key": none}},
-		// The admin adds the account first; an admin may write it again, bob may not write ada's account.
+		// The admin adds the account first; an admin may write it again, bob may not write ada's account
+		// and is told why (review round 3, finding 5).
 		{"POST", "/api/v1/accounts", map[string]any{"kind": "claude", "method": "token", "credential": "sk-ant-oat01-x", "email": "new@example.com"},
-			map[string]int{"admin": created, "admin write key": created}},
+			map[string]int{"admin": created, "admin write key": created, "user": 400, "write key": 400}},
 		// Bob does not own the admins' account: he may not see it, so it does not exist for him.
 		{"PUT", "/api/v1/accounts/" + account + "/reserve", map[string]any{"percent": 20},
 			map[string]int{"admin": none, "admin write key": none}},
