@@ -1,0 +1,15 @@
+# One generated package for both dialects (plan D3): the queries are portable SQL checked against the
+# SQLite schema; on PostgreSQL internal/database rebinds the placeholders. The repository tests run
+# every query on both.
+version: "2"
+sql:
+  - engine: sqlite
+    schema: internal/database/migrations/sqlite
+    queries: internal/repository/queries
+    gen:
+      go:
+        package: sqlc
+        out: internal/repository/internal/sqlc
+        sql_package: database/sql
+        emit_json_tags: false
+        emit_empty_slices: true

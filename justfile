@@ -24,6 +24,14 @@ check: test
     out=$(gofmt -l cmd internal) && [ -z "$out" ] || { printf '%s\n' "$out"; false; }
     go vet ./...
 
+# sqlc: the repository's queries, generated against the SQLite schema (plan D3); the output is committed.
+generate:
+    go run github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1 generate
+
+# Fails when a query or migration changed and generate was not run.
+generate-check: generate
+    git diff --exit-code -- internal/repository/internal/sqlc
+
 run: build
     ./{{bin}}
 

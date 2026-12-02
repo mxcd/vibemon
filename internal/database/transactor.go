@@ -1,0 +1,85 @@
+package database
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"maps"
+	"slices"
+	"sync"
+
+	"github.com/govengers/livewire"
+)
+
+// Transaction is one unit of work's transaction: livewire's engine begins it through Begin, the
+// repositories run on it through Executor, and the tables they touched reach the change feed when
+// it commits, never when it rolls back (the triggers' rule on PostgreSQL, plan D4).
+type Transaction struct {
+	database *Database
+	tx       *sql.Tx
+	executor Executor
+
+	mutex   sync.Mutex
+	touched map[string]struct{}
+}
+
+// Begin begins the engine's transaction (livewire.Transactor): a read is READ ONLY and, on
+// PostgreSQL, REPEATABLE READ, as livewire's own adapter does (D45 there).
+func (d *Database) Begin(ctx context.Context, details livewire.TransactionDetails) (livewire.Transaction, error) {
+	return d.begin(ctx, details.ReadOnly)
+}
+
+func (d *Database) begin(ctx context.Context, readOnly bool) (*Transaction, error) {
+	var options *sql.TxOptions
+	if readOnly && d.dialect == Postgres {
+		// SQLite's one connection serializes every unit anyway, and its driver refuses the options.
+		options = &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
+	}
+	tx, err := d.db.BeginTx(ctx, options)
+	if err != nil {
+		return nil, err
+	}
+	return &Transaction{database: d, tx: tx, executor: d.wrap(tx), touched: map[string]struct{}{}}, nil
+}
+
+// Commit commits and then publishes the touched tables.
+func (t *Transaction) Commit(context.Context) error {
+	if err := t.tx.Commit(); err != nil {
+		return err
+	}
+	t.mutex.Lock()
+	tables := slices.Sorted(maps.Keys(t.touched))
+	t.mutex.Unlock()
+	t.database.feed.Publish(tables...)
+	return nil
+}
+
+// Rollback rolls back; a transaction that already ended is no error.
+func (t *Transaction) Rollback(context.Context) error {
+	if err := t.tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+		return err
+	}
+	return nil
+}
+
+// Handle is what the engine puts into the unit of work's context: the transaction itself, whose
+// exported surface has no way to end it but the engine's.
+func (t *Transaction) Handle() any { return t }
+
+func (t *Transaction) touch(tables ...string) {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	for _, table := range tables {
+		t.touched[table] = struct{}{}
+	}
+}
+
+// transactionFrom is the engine's transaction in ctx, or one InTransaction began.
+func transactionFrom(ctx context.Context) *Transaction {
+	transaction, _ := livewire.TransactionFrom(ctx).(*Transaction)
+	return transaction
+}
+
+func withTransaction(ctx context.Context, transaction *Transaction) context.Context {
+	return livewire.WithTransaction(ctx, transaction)
+}
