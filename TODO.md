@@ -251,3 +251,36 @@ a token problem that may clear within minutes.
 Trade-off: answering the proxy's 503 instead keeps the session on its account, and Claude Code
 retries, but a token that stays bad keeps the session failing until the backoff ends (up to 30
 minutes) instead of moving it on at once.
+
+## A seventh dashboard tab does not load
+
+From review round 1 of the live dashboard (02.12.2026).
+
+Every open tab holds one `EventSource` on `/events`, and the dashboard is plain HTTP/1.1, where a
+browser opens at most six connections per host. Six open tabs take them all: a seventh tab never
+loads, and a range click in any of them waits for a connection that does not come.
+
+Why it waited: the page held one stream per tab before the live dashboard as well; six tabs of one
+local dashboard is unusual.
+
+Fix: one tab holds the stream for all of them (a `SharedWorker`, or a `BroadcastChannel` with a
+leader tab passing the fragments on), or a tab closes its stream while it is hidden
+(`visibilitychange`) and reconnects with a full sync when it is shown again.
+
+## Smaller edges of the live dashboard
+
+From review round 1 of the live dashboard (02.12.2026), the points not taken into its fix round.
+
+- A tab without a stream fetches `/view` after its POST; when the stream reconnects at the same
+  moment, the full sync and the fetch race, and the later one wins. Both carry the saved state, so
+  the race costs a second swap, not a wrong page.
+- The retry delay resets when a stream opens, so a server that accepts and drops at once is retried
+  every second rather than backing off. Fix: reset the delay only after the first event.
+- A stream keeps the fragment ids it sent for the length of the connection, removed rows and charts
+  included. A connection open for days with accounts coming and going grows that map. Fix: drop the
+  ids of a section's parts when the section goes whole.
+- The Codex proxy's sticky account shows one stream tick late after an idle re-pick, since the pick
+  wakes nothing until its exchange starts.
+- A chart cuts its range into 150 slices of two points each, plus the ends of each stretch, so a
+  series broken by many gaps carries more than 300 points. Fix: count the stretch ends against the
+  budget.
