@@ -165,55 +165,6 @@ func acquireLock(name string) (release func(), err error) {
 	return lockFile(filepath.Join(dir, name))
 }
 
-// turnLockPath is the file a running exec turn holds shared for its account: a handover takes it
-// exclusive and without waiting, so it never moves a login a child process holds in memory (review
-// round 1, finding 9). flock, so a crashed turn's mark goes with it.
-func turnLockPath(key string) string {
-	sum := sha1.Sum([]byte(key))
-	return filepath.Join(stateDir(), "locks", "turn-"+hex.EncodeToString(sum[:8]))
-}
-
-// markTurn takes the account's turn lock shared for a child about to run on it, and fails closed:
-// without the mark a handover could move the login under the child (review round 2, F). The child
-// gets the lock's file as an extra descriptor, so the lock lives as long as the child, also when the
-// wrapper is killed first; release closes the wrapper's copy.
-func markTurn(key string) (lock *os.File, release func(), err error) {
-	if err := os.MkdirAll(filepath.Join(stateDir(), "locks"), 0o700); err != nil {
-		return nil, nil, fmt.Errorf("the turn lock: %w", err)
-	}
-	f, err := os.OpenFile(turnLockPath(key), os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, nil, fmt.Errorf("the turn lock: %w", err)
-	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
-		f.Close()
-		return nil, nil, fmt.Errorf("the turn lock: %w", err)
-	}
-	return f, func() { f.Close() }, nil
-}
-
-// noTurnRuns takes the account's turn lock exclusive without waiting: an error names the turn that
-// runs; release ends the hold, so no turn starts on the account meanwhile.
-func noTurnRuns(key string) (release func(), err error) {
-	if err := os.MkdirAll(filepath.Join(stateDir(), "locks"), 0o700); err != nil {
-		return nil, err
-	}
-	f, err := os.OpenFile(turnLockPath(key), os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		f.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, errTurnRuns
-		}
-		return nil, err
-	}
-	return func() { f.Close() }, nil
-}
-
-var errTurnRuns = errors.New("a vibemon exec turn runs on it")
-
 // lockFile takes an exclusive flock on path, waiting for the holder, and records our pid in it.
 func lockFile(path string) (release func(), err error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
