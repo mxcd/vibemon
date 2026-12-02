@@ -220,12 +220,19 @@ func cleanPath(p string) string {
 
 // accountOrder is the priority list exec uses for dir and kind: the project's entries of that kind,
 // else the global order of that kind, else the auto slot alone, every stored account of that kind
-// balanced. An explicit list whose entries have all left the vault yields nothing: a policy that
-// names accounts must never widen to "anyone" behind the user's back, unless it says so with the
-// auto slot. A list that names none of the requested kind was written before that kind existed and
-// excludes nothing, so the next source down applies. cands, every account of kind judged by rank,
-// and current, the account in use, place the auto slot's accounts (rankAccounts).
+// balanced (orderSource). cands, every account of kind judged by rank, and current, the account in
+// use, place the auto slot's accounts (rankAccounts).
 func (p prefs) accountOrder(v Vault, dir, kind string, cands map[string]candidate, current string) (keys []string, project *projectPolicy) {
+	listed, project := p.orderSource(v, dir, kind)
+	return rankAccounts(listed, keysOfKind(v, kind), cands, current), project
+}
+
+// orderSource is the list that applies to dir and kind, without duplicates and accounts that have
+// left the vault. An explicit list whose entries have all left yields nothing: a policy that names
+// accounts must never widen to "anyone" behind the user's back, unless it says so with the auto
+// slot. A list that names none of the requested kind was written before that kind existed and
+// excludes nothing, so the next source down applies.
+func (p prefs) orderSource(v Vault, dir, kind string) (listed []string, project *projectPolicy) {
 	if kind == "" {
 		kind = kindClaude
 	}
@@ -249,20 +256,24 @@ func (p prefs) accountOrder(v Vault, dir, kind string, cands map[string]candidat
 	if len(src) == 0 {
 		src = []string{autoSlot}
 	}
-	var every []string
-	for _, a := range v.sorted() {
-		if a.kind() == kind {
-			every = append(every, a.UUID)
-		}
-	}
 	seen := map[string]bool{}
-	var listed []string
 	for _, k := range src {
 		if a, ok := v[k]; !seen[k] && (k == autoSlot || ok && a.kind() == kind) {
 			listed, seen[k] = append(listed, k), true
 		}
 	}
-	return rankAccounts(listed, every, cands, current), project
+	return listed, project
+}
+
+// keysOfKind is every stored account of kind, by email.
+func keysOfKind(v Vault, kind string) []string {
+	var keys []string
+	for _, a := range v.sorted() {
+		if a.kind() == kind {
+			keys = append(keys, a.UUID)
+		}
+	}
+	return keys
 }
 
 // autoSlot is the one entry of an order that names no account. It stands for every account of the

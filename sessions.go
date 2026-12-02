@@ -134,23 +134,27 @@ func (b *sessionBook) saveLocked(now time.Time) {
 	}
 }
 
-// assignSession picks a session's account from pool, the runnable accounts in rank order. old, the
-// account an idle session ran on, stays while the first account's pace does not beat its own by
-// more than switchMargin. Otherwise, of the leading run of accounts whose pace is within switchMargin
-// of the first one's, the one with the fewest live sessions wins, then rank order: parallel sessions
-// spread before the usage numbers have moved, and an account named ahead of the auto slot keeps its
-// priority, since the run stops at the first account outside the margin.
+// assignSession picks a session's account from pool, the runnable accounts in rank order. An account
+// named in the list is taken strictly in list order: one named ahead of the auto slot comes first,
+// one named after it only when nothing before it can run. The spread is among the slot's own
+// accounts (Pooled): of the leading run whose pace is within switchMargin of the first one's, the
+// one with the fewest live sessions wins, then rank order, so parallel sessions spread before the
+// usage numbers have moved. old, the account an idle session ran on, stays while it is one of the
+// slot's and the first account's pace does not beat its own by more than switchMargin.
 func assignSession(pool []candidate, live map[string]int, old string) string {
 	if len(pool) == 0 {
 		return ""
 	}
 	first := pool[0]
-	if i := slices.IndexFunc(pool, func(c candidate) bool { return c.Account.UUID == old }); i >= 0 && first.Pace <= pool[i].Pace*switchMargin {
+	if !first.Pooled {
+		return first.Account.UUID
+	}
+	if i := slices.IndexFunc(pool, func(c candidate) bool { return c.Account.UUID == old }); i >= 0 && pool[i].Pooled && first.Pace <= pool[i].Pace*switchMargin {
 		return old
 	}
 	pick := first.Account.UUID
 	for _, c := range pool[1:] {
-		if c.Pace > first.Pace*switchMargin || first.Pace > c.Pace*switchMargin {
+		if !c.Pooled || first.Pace > c.Pace*switchMargin {
 			break
 		}
 		if live[c.Account.UUID] < live[pick] {

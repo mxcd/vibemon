@@ -169,10 +169,12 @@ claude
 **Each session on one account.** Claude Code names its session on every request
 (`x-claude-code-session-id`), and the proxy keeps each session on one account:
 
-1. A session's first request is assigned an account: of the accounts the
+1. A session's first request is assigned an account the
    [order](#account-order-the-auto-slot-and-reserves) ranks usable (a captured login, not benched,
-   under its budget) whose pace is within 1.25 times the first one's, the one with the fewest
-   sessions in the last hour. Parallel sessions spread before any usage number has moved.
+   under its budget). Accounts named in the list are taken in list order, as everywhere else. Among
+   the accounts the `auto` slot holds, of those whose pace is within 1.25 times the first one's, the
+   one with the fewest sessions in the last hour wins, so parallel sessions spread before any usage
+   number has moved.
 2. Later requests of that session go to the same account, so it keeps its prompt cache.
 3. It leaves that account only when the account is refused for a usage limit (below), stops being
    usable (benched, needs a login, or at its reserve's budget: the reserve is hard, so a running

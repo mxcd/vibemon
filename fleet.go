@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -183,6 +184,7 @@ type candidate struct {
 	Usage    *Usage
 	Reason   string    // why it was passed over, empty when runnable
 	Until    time.Time // when a passed-over account comes back, zero if unknown
+	Pooled   bool      // placed by the auto slot rather than named in the list
 	standing           // under its budget: what the auto slot orders it by
 }
 
@@ -224,7 +226,16 @@ func rank(v Vault, p prefs, st *fleetState, o pickOptions) (runnable, skipped []
 		o.Kind = kindClaude
 	}
 	cands := judgeAll(v, p, st, o, time.Now())
-	keys, project := p.accountOrder(v, o.Dir, o.Kind, cands, o.Current)
+	listed, project := p.orderSource(v, o.Dir, o.Kind)
+	keys := rankAccounts(listed, keysOfKind(v, o.Kind), cands, o.Current)
+	if slices.Contains(listed, autoSlot) {
+		for _, k := range keys {
+			if c := cands[k]; !slices.Contains(listed, k) {
+				c.Pooled = true
+				cands[k] = c
+			}
+		}
+	}
 	if o.Only != "" {
 		keys = nil
 		if a, err := findByEmail(v, o.Kind, o.Only); err == nil {

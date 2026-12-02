@@ -131,11 +131,13 @@ moves every session at once and each loses its prompt cache.
    assigned an account, later ones use it. A request without the header goes out as the active
    login, as today.
 2. Assignment (`assignSession`): `rank` with the switch pick's options (own login, budget with the
-   reserve), no `Current`. Of the leading run of runnable accounts whose pace is within
-   `switchMargin` of the first one's, the one with the fewest sessions seen in the last
-   `sessionIdleRepick` wins, then rank order. That spreads parallel sessions before the usage
-   numbers have moved. "The first one" is the account rank puts first, and the run stops at the
-   first account outside the margin, so an account named ahead of the slot keeps its priority.
+   reserve), no `Current`. Accounts named in the list are taken strictly in list order: one named
+   ahead of the auto slot first, one named after it only when the slot's accounts and everything
+   before cannot run, and an explicit list without the slot is a priority list, never a pool. The
+   spread is among the accounts the auto slot placed (`candidate.Pooled`): of the leading run whose
+   pace is within `switchMargin` of the first one's, the one with the fewest sessions seen in the
+   last `sessionIdleRepick` wins, then rank order. That spreads parallel sessions before the usage
+   numbers have moved. (Review round 1: the first version spread across named accounts too.)
 3. A session leaves its account only when (a) the account is refused with a usage limit (bench
    plus replay as today, now re-assigning this session; the account's other sessions follow on
    their own next request), (b) the account is no longer runnable for the pool: benched, needs a

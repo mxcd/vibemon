@@ -13,11 +13,12 @@ import (
 )
 
 func TestAssignSession(t *testing.T) {
+	// pool builds runnable accounts a, b, c, ... in rank order; a pace written as negative marks an
+	// account named in the list rather than placed by the auto slot.
 	pool := func(paces ...float64) []candidate {
 		var out []candidate
 		for i, p := range paces {
-			k := string(rune('a' + i))
-			out = append(out, candidate{Account: &Account{UUID: k}, standing: standing{Pace: p}})
+			out = append(out, candidate{Account: &Account{UUID: string(rune('a' + i))}, Pooled: p > 0, standing: standing{Pace: max(p, -p)}})
 		}
 		return out
 	}
@@ -34,9 +35,13 @@ func TestAssignSession(t *testing.T) {
 		{"within the margin counts as equal", pool(1.2, 1), map[string]int{"a": 2, "b": 1}, "", "b"},
 		{"outside it does not", pool(1.3, 1), map[string]int{"a": 5}, "", "a"},
 		{"the run stops at the first account outside the margin", pool(1.2, 0.9, 1.0), map[string]int{"a": 1, "b": 1}, "", "a"},
-		{"a named account ahead of the slot keeps its priority", pool(0.5, 2, 2), map[string]int{"a": 3}, "", "a"},
+		{"an account named ahead of the slot is taken in list order", pool(-0.5, 2, 2), map[string]int{"a": 3}, "", "a"},
+		{"so is an explicit list without the slot", pool(-1, -1), map[string]int{"a": 9}, "", "a"},
+		{"an account named after the slot gets no share of the spread", pool(1, 1, -1), map[string]int{"a": 1, "b": 1}, "", "a"},
+		{"it is reached only when nothing before it runs", pool(-1), nil, "", "a"},
 		{"an idle session keeps its account within the margin", pool(1.2, 1), map[string]int{"b": 4}, "b", "b"},
 		{"and leaves it past the margin", pool(1.3, 1), nil, "b", "a"},
+		{"an idle session on an account named after the slot goes back to the slot", pool(1, -1), nil, "b", "a"},
 		{"an old account no longer runnable is no claim", pool(1, 1), map[string]int{"a": 1}, "z", "b"},
 	}
 	for _, tc := range cases {
@@ -137,17 +142,28 @@ func TestSessionKeepsItsAccount(t *testing.T) {
 	}
 }
 
-// Two new sessions on two equal accounts spread over both before any usage number has moved.
+// Parallel sessions spread over the auto slot's accounts before any usage number has moved; an
+// account named after the slot gets none while the slot's can run, and an explicit list is taken in
+// its order.
 func TestNewSessionsSpread(t *testing.T) {
 	base, _, _, seen, _ := sessionProxy(t)
-	if err := savePrefs(prefs{Order: []string{"uuid-a", "uuid-b"}}); err != nil {
+	if err := savePrefs(prefs{Order: []string{"auto", "uuid-c"}}); err != nil {
 		t.Fatal(err)
 	}
 	postSession(t, base, "s1")
 	postSession(t, base, "s2")
+	postSession(t, base, "s3")
 	postSession(t, base, "s1")
-	if want := "OLD-ACCESS:s1 B-ACCESS:s2 OLD-ACCESS:s1"; strings.Join(seen(), " ") != want {
-		t.Errorf("upstream saw %v, want %s", seen(), want)
+	if want := "OLD-ACCESS:s1 B-ACCESS:s2 OLD-ACCESS:s3 OLD-ACCESS:s1"; strings.Join(seen(), " ") != want {
+		t.Errorf("[auto, c]: upstream saw %v, want %s", seen(), want)
+	}
+	if err := savePrefs(prefs{Order: []string{"uuid-b", "uuid-a"}}); err != nil {
+		t.Fatal(err)
+	}
+	postSession(t, base, "e1")
+	postSession(t, base, "e2")
+	if got := strings.Join(seen()[4:], " "); got != "B-ACCESS:e1 B-ACCESS:e2" {
+		t.Errorf("[b, a]: upstream saw %s, want both on b", got)
 	}
 }
 
@@ -302,7 +318,7 @@ func TestSessionRefreshesOnlyAParkedToken(t *testing.T) {
 	if err := saveVault(v); err != nil {
 		t.Fatal(err)
 	}
-	if err := savePrefs(prefs{Order: []string{"uuid-a", "uuid-b"}}); err != nil {
+	if err := savePrefs(prefs{Order: []string{"auto", "uuid-c"}}); err != nil {
 		t.Fatal(err)
 	}
 	postSession(t, base, "s1") // a: STALE-A in the vault has no expiry, OLD-ACCESS goes out
@@ -324,7 +340,7 @@ func TestSessionRefreshesOnlyAParkedToken(t *testing.T) {
 func TestSessionBookPersists(t *testing.T) {
 	sandbox(t)
 	now := time.Now()
-	run := []candidate{{Account: &Account{UUID: "a"}, standing: standing{Pace: 1}}, {Account: &Account{UUID: "b"}, standing: standing{Pace: 1}}}
+	run := []candidate{{Account: &Account{UUID: "a"}, Pooled: true, standing: standing{Pace: 1}}, {Account: &Account{UUID: "b"}, Pooled: true, standing: standing{Pace: 1}}}
 	book := loadSessionBook(sessionsPath(), now)
 	book.place("s1", run, nil, now.Add(-10*time.Minute))
 	book.place("s2", run, nil, now)
