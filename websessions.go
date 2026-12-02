@@ -224,7 +224,10 @@ func (v sessionsView) Crew(key, kind string) crew {
 // unplacedKey groups the sessions the proxy answered or sent without placing them; no account has it.
 const unplacedKey = "\x00unplaced"
 
-// sortLines puts sessions in flight first, then the most recently seen.
+func byShortID(a, b sessionLine) int { return strings.Compare(a.Short, b.Short) }
+
+// sortLines puts sessions in flight first, then the most recently seen: the order in which they are
+// picked for the places a crew and a group have.
 func sortLines(lines []sessionLine) { slices.SortFunc(lines, byRecency) }
 
 func byRecency(a, b sessionLine) int {
@@ -287,6 +290,11 @@ func (m *monitor) sessionsView(state panelState, now time.Time) sessionsView {
 				g.More++
 			}
 		}
+		// Which sessions are shown goes by what they do (in flight first, then the most recent);
+		// where they are shown goes by their id alone, so a session that starts or ends a request
+		// keeps its place and the mascots and lines around it stay where they are.
+		slices.SortFunc(c.Shown, byShortID)
+		slices.SortFunc(g.Lines, byShortID)
 		view.Crews[key], view.Live = c, view.Live+c.Drawn()
 		view.Groups = append(view.Groups, g)
 	}

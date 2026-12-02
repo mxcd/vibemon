@@ -434,3 +434,33 @@ func TestSessionWatchPrunesAFloodEarly(t *testing.T) {
 		t.Errorf("%d sessions held after a flood of %d, cap %d", n, 2*sessionBookCap+10, sessionBookCap)
 	}
 }
+
+// A session that starts or ends a request keeps its place in its crew and in the detail: places go
+// by id, so nothing beside it moves.
+func TestSessionsKeepTheirPlaces(t *testing.T) {
+	m := webFixture(t)
+	now := time.Now()
+	m.watch = newSessionWatch(nil)
+	m.sessions = &sessionBook{path: sessionsPath(), entries: map[string]sessionEntry{
+		"cccccccc-3": {Account: "a", Seen: now.Add(-time.Minute)},
+		"aaaaaaaa-1": {Account: "a", Seen: now.Add(-3 * time.Minute)},
+		"bbbbbbbb-2": {Account: "a", Seen: now.Add(-20 * time.Minute)},
+	}}
+	order := func() (crew, detail string) {
+		v := m.sessionsView(m.state, time.Now())
+		for _, l := range v.Crews["a"].Shown {
+			crew += l.Short[:1] + l.State[:1]
+		}
+		for _, l := range v.Groups[0].Lines {
+			detail += l.Short[:1]
+		}
+		return crew, detail
+	}
+	if crew, detail := order(); crew != "aabica" || detail != "abc" {
+		t.Fatalf("before: crew %s, detail %s", crew, detail)
+	}
+	m.watch.begin("bbbbbbbb-2")
+	if crew, detail := order(); crew != "aabwca" || detail != "abc" {
+		t.Errorf("b at work: crew %s, detail %s; b keeps its place", crew, detail)
+	}
+}
