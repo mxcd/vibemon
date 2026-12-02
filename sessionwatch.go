@@ -54,14 +54,15 @@ func (w *sessionWatch) change(id string, f func(*sessionTraffic)) {
 		w.sessions[id] = t
 	}
 	f(t)
-	t.At = time.Now()
-	prune := t.At.Sub(w.pruned) >= watchPruneEvery
+	now := time.Now()
+	t.At = now // t is shared with the session's other requests: read it under the lock only
+	prune := now.Sub(w.pruned) >= watchPruneEvery
 	if prune {
-		w.pruned = t.At
+		w.pruned = now
 	}
 	w.mu.Unlock()
 	if prune {
-		go w.prune(t.At)
+		go w.prune(now)
 	}
 	if w.onChange != nil {
 		w.onChange()

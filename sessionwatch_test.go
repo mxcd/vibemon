@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -134,5 +135,29 @@ func TestCodexProxyLive(t *testing.T) {
 	p.benchLocked(codexAccount{Key: "codex:c@x.io", Email: "c@x.io"}, time.Now().Add(time.Hour), "test")
 	if email, _, _ := p.live(); email != "" {
 		t.Errorf("a bench drops the sticky account, still %q", email)
+	}
+}
+
+// Requests of one session run in parallel, and a prune window opens while they do: whatever starts
+// the prune must not read the session's entry outside the lock. Run with -race.
+func TestSessionWatchPruneWhileOneSessionRunsInParallel(t *testing.T) {
+	w := newSessionWatch(nil)
+	for range 200 {
+		w.mu.Lock()
+		w.pruned = time.Time{} // the window is open for the next change
+		w.mu.Unlock()
+		var wg sync.WaitGroup
+		for range 2 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				w.begin("same-session")
+				w.end("same-session")
+			}()
+		}
+		wg.Wait()
+	}
+	if got := w.snapshot()["same-session"]; got.InFlight != 0 {
+		t.Errorf("in flight after every request ended: %d", got.InFlight)
 	}
 }
