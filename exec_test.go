@@ -378,3 +378,18 @@ func TestCodexChildEnvDropsProxyBaseURL(t *testing.T) {
 		}
 	}
 }
+
+// --ceiling is a usage percent: NaN, infinities and values outside (0, 100] are refused, since the
+// pace pick shows is relative to it. (Review round 1: NaN made pick --json fail to encode.)
+func TestParseExecArgsChecksTheCeiling(t *testing.T) {
+	for _, bad := range []string{"NaN", "Inf", "-Inf", "0", "-5", "100.5"} {
+		if _, err := parseExecArgs([]string{"--ceiling", bad, "--", "claude"}); err == nil {
+			t.Errorf("--ceiling %s must be refused", bad)
+		}
+	}
+	for _, good := range []string{"100", "90", "0.5"} {
+		if _, err := parseExecArgs([]string{"--ceiling", good, "--", "claude"}); err != nil {
+			t.Errorf("--ceiling %s: %v", good, err)
+		}
+	}
+}

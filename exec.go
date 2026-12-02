@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -101,6 +102,11 @@ func parseExecArgs(args []string) (execOptions, error) {
 	default:
 		return o, fmt.Errorf("unknown --kind %q: claude, codex or all", o.Kind)
 	}
+	// A pace is relative to the budget the ceiling sets: NaN or no budget would make it meaningless,
+	// and pick --json could not encode it.
+	if math.IsNaN(o.Ceiling) || o.Ceiling <= 0 || o.Ceiling > 100 {
+		return o, fmt.Errorf("--ceiling %v: a usage percent above 0 and at most 100", o.Ceiling)
+	}
 	if o.Kind == kindCodex {
 		// codex takes its model as -m inside its own argv and keeps rollouts per CODEX_HOME, so
 		// neither flag has anything to act on here; silently ignoring them would mislead.
@@ -137,7 +143,7 @@ func execUsage() string {
   --model <name>     model to run; a per-model cap falls back down --fallback
   --account <email>  force one account
   --exclude a,b      skip these accounts
-  --ceiling <pct>    treat an account as spent at this usage percent (90)
+  --ceiling <pct>    treat an account as spent at this usage percent, above 0 and at most 100 (90)
   --fallback f,o,s,h model fallback order (fable,opus,sonnet,haiku)
   --wait             sleep until an account comes back instead of exiting 2
   --json             print {account, model, attempts, session, result}
