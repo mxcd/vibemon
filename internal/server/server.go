@@ -10,6 +10,7 @@ import (
 	"net/url"
 
 	"github.com/gin-gonic/gin"
+	"github.com/govengers/auth"
 	authginadapter "github.com/govengers/auth/ginadapter"
 	"github.com/govengers/livewire"
 	livewireginadapter "github.com/govengers/livewire/ginadapter"
@@ -54,6 +55,8 @@ func NewRouter(options *Options) (*gin.Engine, error) {
 	router.Use(gin.Recovery(), wideEvents, requestMetrics)
 	authginadapter.RegisterRoutes(router, options.Authentication.Routes())
 	authenticated := authginadapter.Middleware(options.Authentication.Middleware)
+	// Who the session is, as govengers/auth answers it: the dashboard's session module reads it.
+	router.GET("/auth/me", authenticated, gin.WrapH(auth.IdentityHandler()))
 	apiGroup := router.Group("", authenticated)
 	if err := livewireginadapter.RegisterRoutes(apiGroup, &livewireginadapter.Options{Engine: options.Engine}); err != nil {
 		return nil, err

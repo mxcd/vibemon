@@ -3,6 +3,7 @@ package controller
 import (
 	"github.com/mxcd/vibemon/internal/api"
 	"github.com/mxcd/vibemon/internal/model"
+	"github.com/mxcd/vibemon/internal/service"
 )
 
 func mapItems[From, To any](items []From, mapping func(From) To) []To {
@@ -76,7 +77,7 @@ func toKeyItem(key model.APIKey) api.KeyItem {
 	for _, scope := range key.Scopes {
 		scopes = append(scopes, string(scope))
 	}
-	return api.KeyItem{ID: key.ID, Name: key.Name, Scopes: scopes, CreatedAt: key.CreatedAt, ExpiresAt: key.ExpiresAt,
+	return api.KeyItem{ID: key.ID, Name: key.Name, Prefix: service.APIKeyPrefix + key.ID[:8], Scopes: scopes, CreatedAt: key.CreatedAt, ExpiresAt: key.ExpiresAt,
 		LastUsedAt: key.LastUsedAt, RevokedAt: key.RevokedAt}
 }
 

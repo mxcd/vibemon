@@ -117,17 +117,26 @@ func webOK(addr string) bool {
 // loadServerConfig reads server.json and everything it points at, once at start. Every error names
 // the field it is about.
 func loadServerConfig(path string) (*serverConfig, error) {
+	return loadServerConfigFor(path, false)
+}
+
+// loadServerConfigFor is loadServerConfig; withKeys (users' API keys admit too) makes the file and
+// its endpoints optional: a server for the dashboard's users needs neither (plan, scope 1).
+func loadServerConfigFor(path string, withKeys bool) (*serverConfig, error) {
 	cfg := &serverConfig{Listen: ":6661", Ops: ":6663", RunsPerAccount: 3, RunInflight: 16, MaxInflight: 64,
 		DrainSeconds: 100, UsageKeepDays: 30}
 	f, err := os.Open(path)
-	if err != nil {
+	switch {
+	case withKeys && errors.Is(err, os.ErrNotExist):
+	case err != nil:
 		return nil, fmt.Errorf("server configuration: %w", err)
-	}
-	defer f.Close()
-	dec := json.NewDecoder(f)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(cfg); err != nil {
-		return nil, fmt.Errorf("server configuration %s: %w", path, err)
+	default:
+		defer f.Close()
+		dec := json.NewDecoder(f)
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(cfg); err != nil {
+			return nil, fmt.Errorf("server configuration %s: %w", path, err)
+		}
 	}
 	fail := func(field, format string, a ...any) error {
 		return fmt.Errorf("server configuration %s: %s: %s", path, field, fmt.Sprintf(format, a...))
@@ -147,7 +156,7 @@ func loadServerConfig(path string) (*serverConfig, error) {
 		return nil, fail("drainSeconds", "negative")
 	case cfg.UsageKeepDays < 1:
 		return nil, fail("usageKeepDays", "below 1")
-	case len(cfg.Endpoints) == 0:
+	case len(cfg.Endpoints) == 0 && !withKeys:
 		return nil, fail("endpoints", "none: serve admits nobody without one")
 	}
 	if cfg.prices, err = loadPriceFile(cfg.PricesFile); err != nil {
@@ -286,6 +295,8 @@ type server struct {
 	app http.Handler
 	// moreMetrics writes the app's metrics after serve's own on /metrics; nil without.
 	moreMetrics func(io.Writer) error
+	// ready is the app's readiness (its database); nil without the app.
+	ready func(context.Context) error
 	// keys admits users' API keys (servekeys.go); nil without the app.
 	keys   *KeyAdmission
 	usable map[string]usableAccounts // by user id, under mu
@@ -484,12 +495,19 @@ func (s *server) opsHandler() http.Handler {
 			}
 		}
 	})
-	// Ready when the configuration loaded (it did, or there would be no server) and the vault reads.
-	// No usable account does not make it unready: the 503 of admission says more.
-	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+	// Ready when the configuration loaded (it did, or there would be no server), the vault reads and
+	// the app's checks pass (its database). No usable account does not make it unready: the 503 of
+	// admission says more.
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
 		if _, err := loadVault(); err != nil {
 			http.Error(w, "vault unreadable", http.StatusServiceUnavailable)
 			return
+		}
+		if s.ready != nil {
+			if err := s.ready(r.Context()); err != nil {
+				http.Error(w, "app not ready", http.StatusServiceUnavailable)
+				return
+			}
 		}
 		w.Write([]byte("ok\n"))
 	})

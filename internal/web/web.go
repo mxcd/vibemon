@@ -1,5 +1,6 @@
 // Package web is the dashboard, built by `just web-build` from web/ at the repository root into
-// dist/ and embedded into the binary (DEP-001). A build without it serves a placeholder page.
+// dist/ and embedded into the binary (DEP-001). The build is committed, so `go build` needs no bun;
+// `just web-build` after a change to web/.
 package web
 
 import (
@@ -17,10 +18,7 @@ var dist embed.FS
 // the app's own routes load the app. Hashed assets are cached for good, index.html never.
 func Handler() http.Handler {
 	files, _ := fs.Sub(dist, "dist")
-	index := "index.html"
-	if _, err := fs.Stat(files, index); err != nil {
-		index = "placeholder.html"
-	}
+	const index = "index.html"
 	server := http.FileServerFS(files)
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		name := strings.TrimPrefix(path.Clean(request.URL.Path), "/")

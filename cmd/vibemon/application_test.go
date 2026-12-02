@@ -43,6 +43,13 @@ type testApplication struct {
 
 func startTestApplication(t testing.TB, databaseURL string) *testApplication {
 	t.Helper()
+	return startWrappedApplication(t, databaseURL, nil)
+}
+
+// startWrappedApplication is startTestApplication with wrap around the router (the browser test's
+// stand-in routes); nil serves the router as it is.
+func startWrappedApplication(t testing.TB, databaseURL string, wrap func(app *testApplication, router http.Handler) http.Handler) *testApplication {
+	t.Helper()
 	issuer, err := oidctest.Start("vibemon", testUsers...)
 	if err != nil {
 		t.Fatal(err)
@@ -68,7 +75,11 @@ func startTestApplication(t testing.TB, databaseURL string) *testApplication {
 		t.Fatal(err)
 	}
 	pool.onChange = func() { app.database.Feed().Publish(controller.TablePool) }
+	running := &testApplication{application: app, server: server, issuer: issuer, pool: pool}
 	router := app.router
+	if wrap != nil {
+		router = wrap(running, router)
+	}
 	handler.Store(&router)
 	server.Start()
 	t.Cleanup(func() {
@@ -76,7 +87,7 @@ func startTestApplication(t testing.TB, databaseURL string) *testApplication {
 		cancel()
 		app.close()
 	})
-	return &testApplication{application: app, server: server, issuer: issuer, pool: pool}
+	return running
 }
 
 // caller is one way into the API: a signed-in browser, an API key or nobody.
@@ -113,7 +124,7 @@ func (a *testApplication) signIn(t testing.TB, subject string) *caller {
 func (c *caller) withKey(scopes ...string) *caller {
 	c.t.Helper()
 	var created struct {
-		Key string `json:"key"`
+		Key string `json:"secret"`
 	}
 	c.must(http.MethodPost, "/api/v1/keys", map[string]any{"name": "test " + strings.Join(scopes, "+"), "scopes": scopes},
 		http.StatusCreated, &created)

@@ -46,6 +46,8 @@ type configuration struct {
 	SessionKey       string
 	AdminEmails      []string
 	InsecureCookie   bool
+	Listen           string
+	OpsListen        string
 }
 
 // dashboard reports whether the dashboard and its API run: only with an IdP to sign in at.
@@ -62,6 +64,8 @@ func loadConfiguration() (*configuration, error) {
 		config.String("VIBEMON_SESSION_KEY").Default("").Sensitive().Into(&c.SessionKey),
 		config.StringArray("VIBEMON_ADMIN_EMAILS").Default([]string{}).Into(&c.AdminEmails),
 		config.Bool("VIBEMON_INSECURE_COOKIE").Default(false).Into(&c.InsecureCookie),
+		config.String("VIBEMON_LISTEN").Default("").Into(&c.Listen),
+		config.String("VIBEMON_OPS_LISTEN").Default("").Into(&c.OpsListen),
 	}, &config.LoadConfigOptions{DisableDotEnv: true}) // a CLI runs anywhere: never a stranger's .env
 	if err != nil {
 		return nil, err
@@ -94,7 +98,8 @@ func runServe(args []string) error {
 		return err
 	}
 	config.Print()
-	engine, err := core.OpenServe(&core.ServeOptions{ConfigPath: *configPath})
+	engine, err := core.OpenServe(&core.ServeOptions{ConfigPath: *configPath, WithKeys: configuration.dashboard(),
+		Listen: configuration.Listen, Ops: configuration.OpsListen})
 	if err != nil {
 		return err
 	}
@@ -112,6 +117,7 @@ func runServe(args []string) error {
 		defer app.close()
 		engine.MountApp(app.router)
 		engine.AdmitKeys(keyAdmission(app.services))
+		engine.AddReadiness(app.database.Ping)
 		engine.AddMetrics(func(writer io.Writer) error { return writeMetrics(writer, app.metrics) })
 		pumpPoolChanges(ctx, app.database)
 		log.Printf("vibemon serve: dashboard at %s (database: %s)", configuration.PublicURL, app.database.Dialect())

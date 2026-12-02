@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -136,13 +137,18 @@ func (s *APIKeyService) Create(ctx context.Context, input CreateAPIKeyInput) (*C
 	return &CreatedAPIKey{Key: key, Text: APIKeyPrefix + key.ID + "." + encodedSecret}, nil
 }
 
-// List returns the acting user's keys, revoked and expired ones included.
+// List returns the acting user's keys that are not revoked, expired ones included; a revoked key
+// lives on in the audit log only.
 func (s *APIKeyService) List(ctx context.Context) ([]model.APIKey, error) {
 	who, err := s.signedIn(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return s.keys.ListOfUser(ctx, who.UserID)
+	keys, err := s.keys.ListOfUser(ctx, who.UserID)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(keys, func(key model.APIKey) bool { return key.RevokedAt != nil }), nil
 }
 
 // Revoke revokes one of the acting user's keys; its next request is refused (the row is read on

@@ -32,6 +32,33 @@ generate:
 generate-check: generate
     git diff --exit-code -- internal/repository/internal/sqlc
 
+# The dashboard (web/): its TypeScript client from the API, then the build into internal/web/dist,
+# which the binary embeds. The build output is committed, so a Go build needs no bun.
+web-generate:
+    go run ./cmd/generate
+
+web-build:
+    cd web && bun install --frozen-lockfile && bun run build
+
+# Type-check, lint and unit-test the dashboard.
+web-check:
+    cd web && bun run check && bun run lint && bun run test
+
+# Drive the dashboard in a headless browser against TestDashboardE2EServer (cmd/vibemon): the fake pool,
+# the in-test IdP, SQLite. Needs bun and the web/ dependencies; a directory saves screenshots.
+dashboard-e2e shots="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dir=$(mktemp -d)
+    go test -c -o "$dir/vibemon.test" ./cmd/vibemon
+    VIBEMON_DASHBOARD_E2E_ADDR_FILE="$dir/addr" "$dir/vibemon.test" -test.run '^TestDashboardE2EServer$' -test.v >"$dir/server.log" 2>&1 &
+    pid=$!
+    trap 'kill $pid 2>/dev/null || true; rm -rf "$dir"' EXIT
+    for _ in $(seq 300); do [ -s "$dir/addr" ] && break; sleep 0.1; done
+    [ -s "$dir/addr" ] || { cat "$dir/server.log" >&2; echo "dashboard-e2e: the server did not start" >&2; exit 1; }
+    (cd web && bun e2e/dashboard.ts "$(cat "$dir/addr")" "{{shots}}")
+    wait $pid || { cat "$dir/server.log" >&2; exit 1; }
+
 run: build
     ./{{bin}}
 

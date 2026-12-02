@@ -195,7 +195,7 @@ func TestAPIKeysResolveToTheirUserCappedByScopes(t *testing.T) {
 			t.Fatalf("a revoked key: %v", err)
 		}
 		keys, err := f.keys.List(adminContext)
-		if err != nil || len(keys) != 2 {
+		if err != nil || len(keys) != 1 || keys[0].ID != writeKey.Key.ID {
 			t.Fatalf("List = %v, %v", keys, err)
 		}
 	})

@@ -1,0 +1,148 @@
+// Browser test of the dashboard against TestDashboardE2EServer (cmd/vibemon/e2e_test.go): the fake
+// pool, the in-test IdP and a SQLite database. Run it through `just dashboard-e2e`, which starts
+// that server.
+//
+//   bun e2e/dashboard.ts <server url> [screenshot dir]
+
+import { existsSync, mkdirSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { chromium, type Page } from 'playwright-core'
+
+const [base, shots] = process.argv.slice(2)
+if (!base) throw new Error('usage: bun e2e/dashboard.ts <server url> [screenshot dir]')
+
+// The headless shell Playwright installed last: the cache holds whichever revisions were pulled.
+function headlessShell(): string | undefined {
+  if (process.env['PLAYWRIGHT_CHROMIUM']) return process.env['PLAYWRIGHT_CHROMIUM']
+  const home = process.env['HOME'] ?? ''
+  const cache = process.env['PLAYWRIGHT_BROWSERS_PATH'] ?? (process.platform === 'darwin' ? join(home, 'Library/Caches/ms-playwright') : join(home, '.cache/ms-playwright'))
+  if (!existsSync(cache)) return undefined
+  const revisions = readdirSync(cache).filter((name) => name.startsWith('chromium_headless_shell-'))
+    .sort((a, b) => Number(b.split('-')[1]) - Number(a.split('-')[1]))
+  for (const revision of revisions) {
+    for (const sub of readdirSync(join(cache, revision))) {
+      const executable = join(cache, revision, sub, 'chrome-headless-shell')
+      if (existsSync(executable)) return executable
+    }
+  }
+  return undefined
+}
+
+let failures = 0
+function check(ok: boolean, what: string): void {
+  console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}`)
+  if (!ok) failures++
+}
+const post = (path: string) => fetch(base + path, { method: 'POST' })
+async function shot(page: Page, name: string): Promise<void> {
+  if (!shots) return
+  mkdirSync(shots, { recursive: true })
+  await page.screenshot({ path: join(shots, `${name}.png`), fullPage: true })
+}
+
+const browser = await chromium.launch({ executablePath: headlessShell() })
+const errors: string[] = []
+try {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+  const page = await context.newPage()
+  page.on('pageerror', (error) => errors.push(error.message))
+  page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()) })
+
+  // Signed out, every page leads to the sign-in; the IdP signs ada in and brings her back.
+  await page.goto(`${base}/accounts`)
+  await page.waitForURL(/\/login\?redirect=/)
+  check(page.url().includes('/login'), 'a signed-out visit lands on the sign-in page')
+  await shot(page, 'login')
+  await page.click('[data-action="login"]')
+  await page.click('text=Sign in as ada@example.com')
+  await page.waitForURL(`${base}/accounts`)
+  check(true, 'the IdP sign-in returns to the page that was asked for')
+
+  // Overview: the pool's accounts with their windows, live.
+  await page.goto(`${base}/`)
+  const account = page.locator('[data-page="overview"] section').first().locator('tr', { hasText: 'team@example.com' })
+  await account.waitFor()
+  check(await account.locator('text=42 %').count() === 1, 'the overview shows the 5h window of an account')
+  const weeklyBefore = (await account.locator('.gauge__percent').nth(1).textContent()) ?? ''
+  await post('/e2e/bump')
+  await page.waitForFunction((before) => {
+    const row = [...document.querySelectorAll('[data-page="overview"] tr')].find((tr) => tr.textContent?.includes('team@example.com'))
+    return row !== undefined && row.querySelectorAll('.gauge__percent')[1]?.textContent !== before
+  }, weeklyBefore, { timeout: 10000 })
+  const weeklyAfter = (await account.locator('.gauge__percent').nth(1).textContent()) ?? ''
+  check(weeklyBefore === '61 %' && weeklyAfter === '68 %', `a poll reaches the open page without a reload (${weeklyBefore} to ${weeklyAfter})`)
+  check(await page.locator('[data-chart] polyline').count() > 0, 'the rundown draws the charts')
+  await page.click('[role="tab"]:has-text("7d")')
+  check(await page.locator('[role="tab"][aria-selected="true"]:has-text("7d")').count() === 1, 'the range switch selects 7d')
+  const lastRequest = (await page.locator('[data-page="overview"] section:last-of-type tbody tr').first().textContent()) ?? ''
+  check(/\d{2}\.\d{2}\.\d{4}, \d{2}:\d{2}/.test(lastRequest), `the runs show German dates (${lastRequest.trim().slice(0, 60)})`)
+  await shot(page, 'overview')
+
+  // Accounts: add a setup-token, share it with bob.
+  await page.goto(`${base}/accounts`)
+  await page.click('[data-action="addAccount"]')
+  await page.selectOption('select[name="method"]', 'token')
+  await page.fill('input[name="email"]', 'ada.max@example.com')
+  await page.fill('textarea[name="credential"]', 'sk-ant-oat01-e2e')
+  await page.click('[data-action="submitAccount"]')
+  const added = page.locator('[data-account]', { hasText: 'ada.max@example.com' })
+  await added.waitFor()
+  // The engine pushes the account first, its owner a moment later, when the mutation commits.
+  check(await added.getByText('yours', { exact: true }).waitFor({ timeout: 10000 }).then(() => true, () => false), 'an added account belongs to who added it')
+  const bob = await added.locator('select[name="shareWith"] option', { hasText: 'bob@example.com' }).getAttribute('value')
+  await added.locator('select[name="shareWith"]').selectOption(bob ?? '')
+  await added.locator('[data-action="shareAccount"]').click()
+  await added.locator('.accounts__share', { hasText: 'Bob Builder' }).waitFor()
+  check(true, 'sharing an account shows who it is shared with')
+  await shot(page, 'accounts')
+
+  // API keys: the secret is shown once, the key is listed without it.
+  await page.goto(`${base}/keys`)
+  await page.getByRole('button', { name: /new api key/i }).click()
+  await page.fill('input[name="name"]', 'laptop')
+  await page.getByRole('checkbox', { name: /inference/i }).check()
+  await page.getByRole('dialog').getByRole('button', { name: /create/i }).click()
+  const secret = await page.locator('input[name="secret"]').inputValue({ timeout: 10000 })
+  check(/^vmk_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}$/.test(secret), 'a new key is shown once, in full')
+  await page.getByRole('dialog').getByRole('button', { name: 'Done' }).click() // the dialog is persistent while it shows the secret
+  await page.locator('text=laptop').first().waitFor()
+  await page.getByRole('dialog').waitFor({ state: 'hidden' })
+  check(!(await page.content()).includes(secret), 'the list never shows the secret')
+  const usedByKey = await fetch(`${base}/api/v1/me`, { headers: { Authorization: `Bearer ${secret}` } })
+  check(usedByKey.status === 403, `an inference-only key cannot read the API (${usedByKey.status})`)
+  await shot(page, 'keys')
+
+  // Users and audit.
+  await page.goto(`${base}/users`)
+  await page.locator('text=carol@example.com').waitFor()
+  check(true, 'an admin sees every user')
+  await page.goto(`${base}/audit`)
+  await page.locator('td', { hasText: 'addAccount' }).first().waitFor()
+  check(await page.locator('td', { hasText: 'shareAccount' }).count() > 0, 'the audit log records the changes')
+
+  // A phone: no page wider than the screen.
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto(`${base}/`)
+  await page.locator('[data-page="overview"]').waitFor()
+  const width = await page.evaluate(() => document.documentElement.scrollWidth)
+  check(width <= 390, `the overview fits 390 px (${width})`)
+  await shot(page, 'overview-390')
+  await page.setViewportSize({ width: 1440, height: 900 })
+
+  // Sign out.
+  await page.click('[data-action="logout"]')
+  await page.waitForURL(/\/(login|logged-out)?/)
+  const me = await page.evaluate(async () => (await fetch('/api/v1/me')).status)
+  check(me === 401, 'after the sign-out the session is gone')
+
+  const relevant = errors.filter((message) => !message.includes('401') && !message.includes('Failed to load resource'))
+  check(relevant.length === 0, `no console errors${relevant.length > 0 ? `: ${relevant.join(' | ')}` : ''}`)
+} finally {
+  await browser.close()
+  await post('/e2e/stop')
+}
+if (failures > 0) {
+  console.log(`dashboard-e2e: ${failures} check(s) failed`)
+  process.exit(1)
+}
+console.log('dashboard-e2e: all checks passed')

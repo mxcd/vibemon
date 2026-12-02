@@ -196,6 +196,25 @@ htmx's `HX-Request` header and every request a loopback `Host`, which is what ke
 page or a DNS-rebound one out. Nothing it renders is a secret: a session id shows as its first 8
 characters, never more, and no token is ever in the state it renders.
 
+## Dashboard UI (govengers/ui, ICM routing)
+
+The dashboard of `vibemon serve` (`web/`) is built from govengers/ui copies (no Quasar, no
+Tailwind). The procedure for every UI task is a workbook under `web/docs/ui/workbooks/`; load
+only the workbook and the stage you are in. The contract is `web/DESIGN.md`.
+
+| Task shape | Workbook | Entry stage |
+|------------|----------|-------------|
+| "copy X", `ui-copy` | `web/docs/ui/workbooks/copy-piece/` | `01-resolve` |
+| "new page", `ui-page` | `web/docs/ui/workbooks/build-page/` | `01-recipe` |
+| "review the UI", `ui-review` | `web/docs/ui/workbooks/review-ui/` | `01-scope` |
+| "change the design direction / preset" | `web/docs/ui/workbooks/design-direction/` | `01-brief` |
+| anything else UI | `web/DESIGN.md`, `web/src/ui/INDEX.md`, the piece's code |
+
+Rules: no component outside `web/src/ui/`; scoped CSS with `var(--ui-*)` only (`just web-check`
+runs ui-lint); data through the generated client in `web/src/api/` (`just web-generate`, never
+edited by hand); dates German through `web/src/dates.ts`; after a change to `web/`,
+`just web-build` and commit `internal/web/dist`.
+
 ## Conventions
 
 - Comments explain *why*, never restate the code. Deliberate shortcuts are marked `ponytail:` with

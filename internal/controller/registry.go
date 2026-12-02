@@ -255,7 +255,7 @@ func (c *controllers) createKey(ctx context.Context, _ *livewire.NoParameters, b
 	if err != nil {
 		return nil, responseError(err)
 	}
-	return &api.CreatedKeyItem{KeyItem: toKeyItem(created.Key), Key: created.Text}, nil
+	return &api.CreatedKeyItem{KeyItem: toKeyItem(created.Key), Secret: created.Text}, nil
 }
 
 func (c *controllers) revokeKey(ctx context.Context, parameters *api.KeyParameters, _ *livewire.NoBody) (*livewire.NoContent, error) {

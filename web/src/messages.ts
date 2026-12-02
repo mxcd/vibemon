@@ -1,0 +1,33 @@
+// The dashboard's own words (English; dates and numbers German, dates.ts). The ui.* keys come from
+// govengers/ui's messages and are merged in main.ts.
+export const appMessages = {
+  en: {
+    app: {
+      title: 'vibemon',
+      nav: { overview: 'Overview', accounts: 'Accounts', keys: 'API keys', users: 'Users', audit: 'Audit log' },
+      signIn: 'Sign in',
+      signInIntro: 'Sign in with your company account to see the pool, add your accounts and issue API keys.',
+      signedOut: 'You are signed out.',
+      loginFailed: 'The sign-in did not work. Try again.',
+      failed: 'That did not work: {message}',
+      refresh: 'Poll now',
+      refreshed: 'Polling every account now.',
+      overview: { accounts: 'Accounts', rundown: 'Rundown', runs: 'Runs', noAccounts: 'No account you may use yet.', noAccountsHint: 'Add one under Accounts, or ask its owner to share it with you.', noRuns: 'No runs yet.' },
+      columns: { account: 'Account', status: 'Status', session: '5h window', weekly: 'Weekly', model: 'Per-model', runs: 'Live runs', reserve: 'Reserve', run: 'Run', lastAt: 'Last request', firstAt: 'First request', usage: 'Tokens', cost: 'Cost', user: 'User', email: 'Email', name: 'Name', role: 'Role', active: 'Active', lastLogin: 'Last sign-in', at: 'When', actor: 'Who', action: 'Action', result: 'Answer', owner: 'Owner', sharedWith: 'Shared with' },
+      status: { ok: 'ok', reauth: 'needs a login', benched: 'benched', error: 'error', tokenOnly: 'token' },
+      accounts: {
+        add: 'Add account', kind: 'Kind', method: 'How it comes in', credential: 'Credential', email: 'Email', name: 'Name', budget: 'Budget (US dollars a month, 0 for none)',
+        methods: { login: 'Login (.credentials.json or auth.json)', token: 'Setup-token (claude setup-token)', key: 'API key' },
+        credentialHint: 'Pasted once, stored in the server\'s vault, never shown again.',
+        remove: 'Remove', removeTitle: 'Remove this account?', removeText: 'vibemon forgets the account and its shares. Its login is not logged out.',
+        reserve: 'Reserve (%)', saveReserve: 'Save', share: 'Share', shareWith: 'Share with', unshare: 'Take back', owned: 'yours', admins: 'admins',
+        manageable: 'Accounts you manage', order: 'Order', orderHint: 'The order accounts are tried in; auto balances by pace. Admins only.',
+        up: 'Move up', down: 'Move down', addAuto: 'Add auto', saveOrder: 'Save order', added: 'Account added.', removed: 'Account removed.', saved: 'Saved.',
+      },
+      keys: { intro: 'Keys act as you, capped by their scopes: read sees the pool, write changes accounts and shares, inference sends model requests through the pool.', read: 'read', write: 'write', inference: 'inference', readHint: 'Usage, sessions, history, account status', writeHint: 'Accounts, settings, sharing', inferenceHint: 'Send Claude and Codex requests through the pool' },
+      users: { admin: 'admin', user: 'user', makeAdmin: 'Make admin', makeUser: 'Make user' },
+      clientSetup: 'Client setup',
+      clientSetupText: 'Point Claude Code at this server with a key that has the inference scope:',
+    },
+  },
+}

@@ -159,21 +159,23 @@ type UserItem struct {
 	LastLoginAt *time.Time `json:"lastLoginAt,omitempty"`
 }
 
-// KeyItem is an API key, never its secret.
+// KeyItem is an API key, never its secret: the prefix is the key's start (vmk_ and its id's first
+// eight characters) to recognise it by.
 type KeyItem struct {
 	ID         string     `json:"id"`
 	Name       string     `json:"name"`
+	Prefix     string     `json:"prefix"`
 	Scopes     []string   `json:"scopes"`
 	CreatedAt  time.Time  `json:"createdAt"`
-	ExpiresAt  *time.Time `json:"expiresAt,omitempty"`
-	LastUsedAt *time.Time `json:"lastUsedAt,omitempty"`
-	RevokedAt  *time.Time `json:"revokedAt,omitempty"`
+	ExpiresAt  *time.Time `json:"expiresAt"`
+	LastUsedAt *time.Time `json:"lastUsedAt"`
+	RevokedAt  *time.Time `json:"revokedAt"`
 }
 
-// CreatedKeyItem is a new key with its text, shown once.
+// CreatedKeyItem is a new key with its text, the secret, shown once.
 type CreatedKeyItem struct {
 	KeyItem
-	Key string `json:"key"`
+	Secret string `json:"secret"`
 }
 
 // AuditItem is one entry of the audit log.
@@ -246,7 +248,7 @@ type OrderRequest struct {
 type CreateKeyRequest struct {
 	Name      string     `json:"name" validate:"required,max=100"`
 	Scopes    []string   `json:"scopes" validate:"required,min=1,dive,oneof=read write inference"`
-	ExpiresAt *time.Time `json:"expiresAt,omitempty"`
+	ExpiresAt *time.Time `json:"expiresAt"`
 }
 
 // RoleRequest sets a user's role.

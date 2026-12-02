@@ -1,2 +1,3 @@
 /vibemon
 *.app/
+web/node_modules/

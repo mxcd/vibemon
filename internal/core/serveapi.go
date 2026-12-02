@@ -21,9 +21,13 @@ import (
 // returns a credential.
 
 // ServeOptions says where serve's configuration is: --config, else VIBEMON_CONFIG, else
-// $VIBEMON_STATE/server.json.
+// $VIBEMON_STATE/server.json. WithKeys (the dashboard's users bring API keys) makes the file and its
+// run token endpoints optional; Listen and Ops, when set, replace the file's listeners.
 type ServeOptions struct {
 	ConfigPath string
+	WithKeys   bool
+	Listen     string
+	Ops        string
 }
 
 // Serve is an opened vibemon serve: its configuration read, serve.lock held, both listeners bound,
@@ -41,9 +45,15 @@ func OpenServe(options *ServeOptions) (*Serve, error) {
 	if options == nil {
 		options = &ServeOptions{}
 	}
-	cfg, err := loadServerConfig(serverConfigPath(options.ConfigPath))
+	cfg, err := loadServerConfigFor(serverConfigPath(options.ConfigPath), options.WithKeys)
 	if err != nil {
 		return nil, err
+	}
+	if options.Listen != "" {
+		cfg.Listen = options.Listen
+	}
+	if options.Ops != "" {
+		cfg.Ops = options.Ops
 	}
 	release, err := serveLock()
 	if err != nil {
@@ -76,6 +86,9 @@ func OpenServe(options *ServeOptions) (*Serve, error) {
 // MountApp serves the dashboard and its API on the public listener: every path but the harnesses'
 // (/v1/, /backend-api/, /api/hello) goes to app (plan D10).
 func (s *Serve) MountApp(app http.Handler) { s.server.app = app }
+
+// AddReadiness makes /readyz answer 503 while check fails: the app's database.
+func (s *Serve) AddReadiness(check func(context.Context) error) { s.server.ready = check }
 
 // AddMetrics appends more metrics to the ops listener's /metrics, after serve's own.
 func (s *Serve) AddMetrics(write func(io.Writer) error) { s.server.moreMetrics = write }
