@@ -59,10 +59,14 @@ which sets only the range (the column form no longer carries it and keeps it). T
 | 7d | 1 day | `dd.MM.` |
 | 14d | 2 days | `dd.MM.` |
 
-Day marks are built with `time.Date`, so a DST change does not shift them off midnight; marks
-within a day step in elapsed time from that midnight, so a DST night gets no mark at the 02:00 that
-does not exist and two at the 02:00 that happens twice, each an hour apart (fix round 1: building
-them from the wall clock put two "03:00" on one x on 28.03.2027 and lost one 02:00 on 25.10.2026).
+Marks sit on the wall clock, built with `time.Date` (00:00, 04:00, 08:00 local), so a DST day's
+marks read like any other day's. A wall time the change skips gets no mark; one it repeats gets a
+mark at each instant when the step is an hour or less, and at its first otherwise; a mark not after
+the one before it is dropped. Fix round 1 stepped in elapsed time from midnight, which fixed the
+hourly marks (two "03:00" on one x on 28.03.2027, a missing 02:00 on 25.10.2026) but put the 2 h,
+4 h and 12 h steps on odd hours after the change and the day's last mark an hour from the next
+date; fix round 2 went back to the wall clock with the rules above, tested for every step on both
+nights.
 
 **Downsampling**: at most 300 points per chart. The range is cut into 150 time buckets; each keeps
 its lowest and its highest sample in time order, so a reset's drop survives, and the newest sample

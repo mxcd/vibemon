@@ -11,6 +11,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -820,6 +821,49 @@ func TestTicksOnDSTNights(t *testing.T) {
 		}
 		if len(ts) != tc.ticksIn || countOf(labels, "02:00") != tc.twos || countOf(labels, "03:00") != tc.threes {
 			t.Errorf("%s: %v", tc.name, labels)
+		}
+	}
+}
+
+// Wider steps keep their marks on the wall clock through a DST day (02:00, 04:00, ... rather than
+// odd hours after the change), and the day ends with its last regular mark before the next date.
+func TestWideTicksOnDSTDays(t *testing.T) {
+	berlin, err := time.LoadLocation("Europe/Berlin")
+	if err != nil {
+		t.Skip("no tz database:", err)
+	}
+	local := time.Local
+	time.Local = berlin
+	defer func() { time.Local = local }()
+	clock := regexp.MustCompile(`^(\d\d):(\d\d)$`)
+	for _, day := range []struct {
+		name string
+		next time.Time // the midnight after the DST day
+	}{
+		{"spring", time.Date(2027, 3, 29, 0, 0, 0, 0, berlin)},
+		{"autumn", time.Date(2026, 10, 26, 0, 0, 0, 0, berlin)},
+	} {
+		for _, id := range []string{"12h", "24h", "3d"} {
+			r := rangeOf(id)
+			until := day.next.Add(time.Hour)
+			ts := ticks(until.Add(-r.Span), until, r)
+			step := int(r.Step / time.Hour)
+			last := ""
+			for i, k := range ts {
+				if i > 0 && k.X <= ts[i-1].X {
+					t.Errorf("%s %s: marks out of order: %v", day.name, id, ts)
+				}
+				if m := clock.FindStringSubmatch(k.Label); m != nil {
+					if h, _ := strconv.Atoi(m[1]); h%step != 0 || m[2] != "00" {
+						t.Errorf("%s %s: %q is off the %d h grid: %v", day.name, id, k.Label, step, ts)
+					}
+					last = k.Label
+				} else if k.Label == localTime(day.next, layoutDay) {
+					if want := fmt.Sprintf("%02d:00", 24-step); last != want {
+						t.Errorf("%s %s: the mark before %s is %q, want %s", day.name, id, k.Label, last, want)
+					}
+				}
+			}
 		}
 	}
 }

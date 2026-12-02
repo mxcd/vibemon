@@ -124,17 +124,19 @@ func xOf(t, since, until time.Time) float64 {
 	return plotX0 + float64(t.Sub(since))/float64(until.Sub(since))*(plotX1-plotX0)
 }
 
-// ticks are marks from local midnight of each day in the range, a day's built with time.Date so a
-// DST change shifts no day mark off midnight. A sub-day step labels midnight with the date.
+// ticks are marks on the wall clock of each day in the range, built with time.Date, so a DST day's
+// marks read like any other's (00:00, 04:00, 08:00 local). A wall time the change skips gets no
+// mark; one it repeats gets a mark at each instant when the step is an hour or less (the hours are
+// real) and at its first otherwise; a mark not after the one before it is dropped. A sub-day step
+// labels midnight with the date.
 func ticks(since, until time.Time, r chartRange) []tick {
 	var out []tick
+	var last time.Time
 	add := func(t time.Time, day bool) {
-		if t.Before(since) || t.After(until) {
+		if t.Before(since) || t.After(until) || !last.IsZero() && !t.After(last) {
 			return
 		}
-		if n := len(out); n > 0 && out[n-1].X == xOf(t, since, until) {
-			return // one instant, one mark
-		}
+		last = t
 		label := localTime(t, layoutClock)
 		if day {
 			label = localTime(t, layoutDay)
@@ -143,6 +145,10 @@ func ticks(since, until time.Time, r chartRange) []tick {
 	}
 	y, m, d := since.Local().Date()
 	days := max(1, int(r.Step/(24*time.Hour)))
+	minutes := int(r.Step / time.Minute)
+	sameClock := func(a, b time.Time) bool {
+		return a.Local().Hour() == b.Local().Hour() && a.Local().Minute() == b.Local().Minute()
+	}
 	for day := 0; ; day += days {
 		midnight := time.Date(y, m, d+day, 0, 0, 0, 0, time.Local)
 		if midnight.After(until) {
@@ -152,12 +158,24 @@ func ticks(since, until time.Time, r chartRange) []tick {
 			add(midnight, true)
 			continue
 		}
-		// Stepped in elapsed time from midnight, not built from the wall clock: on a DST night a
-		// wall-clock 02:00 either does not exist (it would land on 03:00 twice) or exists twice
-		// (one of them would get no mark).
-		next := time.Date(y, m, d+day+1, 0, 0, 0, 0, time.Local)
-		for t := midnight; t.Before(next); t = t.Add(r.Step) {
-			add(t, t.Equal(midnight))
+		for k := 0; k*minutes < 24*60; k++ {
+			h, mi := k*minutes/60, k*minutes%60
+			t := time.Date(y, m, d+day, h, mi, 0, 0, time.Local)
+			if t.Local().Hour() != h || t.Local().Minute() != mi {
+				continue // skipped by the change: time.Date moved it to an hour that has its own mark
+			}
+			at := []time.Time{t}
+			if e := t.Add(-time.Hour); sameClock(e, t) {
+				at = []time.Time{e, t}
+			} else if l := t.Add(time.Hour); sameClock(l, t) {
+				at = []time.Time{t, l}
+			}
+			if r.Step > time.Hour {
+				at = at[:1]
+			}
+			for _, x := range at {
+				add(x, k == 0)
+			}
 		}
 	}
 	return out
