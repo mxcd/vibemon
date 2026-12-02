@@ -162,6 +162,30 @@ try {
   check(true, "the finished request leaves its mascot awake, not working");
   await page.waitForSelector("#sessions-detail[open] tr:has(.mono:text('3f2a9c1d')) .status.ok", { timeout: 5000 });
   check(true, "the detail stays open through the push and shows the status");
+  const lowContrast = await page.evaluate(() => {
+    const lum = (c: string) => {
+      const [r, g, b] = c.match(/[\d.]+/g)!.slice(0, 3).map((v) => {
+        const x = Number(v) / 255;
+        return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const bgOf = (el: Element | null): string => {
+      for (; el; el = el.parentElement) {
+        const b = getComputedStyle(el).backgroundColor;
+        if (b !== "transparent" && !/rgba\(.*,\s*0\)$/.test(b)) return b;
+      }
+      return "rgb(255, 255, 255)";
+    };
+    const out: string[] = [];
+    for (const el of document.querySelectorAll(".sessions .flight, .sessions .status, td.email .tag, .badge, .crew .count")) {
+      const [a, b] = [lum(getComputedStyle(el).color), lum(bgOf(el))];
+      const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+      if (ratio < 4.5) out.push(`${el.className} ${ratio.toFixed(2)}`);
+    }
+    return out;
+  });
+  check(lowContrast.length === 0, `small status text is at least 4.5:1 on its background${lowContrast.length ? ": " + lowContrast.join(", ") : ""}`);
 
   // 4. The value under the pointer.
   const svg = (await page.$("#charts .chart svg"))!;
@@ -187,6 +211,27 @@ try {
   const sameNode = await cdEl.evaluate((t: any) => t.__e2e === "kept" && t.isConnected);
   check(sameNode && cdBefore !== cdAfter && /^(\d+m|\d+h\d\dm|\d+d\d\dh|now)$/.test(cdAfter ?? ""), `a countdown ticks in the page without a push (${cdBefore} to ${cdAfter})`);
   await clocked.close();
+
+  // 5b. The stream down: the live region says "offline" once, the countdown to the next try ticks
+  // beside it, outside the region.
+  const cut = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  await cut.clock.install({ time: Date.now() });
+  await cut.route("**/events", (r: any) => r.abort());
+  await cut.goto(base);
+  for (const ms of [0, 1000, 2000, 4000]) {
+    await cut.clock.fastForward(ms);
+    await cut.waitForTimeout(150);
+  }
+  await cut.waitForSelector("#conn[data-state=offline]", { timeout: 5000 });
+  const said = await cut.$eval("#conn", (c: Element) => c.textContent);
+  const wait1 = await cut.$eval("#conn-retry", (c: Element) => c.textContent);
+  await cut.clock.fastForward(1000);
+  const wait2 = await cut.$eval("#conn-retry", (c: Element) => c.textContent);
+  const saidLater = await cut.$eval("#conn", (c: Element) => c.textContent);
+  const inRegion = await cut.$eval("#conn-retry", (c: Element) => c.closest("[aria-live]") !== null);
+  check(said === "offline" && saidLater === said && wait1 !== wait2 && /^retry in \d+ s$/.test(wait2 ?? "") && !inRegion,
+    `offline is said once, the retry countdown (${wait1}, ${wait2}) ticks outside the live region`);
+  await cut.close();
   check(errors.length === 0, `no script errors${errors.length ? ": " + errors.join("; ") : ""}`);
 
   // 6. A phone: nothing wider than the screen but the tables, which scroll inside their cards.

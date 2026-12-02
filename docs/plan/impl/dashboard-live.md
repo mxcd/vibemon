@@ -213,6 +213,14 @@ on Escape and an outside click. Empty and error states: no history in the range,
 needs a login, no session in the last hour, the stream down. Countdowns tick every second in the
 browser; a chart shows the value and time under the pointer (touch: tap or drag).
 
+Fix round 1, readability and accessibility: small text in a severity colour uses its own darker
+token in light mode (`--ok-text`, `--warning-text`, `--critical-text`), so the "in flight" chip, the
+status codes, the "active" tag, the badges and the notice are at least 4.5:1 (the green was 3.45:1;
+the browser test measures it); bars and lines keep the base tokens. The connection state is the
+only live region and changes only with the state; the countdown to the next try sits beside it,
+outside. An empty session detail says what it would show: no session pinned to an account and none
+passing the proxy (it said "last day", the book holds 30 days and the detail lists the last hour).
+
 Dates and times go through one helper each side: `localTime` with the German layouts in `web.go`,
 `fmtTime` in the page (`HH:mm` today, `dd.MM.yyyy HH:mm` otherwise).
 

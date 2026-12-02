@@ -19,6 +19,11 @@
     --critical: #dc2626;
     --active: #eef6ff;
     --focus: #2563eb;
+    /* Text in a severity colour: the base tokens are for bars and lines, and too light for small
+       text on white (the green is 3.45:1); these keep every text at 4.5:1 or more. */
+    --ok-text: #137a45;
+    --warning-text: #a35207;
+    --critical-text: #b91c1c;
     --mascot: #d97757;
     --mascot-ink: #2a1611;
     --shadow: 0 1px 2px rgba(0,0,0,.05);
@@ -36,6 +41,9 @@
       --critical: #f87171;
       --active: #1b2633;
       --focus: #60a5fa;
+      --ok-text: var(--ok);
+      --warning-text: var(--warning);
+      --critical-text: var(--critical);
       --mascot: #e8906f;
       --mascot-ink: #1a0f0b;
       --shadow: none;
@@ -63,8 +71,10 @@
   .conn i { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
   .conn[data-state=live] i { background: var(--ok); }
   .conn[data-state=reconnecting] i { background: var(--warning); }
-  .conn[data-state=offline] { color: var(--critical); }
+  .conn[data-state=offline] { color: var(--critical-text); }
   .conn[data-state=offline] i { background: var(--critical); }
+  .conn-line { display: inline-flex; align-items: center; gap: 6px; }
+  .conn-retry { font-size: 13px; color: var(--muted); }
 
   button, header summary {
     background: var(--surface); border: 1px solid var(--border); color: var(--text);
@@ -88,7 +98,7 @@
   .menu label:hover { background: var(--bg); }
   .menu input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--ok); }
 
-  .notice { color: var(--warning); font-weight: 500; margin-bottom: 16px; }
+  .notice { color: var(--warning-text); font-weight: 500; margin-bottom: 16px; }
 
   section + section { margin-top: 32px; }
   .head { display: flex; align-items: center; justify-content: space-between; gap: 8px 16px; flex-wrap: wrap; margin-bottom: 12px; }
@@ -120,7 +130,7 @@
   td.email { background: var(--surface); }
   tr.active td.email { background: var(--active); }
   td.email .rank { color: var(--muted); font-weight: 400; margin-right: 8px; }
-  td.email .tag { display: inline-block; margin-left: 8px; font-size: 12px; line-height: 1.4; font-weight: 600; color: var(--ok); border: 1px solid currentColor; border-radius: 999px; padding: 1px 8px; vertical-align: 1px; }
+  td.email .tag { display: inline-block; margin-left: 8px; font-size: 12px; line-height: 1.4; font-weight: 600; color: var(--ok-text); border: 1px solid currentColor; border-radius: 999px; padding: 1px 8px; vertical-align: 1px; }
 
   /* the crew: one mascot per session on the account */
   .crew { display: flex; align-items: center; gap: 8px; margin-top: 6px; min-height: 24px; font-size: 12px; font-weight: 500; color: var(--muted); text-decoration: none; }
@@ -147,10 +157,10 @@
   .bar { display: block; position: relative; height: 6px; margin-top: 6px; background: var(--track); border-radius: 3px; overflow: hidden; }
   .bar i { display: block; height: 100%; background: var(--ok); border-radius: 3px; }
   .bar b.keep { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--text); opacity: .6; }
-  .warning .pct { color: var(--warning); } .warning .bar i { background: var(--warning); }
-  .critical .pct { color: var(--critical); } .critical .bar i { background: var(--critical); }
+  .warning .pct { color: var(--warning-text); } .warning .bar i { background: var(--warning); }
+  .critical .pct { color: var(--critical-text); } .critical .bar i { background: var(--critical); }
   .model { display: flex; flex-direction: column; gap: 2px; }
-  .badge { display: inline-block; font-size: 12px; font-weight: 600; color: var(--warning); border: 1px solid currentColor; border-radius: 999px; padding: 1px 8px; }
+  .badge { display: inline-block; font-size: 12px; font-weight: 600; color: var(--warning-text); border: 1px solid currentColor; border-radius: 999px; padding: 1px 8px; }
   .empty { padding: 32px 16px; color: var(--muted); text-align: center; }
 
   /* sessions */
@@ -160,11 +170,11 @@
   .sessions .state { display: inline-flex; align-items: center; gap: 8px; }
   .sessions .state i { width: 7px; height: 7px; border-radius: 50%; background: var(--border); flex: none; }
   .sessions .flying i { background: var(--ok); animation: pulse 1.2s ease-in-out infinite; }
-  .sessions .flight { font-size: 12px; line-height: 1.4; font-weight: 600; color: var(--ok); border: 1px solid currentColor; border-radius: 999px; padding: 1px 8px; }
+  .sessions .flight { font-size: 12px; line-height: 1.4; font-weight: 600; color: var(--ok-text); border: 1px solid currentColor; border-radius: 999px; padding: 1px 8px; }
   .sessions tr.idle td:first-child { color: var(--muted); }
   @keyframes pulse { 50% { opacity: .25; } }
   .sessions .status { font-weight: 600; }
-  .ok { color: var(--ok); } .status.warning { color: var(--warning); } .status.critical { color: var(--critical); }
+  .ok { color: var(--ok-text); } .status.warning { color: var(--warning-text); } .status.critical { color: var(--critical-text); }
   .sessions time[data-ago] { display: inline-block; min-width: 9ch; }
 
   /* charts */
@@ -185,8 +195,8 @@
   .chart .top b { font-weight: 600; }
   .chart .top .pace { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .chart .pct { font-size: 20px; font-weight: 650; margin-left: auto; }
-  .warning .top .pct { color: var(--warning); }
-  .critical .top .pct { color: var(--critical); }
+  .warning .top .pct { color: var(--warning-text); }
+  .critical .top .pct { color: var(--critical-text); }
   .chart svg { width: 100%; height: auto; display: block; overflow: visible; touch-action: pan-y; }
   svg .grid { stroke: var(--border); stroke-width: 1; }
   svg .warn { stroke: var(--warning); stroke-width: 1; stroke-dasharray: 4 4; opacity: .5; }
@@ -232,7 +242,7 @@
   <header>
     <h1>vibemon</h1>
     {{template "stamp" .}}
-    <span id="conn" class="conn" data-state="connecting" role="status" aria-live="polite"><i></i><span class="label">connecting</span></span>
+    <span class="conn-line"><span id="conn" class="conn" data-state="connecting" role="status" aria-live="polite"><i></i><span class="label">connecting</span></span><span id="conn-retry" class="conn-retry"></span></span>
     <div class="tools">
       <button hx-post="/refresh" hx-swap="none" hx-disabled-elt="this" title="poll every account now">Refresh</button>
       {{template "menus" .}}
@@ -269,7 +279,11 @@
 
     const conn = document.getElementById('conn');
     let live = false, delay = 1000, retryAt = 0;
+    // The live region says only a change of state; the countdown to the next try sits outside it, so
+    // a screen reader is not told every second.
+    const retry = document.getElementById('conn-retry');
     function setConn(state, text) {
+      if (conn.dataset.state === state) return;
       conn.dataset.state = state;
       conn.querySelector('.label').textContent = text;
     }
@@ -282,9 +296,8 @@
         const t = agoText(+el.dataset.ago);
         if (el.textContent !== t) el.textContent = t;
       }
-      if (!live && conn.dataset.state === 'offline') {
-        setConn('offline', 'offline, retry in ' + Math.max(0, Math.ceil((retryAt - Date.now()) / 1000)) + ' s');
-      }
+      const wait = !live && conn.dataset.state === 'offline' ? 'retry in ' + Math.max(0, Math.ceil((retryAt - Date.now()) / 1000)) + ' s' : '';
+      if (retry.textContent !== wait) retry.textContent = wait;
     }
     setInterval(tick, 1000);
 
@@ -541,7 +554,7 @@
   <tr><td><span class="state{{if .InFlight}} flying{{end}}"><i></i>{{if .Email}}{{.Email}}{{else}}<span class="dim">none picked yet</span>{{end}}{{if .InFlight}}<span class="flight">{{.InFlight}} in flight</span>{{end}}</span></td><td class="dim">-</td><td class="dim">-</td></tr>{{end}}
   </tbody>
 </table>
-</div>{{else}}<div class="card"><div class="empty">{{if .Sessions.FromFile}}No session in sessions.json was seen in the last day.{{else}}No session on the auth proxy in the last day.{{end}}</div></div>{{end}}
+</div>{{else}}<div class="card"><div class="empty">{{if .Sessions.FromFile}}sessions.json holds no session.{{else}}No session is pinned to an account on the auth proxy yet, and none is passing it.{{end}}</div></div>{{end}}
 </details>
 </section>{{end}}
 
