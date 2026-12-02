@@ -262,6 +262,8 @@ type server struct {
 	dirty       bool                       // runs.json is behind
 	rankings    map[string]rankView        // by harness
 	benchedHere map[string]time.Time       // by vault key: benched by this process
+	// refreshBackoff: accounts whose last refresh failed (not rejected), asked again after it.
+	refreshBackoff backoffs
 }
 
 type runTokenKey struct{}
@@ -270,6 +272,7 @@ func newServer(cfg *serverConfig) *server {
 	s := &server{cfg: cfg, metrics: newMetrics(), now: time.Now, upstream: defaultUpstream, next: http.DefaultTransport,
 		runs: map[string]*run{}, ended: map[string]map[string]bool{}, rankings: map[string]rankView{}, benchedHere: map[string]time.Time{}}
 	s.backend = s.proxyHandler()
+	refreshMetrics.Store(s.metrics)
 	return s
 }
 
@@ -436,15 +439,23 @@ func (s *server) opsHandler() http.Handler {
 
 // run serves both listeners until ctx ends, then drains: the public listener stops accepting and
 // requests in flight (streams of minutes) get drainSeconds to finish before they are cut.
-func (s *server) run(ctx context.Context, public, ops net.Listener) error {
+// heldAtExit keeps the locks serve ends with reachable until the process is gone: an unreferenced
+// *os.File would be closed by its finalizer, and its flock with it.
+var heldAtExit []func()
+
+// run serves until ctx ends (the first SIGTERM), then drains until the streams finish, drainSeconds
+// pass or cut ends (a second signal), and ends in the same order either way: the poll and vault.lock
+// taken and kept, runs.json written.
+func (s *server) run(ctx, cut context.Context, public, ops net.Listener) error {
 	// No read or write timeout: answers stream for minutes.
 	pub := &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
 	opsSrv := &http.Server{Handler: s.opsHandler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
 	errs := make(chan error, 2)
 	go func() { errs <- pub.Serve(public) }()
 	go func() { errs <- opsSrv.Serve(ops) }()
-	saved := make(chan struct{})
+	saved, saverDone := make(chan struct{}), make(chan struct{})
 	go func() { // runs.json at most once a second
+		defer close(saverDone)
 		tick := time.NewTicker(time.Second)
 		defer tick.Stop()
 		for {
@@ -468,20 +479,23 @@ func (s *server) run(ctx context.Context, public, ops net.Listener) error {
 	}
 	wait := time.Duration(s.cfg.DrainSeconds) * time.Second
 	log.Printf("vibemon serve: draining for up to %s (until %s); a second signal ends it at once", wait, time.Now().Add(wait).Format(time.TimeOnly))
-	drain, cancel := context.WithTimeout(context.Background(), wait)
+	drain, cancel := context.WithTimeout(cut, wait)
 	defer cancel()
 	if pub.Shutdown(drain) != nil {
 		pub.Close()
 	}
 	opsSrv.Close()
 	close(saved)
+	<-saverDone // a write in progress finishes before the last one, or it could clear dirty and lose it
 	// The process ends holding the poll and the vault: a refresh in flight on the request path has
 	// finished and saved, and nothing starts another before the exit.
 	if s.mon != nil {
 		s.mon.mu.Lock()
 	}
-	if _, lerr := vaultLock(true); lerr != nil {
+	if unlock, lerr := vaultLock(true); lerr != nil {
 		log.Printf("vibemon serve: vault.lock at exit: %v", lerr)
+	} else {
+		heldAtExit = append(heldAtExit, unlock)
 	}
 	if serr := s.saveRuns(); serr != nil {
 		log.Printf("vibemon serve: %s not written: %v", runsPath(), serr)
@@ -551,10 +565,22 @@ func cmdServe(args []string) error {
 		go s.mon.serveWeb()
 	}
 	log.Printf("vibemon serve %s: public listener %s, ops %s, %d endpoint(s)", version, public.Addr(), ops.Addr(), len(cfg.Endpoints))
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	// The first signal drains, a second cuts the drain short; both end in the same exit order, so a
+	// refresh in flight still stores its token.
+	sigs := make(chan os.Signal, 2)
+	signal.Notify(sigs, syscall.SIGTERM, os.Interrupt)
+	ctx, stop := context.WithCancel(context.Background())
+	cut, cutNow := context.WithCancel(context.Background())
 	defer stop()
-	go func() { <-ctx.Done(); stop() }() // a second signal takes the default action: the drain ends at once
-	err = s.run(ctx, public, ops)
+	defer cutNow()
+	go func() {
+		<-sigs
+		stop()
+		<-sigs
+		log.Printf("vibemon serve: second signal, cutting the drain")
+		cutNow()
+	}()
+	err = s.run(ctx, cut, public, ops)
 	log.Printf("vibemon serve: stopped")
 	return err
 }

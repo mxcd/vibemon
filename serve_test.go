@@ -12,7 +12,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -77,9 +79,12 @@ func testServe(t *testing.T) (*server, *int) {
 	s := newServer(cfg)
 	s.now = func() time.Time { return serveNow }
 	reached := 0
+	var mu sync.Mutex // concurrent requests in some tests; the count is read once they are done
 	noAccount := s.backend
 	s.backend = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		reached++
+		mu.Unlock()
 		noAccount.ServeHTTP(w, r)
 	})
 	return s, &reached
@@ -426,7 +431,7 @@ func TestServeDrainsOnShutdown(t *testing.T) {
 	ops, _ := net.Listen("tcp", "127.0.0.1:0")
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- s.run(ctx, public, ops) }()
+	go func() { done <- s.run(ctx, context.Background(), public, ops) }()
 
 	body := make(chan string, 1)
 	go func() {
@@ -474,6 +479,8 @@ func TestServeDrainsOnShutdown(t *testing.T) {
 	if err != nil || !strings.Contains(string(raw), testWorker) {
 		t.Errorf("runs.json after the drain: %s %v", raw, err)
 	}
+	runtime.GC() // the lock's *os.File must stay reachable: a finalizer would release the flock
+	runtime.GC()
 	if _, err := vaultLock(false); err != errVaultBusy {
 		t.Errorf("serve must exit holding vault.lock: %v", err)
 	}
@@ -555,5 +562,44 @@ func TestServeLogsCarryNoSecret(t *testing.T) {
 		if strings.Contains(logs.String(), secret) {
 			t.Errorf("the log carries %q", secret)
 		}
+	}
+}
+
+// A second signal cuts the drain: streams are closed, and the exit order still runs.
+func TestServeSecondSignalCutsTheDrain(t *testing.T) {
+	s, _ := testServe(t)
+	s.mon = newServerMonitor()
+	entered := make(chan struct{})
+	s.backend = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		http.NewResponseController(w).Flush()
+		close(entered)
+		<-r.Context().Done() // a stream that would run for minutes
+	})
+	public, _ := net.Listen("tcp", "127.0.0.1:0")
+	ops, _ := net.Listen("tcp", "127.0.0.1:0")
+	ctx, first := context.WithCancel(context.Background())
+	cut, second := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.run(ctx, cut, public, ops) }()
+	go func() {
+		req, _ := http.NewRequest("POST", "http://"+public.Addr().String()+"/v1/messages", strings.NewReader("{}"))
+		req.Header.Set("Authorization", "Bearer "+claudeToken())
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+	}()
+	<-entered
+	first()
+	second()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(runsPath()); err != nil || !strings.Contains(string(raw), testWorker) {
+		t.Errorf("runs.json after a cut drain: %s %v", raw, err)
+	}
+	if _, err := vaultLock(false); err != errVaultBusy {
+		t.Errorf("serve must exit holding vault.lock after a cut drain too: %v", err)
 	}
 }

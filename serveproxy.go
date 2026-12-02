@@ -103,16 +103,18 @@ func (s *server) credentials(kind string, a *Account, stale string) (credential,
 		if stale != "" {
 			sent = stale
 		}
-		fresh, err := freshOAuth(a.UUID, sent, stale != "")
-		s.countRefresh(kind, sent, fresh.AccessToken, err)
-		if err != nil {
-			// A refresh that failed for any other reason than a rejected grant says nothing about the
-			// login: a token that has not expired goes out as it is (rule 4).
-			if !errors.Is(err, errNeedsReauth) && stale == "" && !o.expired() {
+		usable := stale == "" && !o.expired() // may go out as it is
+		if until, w := s.backingOff(a.UUID); w {
+			if usable {
 				return credential{bearer: o.AccessToken, kind: "login"}, nil
 			}
-			return credential{kind: "login"}, err
+			return credential{kind: "login"}, &refreshWaitError{a.Email, until}
 		}
+		fresh, err := freshOAuth(a.UUID, sent, stale != "")
+		if err != nil {
+			return credential{bearer: o.AccessToken, kind: "login"}, s.refreshFailed(a, err, usable)
+		}
+		s.refreshDone(a.UUID)
 		s.dropRankings() // the cached vault holds the old token
 		return credential{bearer: fresh.AccessToken, kind: "login"}, nil
 	}
@@ -123,8 +125,20 @@ func (s *server) credentials(kind string, a *Account, stale string) (credential,
 		if stale != "" {
 			sent = stale
 		}
-		auth, err = refreshCodexAuth(home, sent, s.now())
-		s.countRefresh(kind, sent, auth.Tokens.AccessToken, err)
+		usable := stale == "" && !codexTokenStale(sent, s.now().Add(-codexRefreshWindow)) // not expired yet
+		current := credential{bearer: auth.Tokens.AccessToken, accountID: auth.Tokens.AccountID, kind: "login"}
+		if until, w := s.backingOff(a.UUID); w {
+			if usable {
+				return current, nil
+			}
+			return credential{kind: "login"}, &refreshWaitError{a.Email, until}
+		}
+		next, rerr := refreshCodexAuth(home, sent, s.now())
+		if rerr != nil {
+			return current, s.refreshFailed(a, rerr, usable)
+		}
+		s.refreshDone(a.UUID)
+		auth = next
 	}
 	if err != nil {
 		return credential{kind: "login"}, err
@@ -132,17 +146,47 @@ func (s *server) credentials(kind string, a *Account, stale string) (credential,
 	return credential{bearer: auth.Tokens.AccessToken, accountID: auth.Tokens.AccountID, kind: "login"}, nil
 }
 
-func (s *server) countRefresh(kind, sent, got string, err error) {
-	outcome := "ok"
-	switch {
-	case errors.Is(err, errNeedsReauth):
-		outcome = "rejected"
-	case err != nil:
-		outcome = "failed"
-	case got == sent:
-		return // nothing was refreshed: another holder of the lock had, or nothing needed it
+// refreshWaitError: the account's last refresh failed for another reason than a rejected grant, and
+// its token has expired: the account sits out until the backoff ends.
+type refreshWaitError struct {
+	email string
+	until time.Time
+}
+
+func (e *refreshWaitError) Error() string {
+	return e.email + ": refresh failed, next try " + e.until.UTC().Format("15:04:05 UTC")
+}
+
+// backingOff reports whether the account's refresh is backing off after a failure, and until when: a
+// failing token endpoint is asked once per backoff, not by every request of every run (rules 4, 6).
+func (s *server) backingOff(key string) (time.Time, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, w := s.refreshBackoff.waiting(key, s.now())
+	return st.until, w
+}
+
+// refreshFailed records a failed refresh. A rejected grant is the caller's (a dead login); any other
+// failure backs the account off, and its token still goes out while it has not expired (usable:
+// the error is then nil).
+func (s *server) refreshFailed(a *Account, err error, usable bool) error {
+	if errors.Is(err, errNeedsReauth) {
+		return err
 	}
-	s.metrics.inc("vibemon_refresh_total", "harness", kind, "outcome", outcome)
+	s.mu.Lock()
+	wait := s.refreshBackoff.penalise(a.UUID, err, s.now())
+	s.mu.Unlock()
+	log.Printf("vibemon serve: refresh of %s failed, next try in %s: %v", a.Email, wait.Round(time.Second), err)
+	if usable {
+		return nil
+	}
+	return &refreshWaitError{email: a.Email, until: s.now().Add(wait)}
+}
+
+func (s *server) refreshDone(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.refreshBackoff, key)
 }
 
 // attempt is one try of req as a: its URL, Host and headers per the table of 8.3. The run token
@@ -219,13 +263,23 @@ func (s *server) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	var resp *http.Response
 	note, stale, forced := "", "", false
-	// moveOn benches a and picks the run's next account; false when there is none, or the body
-	// cannot go out a second time.
+	// moveOn benches a and picks the run's next account; false when there is none. A why of "" keeps
+	// the bench in this process (a refresh backing off) and counts no move.
 	moveOn := func(until time.Time, reason, why string) bool {
-		s.bench(a, until, reason)
-		s.metrics.inc("vibemon_account_moves_total", "harness", kind, "reason", why)
+		if why == "" {
+			s.mu.Lock()
+			if until.After(s.benchedHere[a.UUID]) {
+				s.benchedHere[a.UUID] = until
+			}
+			s.mu.Unlock()
+			s.dropRankings()
+		} else {
+			s.bench(a, until, reason)
+			s.metrics.inc("vibemon_account_moves_total", "harness", kind, "reason", why)
+		}
 		note += fmt.Sprintf("; %s: %s", a.Email, reason)
-		refused[a.UUID], stale = true, ""
+		// The next account gets its own refresh on a 401: forced is per account.
+		refused[a.UUID], stale, forced = true, "", false
 		next, err := s.pick(tok.Worker, kind, refused)
 		if err != nil {
 			note += "; " + err.Error()
@@ -234,25 +288,35 @@ func (s *server) RoundTrip(req *http.Request) (*http.Response, error) {
 		a = next
 		return true
 	}
+attempts:
 	for {
 		if resp != nil && !replay {
 			note += "; body too large to send again"
 			break
 		}
 		c, err := s.credentials(kind, a, stale)
-		if errors.Is(err, errNeedsReauth) {
+		var backingOff *refreshWaitError
+		switch {
+		case err == nil:
+		case errors.Is(err, errNeedsReauth):
 			if !moveOn(s.now().Add(24*time.Hour), deadReason(kind, a, c), "login") {
 				if resp == nil {
 					return nil, &noAccountError{}
 				}
-				break
+				break attempts
 			}
 			continue
-		}
-		if err != nil {
-			if resp != nil {
-				break
+		case errors.As(err, &backingOff):
+			if !moveOn(backingOff.until, "refresh failing", "") {
+				if resp == nil {
+					return nil, &noAccountError{until: backingOff.until}
+				}
+				break attempts
 			}
+			continue
+		case resp != nil:
+			break attempts
+		default:
 			return nil, err
 		}
 		next, err := s.attempt(req, body, replay, kind, a, c)

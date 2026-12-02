@@ -15,6 +15,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
@@ -865,6 +866,7 @@ func refreshParked(v Vault, a *Account) error {
 // (refreshForSession); never for the active account (rule 3).
 func refreshLogin(v Vault, a *Account) error {
 	refreshed, err := refreshToken(a.OAuth.RefreshToken)
+	observeRefresh(kindClaude, err)
 	if err != nil {
 		// Only a rejected grant flips this on, and it is stored at once, so a switch that passes
 		// the account over does not ask the token endpoint again on every poll. A throttle or a
@@ -882,6 +884,25 @@ func refreshLogin(v Vault, a *Account) error {
 	a.OAuth = refreshed
 	a.NeedsReauth = false
 	return saveVault(v)
+}
+
+// refreshMetrics, set by vibemon serve, counts every call at a token endpoint, whoever made it (the
+// request path or the poll): vibemon_refresh_total.
+var refreshMetrics atomic.Pointer[metrics]
+
+func observeRefresh(harness string, err error) {
+	m := refreshMetrics.Load()
+	if m == nil {
+		return
+	}
+	outcome := "ok"
+	switch {
+	case errors.Is(err, errNeedsReauth):
+		outcome = "rejected"
+	case err != nil:
+		outcome = "failed"
+	}
+	m.inc("vibemon_refresh_total", "harness", harness, "outcome", outcome)
 }
 
 var errNoClaudeAccount = errors.New("no other Claude account is usable")

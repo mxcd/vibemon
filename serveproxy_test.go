@@ -519,3 +519,97 @@ func TestServeChunkedBodyTooLarge(t *testing.T) {
 		t.Fatalf("%d %s, %d requests", w.Code, w.Body, len(stub.requests()))
 	}
 }
+
+// The one refresh after a 401 is per account: a run that moves off a dead login gets it again for
+// the next login, whose 401 a refresh cures.
+func TestServe401RefreshIsPerAccount(t *testing.T) {
+	reject := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(401) }
+	answers := map[string]http.HandlerFunc{"tok-a@x.io": reject, "FRESH1": reject, "tok-b@x.io": reject}
+	s, _ := proxyServe(t, claudeLogins("a@x.io", "b@x.io", "c@x.io"), ordered(nil, "a@x.io", "b@x.io", "c@x.io"), answers)
+	calls := claudeTokenEndpoint(t)
+	if w := send(s, kindClaude, 1); w.Code != 200 || s.runs[workerID(1)].Account != "u-b@x.io" || *calls != 2 {
+		t.Fatalf("%d on %s, %d refreshes", w.Code, s.runs[workerID(1)].Account, *calls)
+	}
+	st := readFleet()
+	if _, ok := st.benched("u-b@x.io"); ok {
+		t.Error("b's 401 was cured by its refresh and must not be benched")
+	}
+	if _, ok := st.benched("u-a@x.io"); !ok {
+		t.Error("a stayed dead after its refresh and must be benched")
+	}
+}
+
+// failingTokenEndpoint answers every refresh with a 503 and counts the calls.
+func failingTokenEndpoint(t *testing.T) *int {
+	t.Helper()
+	calls := 0
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srv.Close)
+	old := tokenURL
+	tokenURL = srv.URL
+	t.Cleanup(func() { tokenURL = old })
+	return &calls
+}
+
+// A token endpoint that fails (not a rejected grant) is asked once per backoff: an expired login sits
+// out meanwhile, one near its expiry goes out as it is.
+func TestServeRefreshBacksOffAfterAFailure(t *testing.T) {
+	v := claudeLogins("a@x.io", "b@x.io")
+	v["u-a@x.io"].OAuth.ExpiresAt = time.Now().Add(-time.Minute).UnixMilli()
+	s, stub := proxyServe(t, v, ordered(nil, "a@x.io", "b@x.io"), nil)
+	calls := failingTokenEndpoint(t)
+	for n := 1; n <= 3; n++ {
+		if w := send(s, kindClaude, n); w.Code != 200 {
+			t.Fatalf("run %d: %d", n, w.Code)
+		}
+	}
+	if *calls != 1 || credOf(stub.requests()[0]) != "tok-b@x.io" || s.metrics.get("vibemon_refresh_total", "harness", "claude", "outcome", "failed") != 1 {
+		t.Fatalf("%d refresh calls, first sent %s", *calls, credOf(stub.requests()[0]))
+	}
+	st := readFleet()
+	if _, ok := st.benched("u-a@x.io"); ok {
+		t.Error("a failing token endpoint says nothing about the login: no bench in fleet.json")
+	}
+
+	// Near its expiry, not expired: it goes out as it is, and is not refreshed again in the backoff.
+	v = claudeLogins("a@x.io")
+	v["u-a@x.io"].OAuth.ExpiresAt = time.Now().Add(time.Minute).UnixMilli()
+	s, stub = proxyServe(t, v, prefs{}, nil)
+	calls = failingTokenEndpoint(t)
+	send(s, kindClaude, 1)
+	send(s, kindClaude, 2)
+	if *calls != 1 || len(stub.requests()) != 2 || credOf(stub.requests()[1]) != "tok-a@x.io" {
+		t.Fatalf("%d refresh calls, %d requests", *calls, len(stub.requests()))
+	}
+}
+
+// vibemon_refresh_total counts calls at the token endpoint, the poll's too, not tokens handed out.
+func TestRefreshCounterCountsRefreshes(t *testing.T) {
+	v := claudeLogins("a@x.io")
+	v["u-a@x.io"].OAuth.ExpiresAt = time.Now().Add(-time.Minute).UnixMilli()
+	s, _ := proxyServe(t, v, prefs{}, nil)
+	claudeTokenEndpoint(t)
+	var wg sync.WaitGroup
+	for n := 1; n <= 8; n++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); send(s, kindClaude, n) }()
+	}
+	wg.Wait()
+	if got := s.metrics.get("vibemon_refresh_total", "harness", "claude", "outcome", "ok"); got != 1 {
+		t.Fatalf("a burst on one expired login is one refresh, counted %v", got)
+	}
+	// The poll's refresh of a parked login counts too.
+	saved, _ := loadVault()
+	saved["u-a@x.io"].OAuth.ExpiresAt = time.Now().Add(time.Minute).UnixMilli()
+	saveVault(saved)
+	newServerMonitor().pollOnce(true)
+	if got := s.metrics.get("vibemon_refresh_total", "harness", "claude", "outcome", "ok"); got != 2 {
+		t.Fatalf("the poll's refresh must count: %v", got)
+	}
+}
