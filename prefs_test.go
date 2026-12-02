@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -109,5 +110,52 @@ func TestCmdReserve(t *testing.T) {
 	}
 	if out, err := run("a@x.io", "0"); err != nil || !strings.Contains(out, "keeps nothing") || loadPrefs().reserve("a") != 0 {
 		t.Errorf("remove: %q %v", out, err)
+	}
+}
+
+// The settings window sends every reserve at once: they replace the stored ones, an account that is
+// not in the vault is dropped, and an out-of-range value is refused with nothing changed.
+func TestSetReserves(t *testing.T) {
+	v := testVault()
+	p := prefs{Reserve: map[string]float64{"a": 20, "b": 10}}
+	if err := p.setReserves(v, map[string]float64{"a": 30, "gone": 15, "codex:x@x.io": 0}); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Reserve) != 1 || p.reserve("a") != 30 {
+		t.Errorf("reserves = %v, want only a at 30", p.Reserve)
+	}
+	if err := p.setReserves(v, map[string]float64{"b": 95}); err == nil {
+		t.Error("95 must be refused")
+	}
+}
+
+// pick shows each account's pace, rounded to two decimals in --json.
+func TestPickShowsThePace(t *testing.T) {
+	sandbox(t)
+	if err := saveVault(testVault()); err != nil {
+		t.Fatal(err)
+	}
+	reset := time.Now().Add(42 * time.Hour) // a quarter of the week left
+	cacheUsage(map[string]Usage{"b": weekly(50, &reset)})
+	var err error
+	out := captureStdout(t, func() { err = cmdPick([]string{"--kind", "claude", "--json"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Runnable []struct {
+			Email string  `json:"email"`
+			Pace  float64 `json:"pace"`
+		} `json:"runnable"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if len(got.Runnable) == 0 || got.Runnable[0].Email != "b@x.io" || got.Runnable[0].Pace != 1.78 {
+		t.Errorf("b, 40 of its 90 left with a quarter of the week to go, must lead at pace 1.78: %s", out)
+	}
+	out = captureStdout(t, func() { err = cmdPick([]string{"--kind", "claude"}) })
+	if err != nil || !strings.Contains(out, "> claude  b@x.io                             pace  1.78") {
+		t.Errorf("text: %q %v", out, err)
 	}
 }

@@ -58,7 +58,7 @@ func (p prefs) reserve(key string) float64 {
 }
 
 // setReserve keeps pct of the account under key back from the pool; 0 removes the entry. Entries of
-// accounts that have left the vault go with it.
+// accounts that are not in the vault go.
 func (p *prefs) setReserve(v Vault, key string, pct float64) error {
 	if !(pct >= 0 && pct <= maxReserve) {
 		return fmt.Errorf("a reserve is 0 to %d percent, not %g", maxReserve, pct)
@@ -69,10 +69,21 @@ func (p *prefs) setReserve(v Vault, key string, pct float64) error {
 			next[k] = r
 		}
 	}
-	if pct > 0 {
+	if _, ok := v[key]; ok && pct > 0 {
 		next[key] = pct
 	}
 	p.Reserve = next
+	return nil
+}
+
+// setReserves replaces every reserve with in, each checked as setReserve checks it.
+func (p *prefs) setReserves(v Vault, in map[string]float64) error {
+	p.Reserve = nil
+	for key, pct := range in {
+		if err := p.setReserve(v, key, pct); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

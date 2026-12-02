@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -100,7 +101,8 @@ func usageText() {
                            for others (the phone, coworkers); exec, the proxies and auto-switch
                            never use it past 100 minus that. 0 removes it
   vibemon pick [--kind claude|codex|all] [--workdir d] [--model m] [--json]
-                           show which account exec would use there, and why the others are skipped
+                           show which account exec would use there, and why the others are skipped;
+                           pace: how far behind its schedule an account is (1 on it, above behind)
   vibemon exec [flags] [--] [claude args...]
                            run claude under the project's first available account; with -p,
                            resume under the next account when a limit hits (vibemon exec --help)
@@ -536,15 +538,20 @@ func cmdPick(args []string) error {
 			Kind   string    `json:"kind"`
 			Email  string    `json:"email"`
 			Usage  *Usage    `json:"usage,omitempty"`
+			Pace   float64   `json:"pace"`
 			Reason string    `json:"reason,omitempty"`
 			Until  time.Time `json:"until,omitempty"`
 		}
+		rowOf := func(c candidate) row {
+			return row{Kind: c.Account.kind(), Email: c.Account.Email, Usage: c.Usage, Pace: math.Round(c.Pace*100) / 100,
+				Reason: c.Reason, Until: c.Until}
+		}
 		out := map[string]any{"runnable": []row{}, "skipped": []row{}}
 		for _, c := range runnable {
-			out["runnable"] = append(out["runnable"].([]row), row{Kind: c.Account.kind(), Email: c.Account.Email, Usage: c.Usage})
+			out["runnable"] = append(out["runnable"].([]row), rowOf(c))
 		}
 		for _, c := range skipped {
-			out["skipped"] = append(out["skipped"].([]row), row{Kind: c.Account.kind(), Email: c.Account.Email, Usage: c.Usage, Reason: c.Reason, Until: c.Until})
+			out["skipped"] = append(out["skipped"].([]row), rowOf(c))
 		}
 		if project != nil {
 			out["project"] = project.Path
@@ -561,7 +568,7 @@ func cmdPick(args []string) error {
 		if !firstOf[c.Account.kind()] {
 			marker, firstOf[c.Account.kind()] = ">", true
 		}
-		fmt.Printf("%s %-7s %-34s %s\n", marker, c.Account.kind(), c.Account.Email, usageNote(c.Usage))
+		fmt.Printf("%s %-7s %-34s pace %5.2f  %s\n", marker, c.Account.kind(), c.Account.Email, c.Pace, usageNote(c.Usage))
 	}
 	for _, c := range skipped {
 		fmt.Printf("  %-7s %-34s skipped: %s%s\n", c.Account.kind(), c.Account.Email, c.Reason, untilNote(c.Until))

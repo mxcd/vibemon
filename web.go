@@ -126,6 +126,15 @@ func (g Gauge) Class() string {
 // one) reads as 0% with no reset, and is left out rather than shown as healthy.
 func (g Gauge) Live() bool { return g.Percent > 0 || g.ResetsAt != nil }
 
+// reservedGauge is a bar with its account's reserve, which the bar marks where the pool stops.
+type reservedGauge struct {
+	Gauge
+	Reserve float64
+}
+
+// Stop is where the pool stops, in percent of the window.
+func (g reservedGauge) Stop() float64 { return 100 - g.Reserve }
+
 // --- charts ------------------------------------------------------------------
 
 // Plot area inside the SVG viewBox; the template draws the labels around it.
@@ -251,10 +260,11 @@ type webPage struct {
 }
 
 var webTmpl = template.Must(template.New("").Funcs(template.FuncMap{
-	"until": until,
-	"pct":   func(f float64) string { return fmt.Sprintf("%.0f%%", f) },
-	"stamp": func(t time.Time) string { return t.Local().Format("02.01.2006 15:04:05") },
-	"clock": func(t time.Time) string { return t.Local().Format("15:04:05") },
+	"until":    until,
+	"pct":      func(f float64) string { return fmt.Sprintf("%.0f%%", f) },
+	"reserved": func(g Gauge, reserve float64) reservedGauge { return reservedGauge{g, reserve} },
+	"stamp":    func(t time.Time) string { return t.Local().Format("02.01.2006 15:04:05") },
+	"clock":    func(t time.Time) string { return t.Local().Format("15:04:05") },
 	"colspan": func(shown map[string]bool) int {
 		n := 0
 		for _, c := range columns {

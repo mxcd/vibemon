@@ -54,6 +54,8 @@
     box-shadow: 0 0 8px rgba(70,240,138,.65);
     transition: width .5s ease;
   }
+  /* Where the pool stops: the rest of the window is kept in reserve. */
+  .bar b.keep { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--warning); }
   .warning .pct, .warning .reset { color: var(--warning); }
   .warning .bar i { background: var(--warning); box-shadow: 0 0 8px rgba(240,195,74,.65); }
   .critical .pct, .critical .reset { color: var(--critical); }
@@ -150,15 +152,16 @@ function countdown(iso) {
 // 0% with no reset and is left out instead of shown as a healthy 0%. Mirrors Gauge.Live in web.go.
 const isLive = g => g && (g.percent > 0 || g.resetsAt);
 
-function gauge(name, g) {
+function gauge(name, g, reserve) {
   if (!g) return '';
   const pct = Math.max(0, Math.min(100, g.percent));
+  const keep = reserve ? `<b class="keep" style="left:${100 - reserve}%" title="${reserve}% kept in reserve"></b>` : '';
   return `<div class="gauge ${severityClass(g)}">
     <div class="top">
       <span class="name">${esc(name)}</span>
       <span class="pct">${g.percent.toFixed(0)}%</span>
     </div>
-    <div class="bar"><i style="width:${pct}%"></i></div>
+    <div class="bar"><i style="width:${pct}%"></i>${keep}</div>
     <div class="top" style="margin:4px 0 0">
       <span class="reset" data-reset="${g.resetsAt || ''}" data-prefix="resets in ">${g.resetsAt ? 'resets in ' + countdown(g.resetsAt) : ''}</span>
     </div>
@@ -196,7 +199,8 @@ function render() {
   el('gauges').innerHTML = active && active.needsReauth
     ? `<div class="empty">This account needs a fresh login.<br>Run <b>claude /login</b>, then Capture.</div>`
     : u
-      ? (isLive(u.session) ? gauge('Session · 5h', u.session) : '') + gauge('Weekly · 7d', u.weekly) + (u.scoped ? gauge(u.scoped.label + ' · 7d', u.scoped) : '')
+      ? (isLive(u.session) ? gauge('Session · 5h', u.session, active.reserve) : '') + gauge('Weekly · 7d', u.weekly, active.reserve)
+        + (u.scoped ? gauge(u.scoped.label + ' · 7d', u.scoped) : '')
       : `<div class="empty">${active && active.error ? esc(active.error) : 'waiting for usage…'}</div>`;
 
   const row = a => {

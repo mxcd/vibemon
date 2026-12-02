@@ -23,7 +23,7 @@
   tr:hover td { background: rgba(70,240,138,.05); }
   td.dim, span.dim { color: var(--phosphor-dim); }
   td.warn { color: var(--warning); }
-  input[type=text], input[type=password] {
+  input[type=text], input[type=password], input[type=number] {
     background: rgba(70,240,138,.06); border: 1px solid var(--rule); color: var(--phosphor);
     font: inherit; padding: 3px 6px; border-radius: 2px; width: 100%;
   }
@@ -48,6 +48,8 @@
   .order li.off .mail { color: var(--phosphor-dim); text-decoration: line-through; }
   .order li.held .mail { color: var(--phosphor-dim); }
   .order li[draggable="true"] { cursor: grab; }
+  .order li .keep { color: var(--phosphor-dim); font-size: 10px; white-space: nowrap; }
+  .order li .keep input { width: 46px; padding: 1px 4px; margin: 0 3px; }
   .project { border: 1px solid var(--rule); padding: 8px 10px; margin: 8px 0; }
   .project .head { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; }
   .project .head .path { flex: 1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -79,7 +81,9 @@
   <b>AUTO</b> holds every account the list does not name, balanced: it draws first on the account
   furthest behind its schedule, so each one ends near its limit just before the window that binds it
   resets (the 5 h window where there is one, else the week). Accounts above AUTO come before it,
-  those below it are reserves; an empty list is AUTO alone. Drag a row or use the arrows to move it.</p>
+  those below it are reserves; an empty list is AUTO alone. Drag a row or use the arrows to move it.
+  <b>keep N %</b> holds that share of every window of an account back for the phone or for coworkers:
+  nothing vibemon picks takes it past 100 minus N, only a switch you make by hand does.</p>
   <ul class="order" id="order"></ul>
 
   <h2>Default order: Codex</h2>
@@ -108,7 +112,7 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt
 
 let state = { accounts: [] };
 // Working copy of the policy; only Save pushes it to Go.
-let draft = { order: [], codexOrder: [], projects: [] };
+let draft = { order: [], codexOrder: [], projects: [], reserve: {} };
 let dirty = false;
 
 const byKey = () => Object.fromEntries(state.accounts.map(a => [a.uuid, a]));
@@ -137,6 +141,7 @@ function orderRows(list, kind) {
     .map(a => ({ key: a.uuid, type: 'off' })));
 }
 
+// A default list (kind set) carries each account's reserve, which holds for that account everywhere.
 function renderOrderList(container, list, onChange, kind) {
   const keys = byKey(), rows = orderRows(list, kind);
   let n = 0;
@@ -144,10 +149,14 @@ function renderOrderList(container, list, onChange, kind) {
     const i = list.indexOf(key), a = keys[key], movable = type === 'entry' || type === 'auto';
     const label = key === AUTO ? 'AUTO <span class="dim">(balanced)</span>'
       : esc(a.email) + (a.kind === 'codex' ? ' <span class="dim">(codex)</span>' : (a.hasToken ? '' : ' <span class="dim">(no token)</span>'));
+    const keep = kind && key !== AUTO
+      ? `<label class="keep" title="kept back from the pool for the phone or coworkers">keep<input type="number" min="0" max="90" step="5" placeholder="0" value="${draft.reserve[key] || ''}">%</label>`
+      : '';
     return `<li class="${type}" data-key="${esc(key)}" ${movable ? 'draggable="true"' : ''}>
       <input type="checkbox" ${movable ? 'checked' : ''} title="${type === 'held' ? 'list it on its own, right before AUTO' : ''}">
       <span class="n">${type === 'entry' || type === 'held' ? ++n : ''}</span>
       <span class="mail">${type === 'held' ? '↳ ' : ''}${label}</span>
+      ${keep}
       <button class="mini" data-move="-1" ${movable && i > 0 ? '' : 'disabled'}>↑</button>
       <button class="mini" data-move="1" ${movable && i < list.length - 1 ? '' : 'disabled'}>↓</button>
     </li>`;
@@ -161,7 +170,13 @@ function renderOrderList(container, list, onChange, kind) {
   };
   container.querySelectorAll('li').forEach(li => {
     const key = li.dataset.key;
-    li.querySelector('input').onchange = e => {
+    const reserve = li.querySelector('.keep input');
+    if (reserve) reserve.onchange = e => {
+      const pct = Math.min(90, Math.max(0, Math.round(Number(e.target.value) || 0)));
+      if (pct) draft.reserve[key] = pct; else delete draft.reserve[key];
+      touch();
+    };
+    li.querySelector('input[type=checkbox]').onchange = e => {
       const next = list.filter(k => k !== key);
       // An account the slot holds keeps its place when listed on its own: right before the slot,
       // not at the end among the reserves.
@@ -216,6 +231,7 @@ function resetDraft() {
     order: orAuto(state.order),
     codexOrder: orAuto(state.codexOrder),
     projects: (state.projects || []).map(p => ({ path: p.path, accounts: [...(p.accounts || [])] })),
+    reserve: { ...(state.reserve || {}) },
   };
   dirty = false;
 }
@@ -241,7 +257,10 @@ el('add-project').onclick = () => {
   el('new-project').value = '';
   touch();
 };
-el('save').onclick = () => { Events.Emit('settings:policy', { order: draft.order, codexOrder: draft.codexOrder, projects: draft.projects }); dirty = false; render(); };
+el('save').onclick = () => {
+  Events.Emit('settings:policy', { order: draft.order, codexOrder: draft.codexOrder, projects: draft.projects, reserve: draft.reserve });
+  dirty = false; render();
+};
 el('revert').onclick = () => { resetDraft(); render(); };
 
 Events.Emit('panel:ready', null);

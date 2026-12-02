@@ -88,8 +88,9 @@
   td.gauge { min-width: 170px; }
   .gauge .pct { font-size: 20px; font-weight: 650; line-height: 1.1; }
   .gauge .reset { font-size: 12px; color: var(--muted); margin-left: 6px; }
-  .bar { display: block; height: 6px; margin-top: 6px; background: var(--track); border-radius: 3px; overflow: hidden; }
+  .bar { display: block; position: relative; height: 6px; margin-top: 6px; background: var(--track); border-radius: 3px; overflow: hidden; }
   .bar i { display: block; height: 100%; background: var(--ok); border-radius: 3px; }
+  .bar b.keep { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--text); opacity: .6; }
   .warning .pct { color: var(--warning); } .warning .bar i { background: var(--warning); }
   .critical .pct { color: var(--critical); } .critical .bar i { background: var(--critical); }
   .model { display: flex; flex-direction: column; gap: 2px; }
@@ -181,10 +182,10 @@
         {{- else if $a.Active}}active
         {{- else if eq $a.Kind "codex"}}<span class="dim">in pool</span>
         {{- else}}<span class="dim">parked</span>{{end}}</td>
-      {{else if eq .ID "session"}}{{template "gaugecell" (and $u $u.Session)}}
-      {{else if eq .ID "weekly"}}{{template "gaugecell" (and $u $u.Weekly)}}
+      {{else if eq .ID "session"}}{{template "gaugecell" (and $u (reserved $u.Session $a.Reserve))}}
+      {{else if eq .ID "weekly"}}{{template "gaugecell" (and $u (reserved $u.Weekly $a.Reserve))}}
       {{else if eq .ID "model"}}<td class="gauge">
-        {{- if $u}}{{with $u.Scoped}}{{if ne .Label $.ModelName}}<div class="dim">{{.Label}}</div>{{end}}{{template "gaugebody" .}}{{end}}
+        {{- if $u}}{{with $u.Scoped}}{{if ne .Label $.ModelName}}<div class="dim">{{.Label}}</div>{{end}}{{template "gaugebody" (reserved . 0)}}{{end}}
         {{- if $u.Extra}}<div class="model num">{{range $u.Extra}}<span class="{{.Class}}"><span class="dim">{{.Label}}</span> <b class="pct" style="font-size:14px">{{pct .Percent}}</b>{{with .ResetsAt}}<span class="reset">{{until .}}</span>{{end}}</span>{{end}}</div>{{end}}
         {{- if and (not $u.Scoped) (not $u.Extra)}}<span class="dim">-</span>{{end}}{{else}}<span class="dim">-</span>{{end}}</td>
       {{else if eq .ID "turns"}}<td class="dim num">{{if $a.Turns}}{{$a.Turns}}{{else}}-{{end}}</td>
@@ -230,7 +231,7 @@
 {{else if .Charted}}<p class="dim" style="margin-top:24px">No usage history in this range yet. Samples arrive with every poll.</p>{{end}}
 {{end}}
 
-{{/* gaugecell takes a Gauge, or false when the account has no usage at all. */}}
+{{/* gaugecell takes a reservedGauge, or false when the account has no usage at all. */}}
 {{define "gaugecell"}}<td class="gauge {{with .}}{{.Class}}{{end}}">{{if .}}{{template "gaugebody" .}}{{else}}<span class="dim">-</span>{{end}}</td>{{end}}
 
-{{define "gaugebody"}}{{if .Live}}<div class="num"><span class="pct">{{pct .Percent}}</span>{{with .ResetsAt}}<span class="reset">resets in {{until .}}</span>{{end}}</div><span class="bar"><i style="width:{{pct .Percent}}"></i></span>{{else}}<span class="dim">-</span>{{end}}{{end}}
+{{define "gaugebody"}}{{if .Live}}<div class="num"><span class="pct">{{pct .Percent}}</span>{{with .ResetsAt}}<span class="reset">resets in {{until .}}</span>{{end}}</div><span class="bar"><i style="width:{{pct .Percent}}"></i>{{if .Reserve}}<b class="keep" style="left:{{pct .Stop}}" title="{{pct .Reserve}} kept in reserve"></b>{{end}}</span>{{else}}<span class="dim">-</span>{{end}}{{end}}

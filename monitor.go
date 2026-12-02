@@ -54,15 +54,18 @@ type panelAccount struct {
 	Turns        int        `json:"turns"`
 	BenchedUntil *time.Time `json:"benchedUntil,omitempty"`
 	BenchReason  string     `json:"benchReason,omitempty"`
+	// Reserve is the percent kept back from the pool, marked on the bars.
+	Reserve float64 `json:"reserve,omitempty"`
 }
 
 type panelState struct {
-	Accounts   []panelAccount  `json:"accounts"`
-	UpdatedAt  time.Time       `json:"updatedAt"`
-	Notice     string          `json:"notice,omitempty"`
-	Order      []string        `json:"order"`
-	CodexOrder []string        `json:"codexOrder"`
-	Projects   []projectPolicy `json:"projects"`
+	Accounts   []panelAccount     `json:"accounts"`
+	UpdatedAt  time.Time          `json:"updatedAt"`
+	Notice     string             `json:"notice,omitempty"`
+	Order      []string           `json:"order"`
+	CodexOrder []string           `json:"codexOrder"`
+	Projects   []projectPolicy    `json:"projects"`
+	Reserve    map[string]float64 `json:"reserve"`
 	// AutoOrder is every account, each kind in the order its auto slot tries them, so the settings
 	// page can show what the slot holds in any list it is put into.
 	AutoOrder []string `json:"autoOrder"`
@@ -90,9 +93,6 @@ type monitor struct {
 	lastParkedPoll time.Time
 	density        density
 	autoSwitch     bool
-	order          []string
-	codexOrder     []string
-	projects       []projectPolicy
 	lastAutoSwitch time.Time
 	// lastActive is the account this monitor last saw active or made active. When the next poll
 	// finds another one, a switch was made by hand (panel, tray, vibemon switch), and held keeps
@@ -158,9 +158,7 @@ func (m *monitor) prefs() prefs {
 
 func newMonitor() *monitor {
 	saved := loadPrefs()
-	return &monitor{density: saved.Density, autoSwitch: saved.AutoSwitch,
-		order: saved.Order, codexOrder: saved.CodexOrder, projects: saved.Projects,
-		switched: make(chan struct{}, 1)}
+	return &monitor{density: saved.Density, autoSwitch: saved.AutoSwitch, switched: make(chan struct{}, 1)}
 }
 
 // run is everything the app does besides showing itself: the dashboard, both auth proxies and the
@@ -254,9 +252,8 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 		return false
 	}
 	m.vault = v
-	// The CLI writes these while the app runs; the panel and the settings window show them.
+	// The CLI writes the orders and reserves while the app runs; they are read on every tick.
 	saved := loadPrefs()
-	m.order, m.codexOrder, m.projects = saved.Order, saved.CodexOrder, saved.Projects
 	if len(v) == 0 {
 		m.state = panelState{Notice: "No accounts yet: log in with Claude Code, then Capture (vibemon capture).", UpdatedAt: time.Now()}
 		m.publish()
@@ -283,7 +280,7 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 			UUID: a.UUID, Kind: a.kind(), Email: a.Email, Label: a.Label, OrgName: a.OrgName,
 			Plan: a.planLabel(), Active: isActive, NeedsReauth: a.NeedsReauth,
 			HasToken: a.HeadlessToken != "", HasLogin: a.OAuth.AccessToken != "",
-			Turns: fleet.turnsLastHour(a.UUID),
+			Turns: fleet.turnsLastHour(a.UUID), Reserve: saved.reserve(a.UUID),
 		}
 		if a.kind() == kindCodex {
 			// A Codex account has one thing instead of a login and a token: its home.
@@ -344,8 +341,8 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 		keys, _ := prefs{}.accountOrder(v, "/", o.Kind, judgeAll(v, saved, &fleet, o, time.Now()), "")
 		autoOrder = append(autoOrder, keys...)
 	}
-	m.state = panelState{Accounts: accounts, UpdatedAt: time.Now(), Order: m.order,
-		CodexOrder: m.codexOrder, Projects: m.projects, AutoOrder: autoOrder}
+	m.state = panelState{Accounts: accounts, UpdatedAt: time.Now(), Order: saved.Order,
+		CodexOrder: saved.CodexOrder, Projects: saved.Projects, Reserve: saved.Reserve, AutoOrder: autoOrder}
 	if err := saveVault(v); err != nil {
 		m.state.Notice = "vault save failed: " + err.Error()
 	}

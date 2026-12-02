@@ -108,6 +108,20 @@ func TestWebRendersState(t *testing.T) {
 	}
 }
 
+// A reserve is marked on the session and weekly bars where the pool stops, and only there.
+func TestWebMarksTheReserve(t *testing.T) {
+	m := webFixture(t)
+	m.state.Accounts[1].Reserve = 25
+	body := get(t, m.webHandler(), "/")
+	marker := `<b class="keep" style="left:75%" title="25% kept in reserve"></b>`
+	if n := strings.Count(body, marker); n != 1 {
+		t.Errorf("b's weekly bar must carry one marker (its session window is absent), found %d", n)
+	}
+	if n := strings.Count(body, `class="keep"`); n != 1 {
+		t.Errorf("only b has a reserve, found %d markers", n)
+	}
+}
+
 func TestWebGuards(t *testing.T) {
 	m := webFixture(t)
 	h := m.webHandler()

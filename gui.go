@@ -384,8 +384,8 @@ func (m *menuBar) showSettings() {
 	m.emit()
 }
 
-// setPolicy stores the exec priority order and the per-project account lists from the settings
-// page. Nothing here is secret; it goes to prefs.json, where exec reads it.
+// setPolicy stores the exec priority orders, the reserves and the per-project account lists from the
+// settings page. Nothing here is secret; it goes to prefs.json, where exec reads it.
 func (m *monitor) setPolicy(data any) {
 	raw, err := json.Marshal(unwrap(data))
 	if err != nil {
@@ -393,19 +393,24 @@ func (m *monitor) setPolicy(data any) {
 		return
 	}
 	var in struct {
-		Order      []string        `json:"order"`
-		CodexOrder []string        `json:"codexOrder"`
-		Projects   []projectPolicy `json:"projects"`
+		Order      []string           `json:"order"`
+		CodexOrder []string           `json:"codexOrder"`
+		Projects   []projectPolicy    `json:"projects"`
+		Reserve    map[string]float64 `json:"reserve"`
 	}
 	if err := json.Unmarshal(raw, &in); err != nil {
 		m.notify("settings: " + err.Error())
 		return
 	}
 	m.mu.Lock()
-	m.order, m.codexOrder, m.projects = in.Order, in.CodexOrder, in.Projects
-	m.state.Order, m.state.CodexOrder, m.state.Projects = in.Order, in.CodexOrder, in.Projects
 	p := m.prefs()
 	p.Order, p.CodexOrder, p.Projects = in.Order, in.CodexOrder, in.Projects
+	if err := p.setReserves(m.vault, in.Reserve); err != nil {
+		m.mu.Unlock()
+		m.notify("settings: " + err.Error())
+		return
+	}
+	m.state.Order, m.state.CodexOrder, m.state.Projects, m.state.Reserve = p.Order, p.CodexOrder, p.Projects, p.Reserve
 	m.mu.Unlock()
 	if err := savePrefs(p); err != nil {
 		m.notify("could not save settings: " + err.Error())
