@@ -15,6 +15,9 @@ import (
 	"time"
 )
 
+// version is set at build time: just build and the image pass -X main.version=...
+var version = "dev"
+
 func main() {
 	if len(os.Args) < 2 {
 		if err := runApp(); err != nil {
@@ -68,6 +71,8 @@ func main() {
 		os.Exit(cmdExec(os.Args[2:]))
 	case "proxy":
 		err = serveProxies()
+	case "version":
+		fmt.Println(version)
 	case "help", "-h", "--help":
 		usageText()
 	default:
@@ -114,7 +119,8 @@ func usageText() {
                            reserve or 60 minutes of silence moves it; requests without a
                            session id use Claude Code's login;
                            codex -c openai_base_url=http://127.0.0.1:6662/backend-api/codex
-                           runs on the pooled ChatGPT accounts, moving on when a limit hits`)
+                           runs on the pooled ChatGPT accounts, moving on when a limit hits
+  vibemon version          print the version of this build`)
 }
 
 // serveProxies runs the Claude and the Codex proxy until both have stopped: one whose port is

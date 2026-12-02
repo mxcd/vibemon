@@ -3,6 +3,7 @@ prefix := env_var('HOME') / ".local/bin"
 plist := env_var('HOME') / "Library/LaunchAgents/com.mxcd.vibemon.plist"
 unit := config_directory() / "systemd/user/vibemon.service"
 state := env('VIBEMON_STATE', config_directory() / "vibemon") # stateDir() on Linux
+version := `git describe --tags --always --dirty 2>/dev/null || echo dev`
 
 # Matches the SDK the Wails objc files are built against; without it the linker warns on every build.
 export MACOSX_DEPLOYMENT_TARGET := "26.0"
@@ -11,13 +12,15 @@ default:
     @just --list
 
 build:
-    go build -o {{bin}} .
+    go build -ldflags "-X main.version={{version}}" -o {{bin}} .
 
 test:
     go test ./...
 
+# gofmt lists the files it would change; a listed file or a parse error (a darwin-only file is not
+# compiled on Linux) fails the check. *.go: every Go file sits at the root, and . would walk dot dirs.
 check: test
-    gofmt -l .
+    out=$(gofmt -l *.go) && [ -z "$out" ] || { printf '%s\n' "$out"; false; }
     go vet ./...
 
 run: build
