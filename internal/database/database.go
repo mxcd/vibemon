@@ -182,7 +182,7 @@ func (d *Database) WithConnection(ctx context.Context, operation func(ctx contex
 	if err != nil {
 		return err
 	}
-	defer connection.Close()
+	defer func() { _ = connection.Close() }()
 	return operation(context.WithValue(ctx, connectionKey{}, connection))
 }
 
