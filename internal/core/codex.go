@@ -520,7 +520,7 @@ func adoptCodexAuthAs(raw []byte, asked string, check Admit) (home string, err e
 	if asked != "" && !strings.EqualFold(asked, r.Email) {
 		return "", fmt.Errorf("that login is %s, not %s; nothing was filed", r.Email, asked)
 	}
-	locked := false
+	locked, vaultHolds := false, false
 	if check != nil {
 		unlock, err := vaultLock(true)
 		if err != nil {
@@ -532,9 +532,12 @@ func adoptCodexAuthAs(raw []byte, asked string, check Admit) (home string, err e
 		if err != nil {
 			return "", err
 		}
-		if err := check(codexKey(r.Email), v[codexKey(r.Email)] != nil); err != nil {
+		vaultHolds = v[codexKey(r.Email)] != nil
+		if err := check(codexKey(r.Email), vaultHolds); err != nil {
 			return "", err
 		}
+	} else if v, err := loadVault(); err == nil {
+		vaultHolds = v[codexKey(r.Email)] != nil
 	}
 	home = codexHome(r.Email)
 	if _, err := os.Stat(home); err == nil {
@@ -544,6 +547,14 @@ func adoptCodexAuthAs(raw []byte, asked string, check Admit) (home string, err e
 		release, err := lockFile(filepath.Join(home, codexRefreshLock))
 		if err != nil {
 			return "", err
+		}
+		// Compared and written under one hold of the lock a refresh takes: a copy of a login the home
+		// holds in a later state (a payload posted again after the proxy refreshed) would put a spent
+		// refresh token back (review round 4, finding 3). A home whose account the vault no longer
+		// holds is no login of anybody's and is replaced.
+		if held, err := os.ReadFile(filepath.Join(home, "auth.json")); vaultHolds && err == nil && refreshedLater(held, raw) {
+			release()
+			return "", fmt.Errorf("%w: the vault holds a newer login of %s; nothing was filed", errSuperseded, r.Email)
 		}
 		err = writeFileAtomic(filepath.Join(home, "auth.json"), raw, 0o600)
 		release()
@@ -575,6 +586,20 @@ func adoptCodexAuthAs(raw []byte, asked string, check Admit) (home string, err e
 	liftBench(a.UUID, "login rejected")
 	cacheUsage(map[string]Usage{a.UUID: u})
 	return home, nil
+}
+
+// refreshedLater reports whether the held auth.json was refreshed after the incoming one, by codex's
+// last_refresh. One without a readable last_refresh is never the later one; an incoming one without
+// any is older than every held one that has it.
+func refreshedLater(held, incoming []byte) bool {
+	var heldAuth, incomingAuth struct {
+		LastRefresh time.Time `json:"last_refresh"`
+	}
+	if json.Unmarshal(held, &heldAuth) != nil || heldAuth.LastRefresh.IsZero() {
+		return false
+	}
+	_ = json.Unmarshal(incoming, &incomingAuth)
+	return heldAuth.LastRefresh.After(incomingAuth.LastRefresh)
 }
 
 // appendCodexOrder puts a newly registered account at the end of an explicit Codex priority list, so

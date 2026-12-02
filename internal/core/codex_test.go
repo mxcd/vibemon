@@ -484,8 +484,9 @@ func TestAdoptCodexAuth(t *testing.T) {
 		"tok-new": "new@x.io", "tok-old2": "old@x.io", "tok-b": "b@x.io", "tok-evil": "../../.codex",
 		"tok-own": "own@x.io",
 	})
+	// later than what writeCodexAuth writes: a held login refreshed after it would be refused
 	auth := func(access string) []byte {
-		return []byte(`{"auth_mode":"chatgpt","tokens":{"access_token":"` + access + `","refresh_token":"rt","account_id":"acct"}}`)
+		return []byte(`{"auth_mode":"chatgpt","tokens":{"access_token":"` + access + `","refresh_token":"rt","account_id":"acct"},"last_refresh":"2026-11-01T00:00:00Z"}`)
 	}
 	leftovers := func() {
 		t.Helper()

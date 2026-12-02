@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mxcd/vibemon/internal/model"
 )
 
 // quietServe is a Serve whose monitor is stopped: the poll an account operation asks for would save
@@ -106,5 +109,53 @@ func TestRemoveFailsClosedWithoutTheLock(t *testing.T) {
 	}
 	if v, _ := loadVault(); v["key:k1"] == nil {
 		t.Fatal("the account went without the lock")
+	}
+}
+
+// Review round 4, finding 3: a ChatGPT login posted again after the server refreshed it is refused
+// and the home keeps the newer login; a login refreshed later still replaces it.
+func TestAnOlderChatGPTLoginIsRefused(t *testing.T) {
+	s := quietServe(t)
+	homes := codexHomes(t)
+	usageByToken(t, map[string]string{"tok-0": "moved@x.io", "tok-1": "moved@x.io", "tok-2": "moved@x.io"})
+	login := func(access, refreshed string) []byte {
+		return []byte(`{"tokens":{"access_token":"` + access + `","refresh_token":"rt-` + access + `","account_id":"acct"},"last_refresh":"` + refreshed + `"}`)
+	}
+	admit := func(string, bool) error { return nil }
+	if _, err := s.AddCodexLogin(login("tok-0", "2026-12-02T10:00:00Z"), "", admit); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(homes, "moved@x.io", "auth.json")
+	refreshed := login("tok-1", "2026-12-02T11:00:00Z") // what the proxy's refresh wrote
+	if err := os.WriteFile(path, refreshed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddCodexLogin(login("tok-0", "2026-12-02T10:00:00Z"), "", admit); !errors.Is(err, model.ErrInvalid) ||
+		!strings.Contains(err.Error(), "newer login of moved@x.io") {
+		t.Fatalf("the first login posted again: %v", err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != string(refreshed) {
+		t.Fatalf("the home holds %s", got)
+	}
+	if _, err := s.AddCodexLogin(login("tok-2", "2026-12-02T12:00:00Z"), "", admit); err != nil {
+		t.Fatalf("a later login: %v", err)
+	}
+}
+
+func TestRefreshedLater(t *testing.T) {
+	for _, c := range []struct {
+		held, incoming string
+		later          bool
+	}{
+		{`{"last_refresh":"2026-12-02T11:00:00Z"}`, `{"last_refresh":"2026-12-02T10:00:00Z"}`, true},
+		{`{"last_refresh":"2026-12-02T10:00:00Z"}`, `{"last_refresh":"2026-12-02T10:00:00Z"}`, false},
+		{`{"last_refresh":"2026-12-02T10:00:00Z"}`, `{"last_refresh":"2026-12-02T11:00:00Z"}`, false},
+		{`{"last_refresh":"2026-12-02T10:00:00Z"}`, `{"tokens":{}}`, true},
+		{`{"tokens":{}}`, `{"last_refresh":"2026-12-02T10:00:00Z"}`, false},
+		{`not json`, `{"last_refresh":"2026-12-02T10:00:00Z"}`, false},
+	} {
+		if got := refreshedLater([]byte(c.held), []byte(c.incoming)); got != c.later {
+			t.Errorf("refreshedLater(%s, %s) = %v", c.held, c.incoming, got)
+		}
 	}
 }
