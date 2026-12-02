@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -316,5 +317,39 @@ func TestAutoRotateKeepsAnUnlistedHealthyLogin(t *testing.T) {
 	m := &monitor{autoSwitch: true, sessions: loadSessionBook(sessionsPath(), time.Now())}
 	if m.pollOnce(true) || keychainToken(t) != "OLD-ACCESS" {
 		t.Errorf("the unlisted login at 10%% was left: keychain %s, notice %q", keychainToken(t), m.state.Notice)
+	}
+}
+
+// A poll skipped because the login's keychain token has expired asked nothing: no backoff, so the
+// first tick after Claude Code's refresh polls the login. (Review of session-stays-put, round 2: up
+// to 30 minutes of "expired" in the panel.)
+func TestSkippedLoginPollIsNotBackedOff(t *testing.T) {
+	_, _, _, v := switchFixture(t)
+	v["uuid-b"].OAuth.ExpiresAt = time.Now().Add(24 * time.Hour).UnixMilli()
+	if err := saveVault(v); err != nil {
+		t.Fatal(err)
+	}
+	var polled atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if strings.HasSuffix(req.Header.Get("Authorization"), "A-FRESH") {
+			polled.Add(1)
+		}
+		io.WriteString(w, `{"seven_day":{"utilization":10,"resets_at":"2099-01-01T00:00:00Z"}}`)
+	}))
+	t.Cleanup(srv.Close)
+	old := usageURL
+	usageURL = srv.URL
+	t.Cleanup(func() { usageURL = old })
+	m := &monitor{sessions: loadSessionBook(sessionsPath(), time.Now())}
+	for range 7 { // a night of ticks on the expired token
+		m.pollOnce(false)
+	}
+	if _, waiting := m.benched("uuid-a"); waiting {
+		t.Error("a skipped poll backed the login off")
+	}
+	setKeychainToken(t, "A-FRESH")
+	m.pollOnce(false)
+	if polled.Load() != 1 || m.state.Accounts[0].Error != "" {
+		t.Errorf("the first tick after the refresh must poll the login: %d polls, shown %q", polled.Load(), m.state.Accounts[0].Error)
 	}
 }

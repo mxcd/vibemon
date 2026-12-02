@@ -327,12 +327,17 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 		// numbers move, and they decide where the next session goes and when a running one leaves.
 		case isActive || includeParked || a.kind() == kindCodex || serving[a.UUID] > 0:
 			u, err := usageFor(v, a, isActive)
-			if err != nil {
+			switch {
+			case errors.Is(err, errLoginTokenExpired):
+				// Nothing was asked: no backoff, so the first tick after Claude Code's refresh polls.
+				pa.Usage = previous[a.UUID]
+				pa.Error = err.Error()
+			case err != nil:
 				wait := m.penalise(a.UUID, err)
 				pa.Usage = previous[a.UUID] // keep the last good numbers on screen
 				pa.Error = fmt.Sprintf("%s, retrying in %s",
 					truncate(err.Error(), 90), wait.Round(time.Second))
-			} else {
+			default:
 				delete(m.backoff, a.UUID)
 				pa.Usage = &u
 				polled[a.UUID] = u
