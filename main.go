@@ -571,7 +571,7 @@ func cmdPick(args []string) error {
 		fmt.Printf("%s %-7s %-34s pace %5.2f  %s\n", marker, c.Account.kind(), c.Account.Email, c.Pace, usageNote(c.Usage))
 	}
 	for _, c := range skipped {
-		fmt.Printf("  %-7s %-34s skipped: %s%s\n", c.Account.kind(), c.Account.Email, c.Reason, untilNote(c.Until))
+		fmt.Printf("  %-7s %-34s pace %5.2f  skipped: %s%s\n", c.Account.kind(), c.Account.Email, c.Pace, c.Reason, untilNote(c.Until))
 	}
 	if len(runnable) == 0 {
 		return fmt.Errorf("no account has headroom")

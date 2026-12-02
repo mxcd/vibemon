@@ -146,8 +146,8 @@ Without a command, runs an interactive "claude" under the project's first availa
 With "-p", buffers the output, resumes the session under the next account on a limit, and
 exits 0 done, 1 failed, 2 no account has headroom, 3 context exhausted.
 
-With --kind codex, runs codex under the ChatGPT account with the most headroom, with that
-account's CODEX_HOME set. "codex exec" is the headless form; on a limit the whole command
+With --kind codex, runs codex under the first available ChatGPT account in the Codex order
+(the auto slot: the one furthest behind its schedule), with that account's CODEX_HOME set. "codex exec" is the headless form; on a limit the whole command
 reruns under the next account, because a review is one turn and nothing resumes.`
 }
 
