@@ -811,3 +811,90 @@ func TestSessionLimitOnAnAccountThatBecameTheLogin(t *testing.T) {
 		t.Errorf("the login must move off b: moves %d, keychain %s", r.moves(), keychainToken(t))
 	}
 }
+
+// A burst of parallel requests on one account whose token is about to expire asks the token endpoint
+// once: the rest queue on vault.lock and find the backoff the first one's failure set. (Review
+// round 2: 12 requests made 8 attempts, each counted as a failure.)
+func TestSessionBurstRefreshesOnce(t *testing.T) {
+	r := sessionProxy(t)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		hits.Add(1)
+		time.Sleep(30 * time.Millisecond)
+		w.Header().Set("Retry-After", "600")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	t.Cleanup(srv.Close)
+	old := tokenURL
+	tokenURL = srv.URL
+	t.Cleanup(func() { tokenURL = old })
+	r.v["uuid-b"].OAuth.ExpiresAt = time.Now().Add(4 * time.Minute).UnixMilli()
+	if err := saveVault(r.v); err != nil {
+		t.Fatal(err)
+	}
+	if err := savePrefs(prefs{Order: []string{"uuid-b"}}); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := range 12 {
+		wg.Add(1)
+		go func() { defer wg.Done(); postSession(t, r.base, fmt.Sprintf("s%d", i)) }()
+	}
+	wg.Wait()
+	if n := hits.Load(); n != 1 {
+		t.Errorf("%d refresh attempts for one throttled burst, want 1", n)
+	}
+}
+
+// The refresh backoff doubles with each failure and starts over once a refresh works. (Review round
+// 2: after waits of 2, 4 and 8 minutes and a success, the next failure waited 16.)
+func TestSessionRefreshBackoffStartsOverAfterASuccess(t *testing.T) {
+	_, _, _, v := switchFixture(t)
+	status := http.StatusServiceUnavailable
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if status != http.StatusOK {
+			w.WriteHeader(status)
+			return
+		}
+		io.WriteString(w, `{"access_token":"B2","refresh_token":"B2-R","expires_in":120}`)
+	}))
+	t.Cleanup(srv.Close)
+	old := tokenURL
+	tokenURL = srv.URL
+	t.Cleanup(func() { tokenURL = old })
+	v["uuid-b"].OAuth.ExpiresAt = time.Now().Add(4 * time.Minute).UnixMilli()
+	if err := saveVault(v); err != nil {
+		t.Fatal(err)
+	}
+	p := &authProxy{}
+	load := func() *Account { v, _ := loadVault(); return v["uuid-b"] }
+	wait := func() time.Duration {
+		p.refreshMu.Lock()
+		defer p.refreshMu.Unlock()
+		s := p.refreshWait["uuid-b"]
+		d := time.Until(s.until).Round(time.Minute)
+		s.until = time.Now().Add(-time.Second) // let the next request try again
+		p.refreshWait["uuid-b"] = s
+		return d
+	}
+	setStatus := func(s int) { mu.Lock(); status = s; mu.Unlock() }
+	var waits []time.Duration
+	for range 3 {
+		p.parkedCreds(load())
+		waits = append(waits, wait())
+	}
+	setStatus(http.StatusOK)
+	if c, err := p.parkedCreds(load()); err != nil || c.token != "B2" {
+		t.Fatalf("the refresh that works: %+v %v", c, err)
+	}
+	setStatus(http.StatusServiceUnavailable)
+	p.parkedCreds(load()) // B2 expires in two minutes: refreshed again, fails once
+	waits = append(waits, wait())
+	want := []time.Duration{2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 2 * time.Minute}
+	if fmt.Sprint(waits) != fmt.Sprint(want) {
+		t.Errorf("waits %v, want %v", waits, want)
+	}
+}

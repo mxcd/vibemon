@@ -174,6 +174,8 @@ moves every session at once and each loses its prompt cache.
    Retry-After honoured, else doubling from 2 to 30 minutes); the unexpired token goes out meanwhile,
    an expired one keeps the account from being placed until then. A 400, 401 or 403 from the token
    endpoint flags `NeedsReauth` through `refreshParked`, a 429 or 5xx never does (review round 1).
+   The backoff is checked again and the result recorded while `vault.lock` is held, so a burst on
+   one account asks the token endpoint once, and a refresh that works clears it (review round 2).
    Whether the account is still parked is decided from one keychain read under the lock; when that
    read fails, or the login is one the vault does not hold, nothing is refreshed. A read a switch
    may have torn is taken again before the session path matches it (`activeKey`): the token held by

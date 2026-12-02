@@ -324,24 +324,15 @@ func (p *authProxy) unplaceable(view poolView, activeKey string) []string {
 // one is no use. A dead login is flagged NeedsReauth by refreshParked, a throttle never is (rule 4).
 func (p *authProxy) parkedCreds(a *Account) (proxyCreds, error) {
 	o := a.OAuth
-	p.refreshMu.Lock()
-	_, held := p.refreshWait.waiting(a.UUID, time.Now())
-	p.refreshMu.Unlock()
-	if o.expiresSoon() && !held {
-		fresh, err := refreshForSession(a)
+	if o.expiresSoon() && !p.refreshHeld(a.UUID) {
+		fresh, err := p.refreshForSession(a)
 		switch {
 		case err == nil:
 			o = fresh
 		case errors.Is(err, errBecameActive), errors.Is(err, errNeedsReauth):
 			return proxyCreds{}, err
-		default:
-			p.refreshMu.Lock()
-			wait := p.refreshWait.penalise(a.UUID, err, time.Now())
-			p.refreshMu.Unlock()
-			log.Printf("vibemon proxy: refresh of %s failed, next try in %s: %v", a.Email, wait.Round(time.Second), err)
-			if fresh.AccessToken != "" {
-				o = fresh
-			}
+		case fresh.AccessToken != "":
+			o = fresh
 		}
 	}
 	if o.expired() {
@@ -350,12 +341,35 @@ func (p *authProxy) parkedCreds(a *Account) (proxyCreds, error) {
 	return proxyCreds{token: o.AccessToken, email: a.Email, uuid: a.UUID, parked: true}, nil
 }
 
+func (p *authProxy) refreshHeld(key string) bool {
+	p.refreshMu.Lock()
+	defer p.refreshMu.Unlock()
+	_, held := p.refreshWait.waiting(key, time.Now())
+	return held
+}
+
 // refreshForSession refreshes a parked account's token under vault.lock, the way takeOver readies an
 // account before a switch, and only while the account is still parked there (rule 3). It returns
-// the token the vault holds afterwards, refreshed or not.
-func refreshForSession(a *Account) (OAuth, error) {
+// the token the vault holds afterwards, refreshed or not. The backoff is checked again and the
+// result recorded while the lock is held, so a burst of requests on one account asks the token
+// endpoint once: the first refreshes, the rest find the token fresh or the backoff its failure set.
+// A refresh that works clears the backoff.
+func (p *authProxy) refreshForSession(a *Account) (o OAuth, err error) {
 	unlock := lockVault()
 	defer unlock()
+	held := false
+	defer func() {
+		p.refreshMu.Lock()
+		defer p.refreshMu.Unlock()
+		switch {
+		case held, errors.Is(err, errBecameActive), errors.Is(err, errNeedsReauth):
+		case err == nil:
+			delete(p.refreshWait, a.UUID)
+		default:
+			wait := p.refreshWait.penalise(a.UUID, err, time.Now())
+			log.Printf("vibemon proxy: refresh of %s failed, next try in %s: %v", a.Email, wait.Round(time.Second), err)
+		}
+	}()
 	v, err := loadVault()
 	if err != nil {
 		return OAuth{}, err
@@ -373,8 +387,10 @@ func refreshForSession(a *Account) (OAuth, error) {
 	case active == "":
 		return OAuth{}, errors.New("Claude Code's login is not one the vault holds, so it cannot be told from this account: nothing refreshed")
 	}
-	err = refreshParked(v, fresh)
-	return fresh.OAuth, err
+	if held = p.refreshHeld(a.UUID); held {
+		return fresh.OAuth, nil
+	}
+	return fresh.OAuth, refreshParked(v, fresh)
 }
 
 // shortID keeps log lines readable; a session id is no secret.
