@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -483,14 +484,19 @@ func registerCodex(v Vault, home string) (*Account, Usage, error) {
 // the home's lock, which is released before lockVault: the poll takes the two the other way round.
 // Filing lifts the "login rejected" bench the old login earned.
 func adoptCodexAuth(raw []byte, asked string) (home string, err error) {
-	return adoptCodexAuthAs(raw, asked, nil)
+	return adoptCodexAuthAs(raw, asked, nil, nil)
 }
 
 // adoptCodexAuthAs is adoptCodexAuth with the admission of the account it files. With a check it holds
 // vault.lock from the moment the login is identified, so the admission and the write of the home's
 // auth.json see the same vault (vault.lock before the home's lock: nothing takes them the other way
 // round). Without one, the CLI's order stands: the home is written first, vault.lock taken after.
-func adoptCodexAuthAs(raw []byte, asked string, check Admit) (home string, err error) {
+//
+// replaced, when set, learns under the home's refresh lock, right before the write, what the home
+// held (nil: no login, or a new home): the one place that predecessor cannot be refreshed under it
+// (review round 6). A write over a login is undone when registering the account fails afterwards, so
+// a failed add never leaves the home without the login it held.
+func adoptCodexAuthAs(raw []byte, asked string, check Admit, replaced func(home string, held []byte)) (home string, err error) {
 	if asked != "" {
 		if err := codexEmailOK(asked); err != nil {
 			return "", err
@@ -540,6 +546,7 @@ func adoptCodexAuthAs(raw []byte, asked string, check Admit) (home string, err e
 		vaultHolds = v[codexKey(r.Email)] != nil
 	}
 	home = codexHome(r.Email)
+	var overwritten []byte // the login this adopt wrote over, put back when it fails afterwards
 	if _, err := os.Stat(home); err == nil {
 		if isOwnCodexHome(home) {
 			return "", fmt.Errorf("%s is the interactive login (~/.codex) and is never written by vibemon", home)
@@ -552,15 +559,23 @@ func adoptCodexAuthAs(raw []byte, asked string, check Admit) (home string, err e
 		// holds in a later state (a payload posted again after the proxy refreshed) would put a spent
 		// refresh token back (review round 4, finding 3). A home whose account the vault no longer
 		// holds is no login of anybody's and is replaced.
-		if held, err := os.ReadFile(filepath.Join(home, "auth.json")); vaultHolds && err == nil && refreshedLater(held, raw) {
+		held, err := os.ReadFile(filepath.Join(home, "auth.json"))
+		if err != nil {
+			held = nil
+		}
+		if vaultHolds && held != nil && refreshedLater(held, raw) {
 			release()
 			return "", fmt.Errorf("%w: the vault holds a newer login of %s; nothing was filed", errSuperseded, r.Email)
+		}
+		if replaced != nil {
+			replaced(home, held)
 		}
 		err = writeFileAtomic(filepath.Join(home, "auth.json"), raw, 0o600)
 		release()
 		if err != nil {
 			return "", err
 		}
+		overwritten = held
 	} else {
 		dest, err := placeCodexHome(tmp, true, r.Email, asked)
 		if err != nil {
@@ -570,6 +585,17 @@ func adoptCodexAuthAs(raw []byte, asked string, check Admit) (home string, err e
 			return "", err
 		}
 		linkConfig(dest)
+		if replaced != nil {
+			replaced(dest, nil)
+		}
+	}
+	if overwritten != nil {
+		written := home // a failed return empties the named home before this runs
+		defer func() {
+			if err != nil {
+				putBackCodexLogin(written, overwritten, raw)
+			}
+		}()
 	}
 	if !locked {
 		unlock := lockVault()
@@ -586,6 +612,24 @@ func adoptCodexAuthAs(raw []byte, asked string, check Admit) (home string, err e
 	liftBench(a.UUID, "login rejected")
 	cacheUsage(map[string]Usage{a.UUID: u})
 	return home, nil
+}
+
+// putBackCodexLogin writes held back into the home under its refresh lock, unless what the home
+// holds is no longer wrote (a refresh came in between). For an adopt that failed after its write.
+func putBackCodexLogin(home string, held, wrote []byte) {
+	release, err := lockFile(filepath.Join(home, codexRefreshLock))
+	if err != nil {
+		log.Printf("vibemon: the login of %s could not be put back: %v", home, err)
+		return
+	}
+	defer release()
+	path := filepath.Join(home, "auth.json")
+	if now, err := os.ReadFile(path); err != nil || !bytes.Equal(now, wrote) {
+		return
+	}
+	if err := writeFileAtomic(path, held, 0o600); err != nil {
+		log.Printf("vibemon: the login of %s could not be put back: %v", home, err)
+	}
 }
 
 // refreshedLater reports whether the held auth.json was refreshed after the incoming one, by codex's

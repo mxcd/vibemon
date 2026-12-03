@@ -183,11 +183,10 @@ func (s *Serve) Refresh() { go s.server.mon.poll(true) }
 // while it admits) before anything is written, so that a write whose transaction does not commit can
 // be put back (review round 5, finding 2).
 type admission struct {
-	check  Admit
-	own    error
-	vault  Vault            // the vault as it was before the write
-	keys   []string         // every key the write reaches, the account's and every entry it merges
-	before func(key string) // more to keep when a key is admitted: a ChatGPT login's auth.json
+	check Admit
+	own   error
+	vault Vault    // the vault as it was before the write
+	keys  []string // every key the write reaches, the account's and every entry it merges
 }
 
 func (a *admission) admit(key string, exists bool) error {
@@ -204,9 +203,6 @@ func (a *admission) admit(key string, exists bool) error {
 	}
 	if !slices.Contains(a.keys, key) {
 		a.keys = append(a.keys, key)
-		if a.before != nil {
-			a.before(key)
-		}
 	}
 	return nil
 }
@@ -369,14 +365,8 @@ func (s *Serve) AddAPIKey(kind, name, key string, budget float64, check Admit) (
 func (s *Serve) AddCodexLogin(raw []byte, email string, check Admit) (*model.Filing, error) {
 	admitted := &admission{check: check}
 	filed := &homeFiling{after: raw}
-	admitted.before = func(key string) {
-		// admitted under vault.lock before the home is written: what the home holds now goes back
-		filed.home = codexHome(strings.TrimPrefix(key, "codex:"))
-		if held, err := os.ReadFile(filepath.Join(filed.home, "auth.json")); err == nil {
-			filed.before = held
-		}
-	}
-	home, err := adoptCodexAuthAs(raw, email, admitted.admit)
+	// what the home held, read under its refresh lock right before the write (review round 6)
+	home, err := adoptCodexAuthAs(raw, email, admitted.admit, func(home string, held []byte) { filed.home, filed.before = home, held })
 	if err != nil {
 		return nil, admitted.refusal(err)
 	}

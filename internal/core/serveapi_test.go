@@ -372,3 +372,38 @@ func TestALoginThatExpiresDuringTheLookupIsRefused(t *testing.T) {
 		t.Fatalf("the vault holds %v", v)
 	}
 }
+
+// Codex's review of round 6: an adopt that wrote over a home's login and then failed to register
+// the account puts the login it found back, so a failed add never costs the server that login.
+func TestAFailedAdoptPutsTheHomesLoginBack(t *testing.T) {
+	s := quietServe(t)
+	homes := codexHomes(t)
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		if calls > 1 { // the identification passes, the registration after the write fails
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		fmt.Fprint(w, `{"email":"moved@x.io","plan_type":"pro","rate_limit":{}}`)
+	}))
+	t.Cleanup(srv.Close)
+	old := codexUsageURL
+	codexUsageURL = srv.URL
+	t.Cleanup(func() { codexUsageURL = old })
+	path := filepath.Join(homes, "moved@x.io", "auth.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	held := []byte(`{"tokens":{"access_token":"tok-0","refresh_token":"rt-0","account_id":"acct"},"last_refresh":"2026-12-02T10:00:00Z"}`)
+	if err := os.WriteFile(path, held, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	incoming := []byte(`{"tokens":{"access_token":"tok-1","refresh_token":"rt-1","account_id":"acct"},"last_refresh":"2026-12-02T11:00:00Z"}`)
+	if _, err := s.AddCodexLogin(incoming, "", func(string, bool) error { return nil }); err == nil {
+		t.Fatal("the add went through although the registration failed")
+	}
+	if got, _ := os.ReadFile(path); string(got) != string(held) {
+		t.Fatalf("the home after the failed add: %s", got)
+	}
+}
