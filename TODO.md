@@ -284,3 +284,24 @@ From review round 1 of the live dashboard (02.12.2026), the points not taken int
 - A chart cuts its range into 150 slices of two points each, plus the ends of each stretch, so a
   series broken by many gaps carries more than 300 points. Fix: count the stretch ends against the
   budget.
+
+## Codex's review of round 6 of the server rework, deferred
+
+From `feat/server-api-oidc`, 03.12.2026. One line each: what stays open and why it waited.
+
+- A new login the server refreshes between its vault write and a failed SQLite commit is kept by
+  the undo (by design), while the rollback restores leftover owner and share rows of a key the CLI
+  removed on the server, so those users reach the new sender's login. Waited: it takes a CLI removal
+  on the server (the README says to remove through the dashboard or the API), a refresh within the
+  add's transaction and the sender's own failing batch. Fix: drop leftover rows outside the
+  mutation's transaction (at the CLI removal, or treat rows of a key the vault does not hold as void
+  when access is read), or keep a filing out of the pool until its claim commits.
+- The undo leaves what an add moved besides the vault: the order and reserve a merge migrated
+  (`migrateAccountKey`), a ChatGPT login's appended order entry, a lifted bench, a new home's
+  directory. Waited: none of it is a credential, the account it belongs to is gone or back as it
+  was, and each takes the sender's own failing batch. Fix: snapshot those prefs and fleet entries in
+  the admission and put them back with the vault's.
+- `cachedCharts` waits on a `sync.Mutex` without looking at the context, so a cancelled read stays
+  queued behind the history read in progress. Waited: each read under the lock is bounded (10 s for
+  a connection, 30 s per statement) and takes milliseconds in practice. Fix: a channel-based lock
+  that selects on `ctx.Done()`, and a context check before a cache hit returns.

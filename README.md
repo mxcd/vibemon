@@ -650,14 +650,21 @@ home would refresh the login). Then start the app again
 (`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.mxcd.vibemon.plist`).
 
 **When a call fails, gets no answer, or you stop halfway.** An add the server received runs to its
-end whatever the client does, and the overview lists the account only after the poll the add starts
-has published. So before you send an add again, look at step 3's overview, and when it does not list
-the account, look again after a minute before you take it for the Mac's. An account it lists is the
-server's from that moment: go on with steps 4 and 5 instead. Never post a ChatGPT login again once
-the server may have refreshed it; it refuses one older than what it holds. Stopping halfway, remove
-every account the overview lists on the Mac (step 5) before the menu bar app or `vibemon proxy`
-starts again. The app must not start while an account the server took is still in the Mac's vault:
-that login would have two refreshers.
+end whatever the client does, and it can wait behind a poll for a while. Its end is in the audit
+log: an `addAccount` entry with status 201 (it added the account) or one that "tried to add an
+account" (it did not). Until that entry is there, the add may still be running: keep the Mac's
+refreshers stopped and do not send it again.
+
+```sh
+curl -sS "$SERVER/api/v1/audit" -H "X-API-Key: $KEY" | jq '.items[] | select(.action == "addAccount")
+  | {at, status, summary}'
+```
+
+An account the server added is the server's from that moment: go on with steps 4 and 5. Never post
+a ChatGPT login again once the server may have refreshed it; it refuses one older than what it
+holds. Stopping halfway, remove every account the server added on the Mac (step 5) before the menu
+bar app or `vibemon proxy` starts again. The app must not start while an account the server took is
+still in the Mac's vault: that login would have two refreshers.
 
 **6. The history.** Each line of the Mac's `history.jsonl`
 (`~/Library/Application Support/vibemon/history.jsonl`, 14 days) is one row of the server's
