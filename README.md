@@ -518,6 +518,12 @@ At the IdP, make a confidential client with the redirect URI `<VIBEMON_PUBLIC_UR
 holo factory still come from `server.json` (`--config`, `VIBEMON_CONFIG` or `$VIBEMON_STATE/server.json`);
 with an IdP that file is optional.
 
+The proxy's bounds sit in the same file, and their defaults need none: `maxInflight` (64) requests in
+flight on the server, `userInflight` (16) of one user's keys together, `runInflight` (16) of one
+session; a key keeps at most 32 sessions. Above the server's bound a request gets 503, above the
+others 429, and the client retries. A request's body has `bodySeconds` (60) from its headers to
+arrive, or the request ends with 408; the answer then streams for as long as it takes.
+
 ### Users, accounts and keys
 
 - Whoever passes the IdP is a user; `VIBEMON_ADMIN_EMAILS` makes admins, and admins make more in the

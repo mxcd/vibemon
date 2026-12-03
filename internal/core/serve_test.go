@@ -369,6 +369,8 @@ func TestServeConfigErrors(t *testing.T) {
 			endpoint(d, 1)["holo"] = map[string]any{"url": holo(d)["url"], "endpointId": holo(d)["endpointId"], "keyFile": holo(d)["keyFile"]}
 		}},
 		{"runInflight 0", "runInflight", func(d map[string]any) { d["runInflight"] = 0 }},
+		{"userInflight 0", "userInflight", func(d map[string]any) { d["userInflight"] = 0 }},
+		{"bodySeconds 0", "bodySeconds", func(d map[string]any) { d["bodySeconds"] = 0 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := loadServerConfig(serveConfigFile(t, tc.edit))
@@ -403,7 +405,8 @@ func TestServeConfigErrors(t *testing.T) {
 			h := cfg.Endpoints[0].Holo
 			paths = append(paths, h.grantsURL())
 			if h.key != "holo-key-claude" || string(cfg.secrets[claudeKeyID]) != claudeSecret || cfg.harness[codexKeyID] != kindCodex ||
-				cfg.RunsPerAccount != 3 || cfg.RunInflight != 16 || cfg.MaxInflight != 4 || cfg.DrainSeconds != 100 {
+				cfg.RunsPerAccount != 3 || cfg.RunInflight != 16 || cfg.MaxInflight != 4 || cfg.DrainSeconds != 100 ||
+				cfg.UserInflight != 16 || cfg.BodySeconds != 60 {
 				t.Errorf("loaded %+v, key %q", cfg, h.key)
 			}
 		}

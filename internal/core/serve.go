@@ -46,7 +46,9 @@ type serverConfig struct {
 	Ops            string           `json:"ops"`
 	RunsPerAccount int              `json:"runsPerAccount"`
 	RunInflight    int              `json:"runInflight"`
+	UserInflight   int              `json:"userInflight"` // a user's keys together, every session
 	MaxInflight    int              `json:"maxInflight"`
+	BodySeconds    int              `json:"bodySeconds"` // from the headers to the body's end
 	DrainSeconds   int              `json:"drainSeconds"`
 	UsageKeepDays  int              `json:"usageKeepDays"`
 	PricesFile     string           `json:"pricesFile"`
@@ -123,8 +125,8 @@ func loadServerConfig(path string) (*serverConfig, error) {
 // loadServerConfigFor is loadServerConfig; withKeys (users' API keys admit too) makes the file and
 // its endpoints optional: a server for the dashboard's users needs neither (plan, scope 1).
 func loadServerConfigFor(path string, withKeys bool) (*serverConfig, error) {
-	cfg := &serverConfig{Listen: ":6661", Ops: ":6663", RunsPerAccount: 3, RunInflight: 16, MaxInflight: 64,
-		DrainSeconds: 100, UsageKeepDays: 30}
+	cfg := &serverConfig{Listen: ":6661", Ops: ":6663", RunsPerAccount: 3, RunInflight: 16, UserInflight: 16, MaxInflight: 64,
+		BodySeconds: 60, DrainSeconds: 100, UsageKeepDays: 30}
 	f, err := os.Open(path)
 	switch {
 	case withKeys && errors.Is(err, os.ErrNotExist):
@@ -150,8 +152,12 @@ func loadServerConfigFor(path string, withKeys bool) (*serverConfig, error) {
 		return nil, fail("runsPerAccount", "negative")
 	case cfg.RunInflight < 1:
 		return nil, fail("runInflight", "below 1")
+	case cfg.UserInflight < 1:
+		return nil, fail("userInflight", "below 1")
 	case cfg.MaxInflight < 1:
 		return nil, fail("maxInflight", "below 1")
+	case cfg.BodySeconds < 1:
+		return nil, fail("bodySeconds", "below 1")
 	case cfg.DrainSeconds < 0:
 		return nil, fail("drainSeconds", "negative")
 	case cfg.UsageKeepDays < 1:
@@ -251,7 +257,10 @@ var refusals = map[string]struct {
 	"websocket":   {http.StatusUpgradeRequired, "invalid_request_error", "use HTTP", 0},
 	"path":        {http.StatusNotFound, "not_found_error", "path not served", 0},
 	"body":        {http.StatusRequestEntityTooLarge, "request_too_large", "request body above 32 MiB", 0},
+	"body-late":   {http.StatusRequestTimeout, "invalid_request_error", "request body not received in time", 0},
 	"run-busy":    {http.StatusTooManyRequests, "rate_limit_error", "too many requests of this run at once", 1},
+	"user-busy":   {http.StatusTooManyRequests, "rate_limit_error", "too many requests of this user at once", 1},
+	"key-runs":    {http.StatusTooManyRequests, "rate_limit_error", "too many sessions of this API key", 1},
 	"no-account":  {http.StatusServiceUnavailable, "overloaded_error", "no account can answer", 60},
 	"key":         {http.StatusUnauthorized, "authentication_error", "API key refused", 0},
 	"key-scope":   {http.StatusForbidden, "permission_error", "the API key may not send model requests (scope inference)", 0},
@@ -301,6 +310,9 @@ type server struct {
 	keys             *KeyAdmission
 	usable           map[string]usableAccounts // by user id, under mu
 	usableGeneration int64                     // grows with every ForgetUsable, under mu
+	userInflight     map[string]int            // by user id: the requests of the user's keys in flight, under mu
+	// bodyWait is how long a request's body may take to arrive (bodySeconds; a test shortens it).
+	bodyWait time.Duration
 }
 
 type runTokenKey struct{}
@@ -310,7 +322,7 @@ func newServer(cfg *serverConfig) *server {
 		runs: map[string]*run{}, ended: map[string]map[string]bool{}, rankings: map[string]rankView{}, benchedHere: map[string]time.Time{},
 		spend: map[string]monthSpend{}, unpricedSeen: map[string]bool{}, standingAt: map[string]time.Time{},
 		grantsOK: map[string]bool{}, grantsAt: map[string]time.Time{}, isolate: map[string]bool{}, holoOutcome: map[string]string{},
-		usable: map[string]usableAccounts{}}
+		usable: map[string]usableAccounts{}, userInflight: map[string]int{}, bodyWait: time.Duration(cfg.BodySeconds) * time.Second}
 	s.backend = s.proxyHandler()
 	s.started = s.now()
 	s.inflightOf = map[string]*atomic.Int64{kindClaude: {}, kindCodex: {}}
@@ -360,6 +372,7 @@ func (s *server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK) // it carries no credential, and nothing goes upstream (fact 9)
 		return
 	}
+	s.bodyDeadline(w, r)
 	defer s.inflightOf[harness].Add(-1)
 	s.inflightOf[harness].Add(1)
 	defer s.inflight.Add(-1)
@@ -431,8 +444,28 @@ func (s *server) leave(worker string) {
 	defer s.mu.Unlock()
 	if r := s.runs[worker]; r != nil {
 		r.inflight--
+		if r.UserID != "" {
+			if s.userInflight[r.UserID]--; s.userInflight[r.UserID] <= 0 {
+				delete(s.userInflight, r.UserID)
+			}
+		}
 	}
 	tellChangeHooks()
+}
+
+// bodyDeadline gives a request's body bodyWait from here to arrive (review round 7): a stalled body
+// would otherwise hold its slot, and its user's, for as long as the client likes. net/http lifts the
+// deadline itself once the body was read to its end (it clears it to watch for the client going
+// away), so an answer streams for as long as it takes (TestServeCutsAStalledBodyNotALongAnswer); a
+// body left unread stays bounded while the server discards it after the handler. A request without a
+// body arms nothing: that watch began before the handler, and an armed deadline would end it and
+// cancel the answer. A writer without deadlines (a test's recorder) leaves the body unbounded in
+// time.
+func (s *server) bodyDeadline(w http.ResponseWriter, r *http.Request) {
+	if r.Body == nil || r.Body == http.NoBody {
+		return
+	}
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(s.bodyWait))
 }
 
 // logPath is a request's path for a log line: escaped, because Go decodes %0A into a newline in
@@ -466,7 +499,7 @@ func (s *server) refuseWith(w http.ResponseWriter, r *http.Request, harness, rea
 	w.WriteHeader(ref.status)
 	var body any
 	switch {
-	case harness == kindCodex && reason == "run-busy":
+	case harness == kindCodex && refusals[reason].status == http.StatusTooManyRequests:
 		// The one 429 codex takes for a throttle and not for a usage limit (codexLimit).
 		body = map[string]any{"error": map[string]string{"message": "vibemon: " + message,
 			"type": "rate_limit_exceeded", "code": "rate_limit_exceeded"}}
@@ -525,7 +558,8 @@ var heldAtExit []func()
 // pass or cut ends (a second signal), and ends in the same order either way: the poll and vault.lock
 // taken and kept, runs.json written.
 func (s *server) run(ctx, cut context.Context, public, ops net.Listener) error {
-	// No read or write timeout: answers stream for minutes.
+	// No read or write timeout: answers stream for minutes. A body has a deadline of its own
+	// (bodyDeadline).
 	pub := &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
 	opsSrv := &http.Server{Handler: s.opsHandler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
 	errs := make(chan error, 2)
