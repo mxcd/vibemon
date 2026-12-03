@@ -285,3 +285,56 @@ func TestTheServerRefreshesNoLoginItIsSent(t *testing.T) {
 		t.Fatalf("a login inside the refresh window: %v, profile asked %d times", err, len(*seen))
 	}
 }
+
+// Review round 6, finding 1: the undo of a setup-token written into an existing login puts back the
+// token only: the login the poll refreshed in the same entry meanwhile stays.
+func TestUndoOfATokenKeepsARefreshedLogin(t *testing.T) {
+	s := quietServe(t)
+	login := &Account{UUID: "u-srv", Email: "srv@x.io", Label: "srv@x.io", HeadlessToken: "sk-ant-oat01-old",
+		OAuth: OAuth{AccessToken: "A0", RefreshToken: "R0", ExpiresAt: time.Now().Add(time.Hour).UnixMilli()}}
+	if err := saveVault(Vault{"u-srv": login}); err != nil {
+		t.Fatal(err)
+	}
+	filing, err := s.AddClaudeToken("srv@x.io", "sk-ant-oat01-new", func(string, bool) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, _ := loadVault()
+	v["u-srv"].OAuth.AccessToken, v["u-srv"].OAuth.RefreshToken = "A1", "R1" // the poll refreshed the login
+	if err := saveVault(v); err != nil {
+		t.Fatal(err)
+	}
+	if err := filing.Undo(); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := loadVault(); v["u-srv"].HeadlessToken != "sk-ant-oat01-old" || v["u-srv"].OAuth.RefreshToken != "R1" {
+		t.Fatalf("after the undo: token %q, refresh token %q", v["u-srv"].HeadlessToken, v["u-srv"].OAuth.RefreshToken)
+	}
+}
+
+// Review round 6, finding 2, against core: two adds of one key undone the last first leave the vault
+// as the first found it; an API key's budget goes back with it.
+func TestTwoAddsOfAKeyUndoneLastFirst(t *testing.T) {
+	s := quietServe(t)
+	admit := func(string, bool) error { return nil }
+	first, err := s.AddAPIKey(kindClaude, "twice", "sk-ant-api03-a", 5, admit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := s.AddAPIKey(kindClaude, "twice", "sk-ant-api03-b", 9, admit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := second.Undo(); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := loadVault(); v["key:twice"] == nil || v["key:twice"].APIKey != "sk-ant-api03-a" || v["key:twice"].BudgetUSD != 5 {
+		t.Fatalf("after the second undo: %+v", v["key:twice"])
+	}
+	if err := first.Undo(); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := loadVault(); v["key:twice"] != nil {
+		t.Fatalf("after both undos the vault holds %+v", v["key:twice"])
+	}
+}

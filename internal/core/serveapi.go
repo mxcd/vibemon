@@ -224,10 +224,13 @@ var errChangedSince = errors.New("changed since the add wrote it: kept as it is"
 
 // undo puts back what the admitted write replaced, under vault.lock: only while ours says the vault
 // still holds what the write brought, so a login the server refreshed since (or anything else that
-// changed it) stays. Every key the write reached gets its entry back, or goes when it had none; home,
-// for a ChatGPT login, is compared and put back under the home's refresh lock as well. What the write
-// moved in prefs (an order or reserve of a merged key) stays.
-func (s *Serve) undo(a *admission, ours func(v Vault) bool, home *homeFiling) func() error {
+// changed it) stays. A key the write created goes; a key it merged away gets its entry back. The
+// account's own key, when it existed, gets back only what the write set (fields: a setup-token, an
+// API key and its budget), so a login the poll refreshed meanwhile in the same entry stays (review
+// round 6, finding 1); without fields (a login, a ChatGPT login's entry) the write set the whole entry
+// and it goes back whole. home, for a ChatGPT login, is compared and put back under the home's refresh
+// lock as well. What the write moved in prefs (an order or reserve of a merged key) stays.
+func (s *Serve) undo(a *admission, account string, ours func(v Vault) bool, fields func(before, now *Account), home *homeFiling) func() error {
 	return func() error {
 		unlock, err := vaultLock(true)
 		if err != nil {
@@ -247,10 +250,14 @@ func (s *Serve) undo(a *admission, ours func(v Vault) bool, home *homeFiling) fu
 			}
 		}
 		for _, key := range a.keys {
-			if held := a.vault[key]; held != nil {
-				v[key] = held
-			} else {
+			held := a.vault[key]
+			switch {
+			case held == nil:
 				delete(v, key)
+			case key == account && fields != nil && v[key] != nil:
+				fields(held, v[key])
+			default:
+				v[key] = held
 			}
 		}
 		if len(v) == 0 {
@@ -301,10 +308,10 @@ func (s *Serve) AddClaudeLogin(raw []byte, check Admit) (*model.Filing, error) {
 	}
 	sent := a.OAuth // the server's path refreshes nothing: what it filed is what came in
 	s.changedVault()
-	return &model.Filing{Key: a.UUID, Undo: s.undo(admitted, func(v Vault) bool {
+	return &model.Filing{Key: a.UUID, Undo: s.undo(admitted, a.UUID, func(v Vault) bool {
 		held := v[a.UUID]
 		return held != nil && held.OAuth.AccessToken == sent.AccessToken && held.OAuth.RefreshToken == sent.RefreshToken
-	}, nil)}, nil
+	}, nil, nil)}, nil
 }
 
 // AddClaudeToken stores a claude setup-token for the email, as add-token does.
@@ -325,9 +332,9 @@ func (s *Serve) AddClaudeToken(email, token string, check Admit) (*model.Filing,
 	}
 	sent := a.HeadlessToken
 	s.changedVault()
-	return &model.Filing{Key: a.UUID, Undo: s.undo(admitted, func(v Vault) bool {
+	return &model.Filing{Key: a.UUID, Undo: s.undo(admitted, a.UUID, func(v Vault) bool {
 		return v[a.UUID] != nil && v[a.UUID].HeadlessToken == sent
-	}, nil)}, nil
+	}, func(before, now *Account) { now.HeadlessToken = before.HeadlessToken }, nil)}, nil
 }
 
 // AddAPIKey stores an API key as an account of its own, as add-key does; a negative budget keeps the
@@ -352,9 +359,9 @@ func (s *Serve) AddAPIKey(kind, name, key string, budget float64, check Admit) (
 	}
 	sent := a.APIKey
 	s.changedVault()
-	return &model.Filing{Key: a.UUID, Undo: s.undo(admitted, func(v Vault) bool {
+	return &model.Filing{Key: a.UUID, Undo: s.undo(admitted, a.UUID, func(v Vault) bool {
 		return v[a.UUID] != nil && v[a.UUID].APIKey == sent
-	}, nil)}, nil
+	}, func(before, now *Account) { now.APIKey, now.BudgetUSD = before.APIKey, before.BudgetUSD }, nil)}, nil
 }
 
 // AddCodexLogin stores the ChatGPT login of an auth.json, as codex add --auth-stdin does; email, when
@@ -375,7 +382,7 @@ func (s *Serve) AddCodexLogin(raw []byte, email string, check Admit) (*model.Fil
 	}
 	key := codexKey(codexEmailOfHome(home))
 	s.changedVault()
-	return &model.Filing{Key: key, Undo: s.undo(admitted, func(v Vault) bool { return v[key] != nil }, filed)}, nil
+	return &model.Filing{Key: key, Undo: s.undo(admitted, key, func(v Vault) bool { return v[key] != nil }, nil, filed)}, nil
 }
 
 // Remove forgets the account, as remove does; a Codex home stays on disk.
