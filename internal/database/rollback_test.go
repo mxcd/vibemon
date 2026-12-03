@@ -3,6 +3,7 @@ package database_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/govengers/livewire"
@@ -44,5 +45,16 @@ func TestOnRollbackRunsOnlyWhenNothingCommits(t *testing.T) {
 	}
 	if err := transaction.Rollback(ctx); err != nil || runs != 1 {
 		t.Fatalf("a Rollback after the commit: %v, ran %d times", err, runs)
+	}
+	// review round 6, finding 2: the work registered last runs first
+	var order []int
+	_ = db.InTransaction(ctx, func(ctx context.Context) error {
+		for i := range 3 {
+			db.OnRollback(ctx, func() { order = append(order, i) })
+		}
+		return failed
+	})
+	if !slices.Equal(order, []int{2, 1, 0}) {
+		t.Fatalf("rollback work ran in the order %v", order)
 	}
 }

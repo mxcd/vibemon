@@ -89,14 +89,15 @@ func (t *Transaction) Rollback(context.Context) error {
 	return nil
 }
 
-// undo runs the rollback work once.
+// undo runs the rollback work once, the last registered first: two adds of one key in a batch are
+// put back in the order that restores what the first one found (review round 6, finding 2).
 func (t *Transaction) undo() {
 	t.mutex.Lock()
 	work := t.onRollback
 	t.onRollback = nil
 	t.mutex.Unlock()
-	for _, run := range work {
-		run()
+	for i := len(work) - 1; i >= 0; i-- {
+		work[i]()
 	}
 }
 

@@ -135,6 +135,7 @@ func (p *fakePool) add(account model.PoolAccount, admit service.Admit) (*model.F
 	if p.filedBy == nil {
 		p.filedBy = map[string]int{}
 	}
+	filedBefore := p.filedBy[account.Key]
 	p.filedBy[account.Key] = filing // marks the entry this add filed
 	var before *model.PoolAccount
 	if index >= 0 {
@@ -153,8 +154,10 @@ func (p *fakePool) add(account model.PoolAccount, admit service.Admit) (*model.F
 			return errors.New("changed since the add")
 		case before != nil:
 			p.accounts[at] = *before
+			p.filedBy[account.Key] = filedBefore
 		default:
 			p.accounts = slices.Delete(p.accounts, at, at+1)
+			delete(p.filedBy, account.Key)
 		}
 		return nil
 	}

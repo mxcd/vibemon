@@ -407,3 +407,21 @@ func rolledBackAddLeavesNoForeignAccount(t *testing.T, databaseURL string) {
 		t.Fatalf("carol reaches the key through the old share: %v", emails)
 	}
 }
+
+// Review round 6, finding 2: a batch that adds one key twice and then fails leaves the vault as it
+// found it: the second add is put back first, so the first one's undo finds its own entry again.
+func TestABatchThatAddsAKeyTwiceAndFailsLeavesNothing(t *testing.T) {
+	app := startTestApplication(t, "")
+	bob := app.signIn(t, "bob")
+	status, body := bob.do(http.MethodPost, "/api/v1/batch", []map[string]any{
+		{"target": "addAccount", "body": map[string]any{"kind": "claude", "method": "key", "credential": "sk-ant-api03-a", "name": "twice"}},
+		{"target": "addAccount", "body": map[string]any{"kind": "claude", "method": "key", "credential": "sk-ant-api03-b", "name": "twice"}},
+		{"target": "shareAccount", "params": map[string]string{"id": "key:no-such"}, "body": map[string]any{"userId": bob.me()}},
+	})
+	if status < 400 {
+		t.Fatalf("the batch with a failing call: %d %s", status, body)
+	}
+	if slices.ContainsFunc(app.pool.Accounts(), func(account model.PoolAccount) bool { return account.Key == "key:twice" }) {
+		t.Fatal("the vault kept a credential of the rolled back batch")
+	}
+}
