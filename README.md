@@ -597,6 +597,12 @@ example. `serve` exits with a message that names the field when anything in it i
 
 holo's "Add endpoint" dialog prints the entry of `endpoints[]` with the paths left to you.
 
+The proxy's bounds sit in the same file, and their defaults need none: `maxInflight` (64) requests in
+flight on the server, `userInflight` (16) of one user's keys together, `runInflight` (16) of one
+session; a key keeps at most 32 sessions. Above the server's bound a request gets 503, above the
+others 429, and the client retries. A request's body has `bodySeconds` (60) from its headers to
+arrive, or the request ends with 408; the answer then streams for as long as it takes.
+
 ### Users, accounts and keys
 
 - Whoever passes the IdP is a user; `VIBEMON_ADMIN_EMAILS` makes admins, and admins make more in the
@@ -894,8 +900,7 @@ home would refresh the login). Then start the app again
 
 **When a call fails, gets no answer, or you stop halfway.** An add the server received runs to its
 end whatever the client does, and it can wait behind a poll for a while. Its end is in the audit
-log: an `addAccount` entry with status 201 (it added the account) or one that "tried to add an
-account" (it did not). Until that entry is there, the add may still be running: keep the Mac's
+log, an `addAccount` entry; until it is there, the add may still be running: keep the Mac's
 refreshers stopped and do not send it again.
 
 ```sh
@@ -903,7 +908,20 @@ curl -sS "$SERVER/api/v1/audit" -H "X-API-Key: $KEY" | jq '.items[] | select(.ac
   | {at, status, summary}'
 ```
 
-An account the server added is the server's from that moment: go on with steps 4 and 5. Never post
+Whether the server took the credential is what it holds, not what the call or the audit entry says:
+on PostgreSQL a credential the add filed stays filed when the rest of the call fails afterwards, so
+an entry that "tried to add an account" does not prove the server lacks it. Once the add has ended,
+ask the server, a few seconds later (the poll publishes a new account): the account is the server's
+when the overview lists its `id` with your user as `ownerId`.
+
+```sh
+ME=$(curl -sS "$SERVER/api/v1/me" -H "X-API-Key: $KEY" | jq -r .id)
+curl -sS "$SERVER/api/v1/overview" -H "X-API-Key: $KEY" | jq --arg id "$ID" --arg me "$ME" \
+  '[.accounts[] | select(.id == $id)] | {held: length > 0, yours: any(.ownerId == $me)}'
+```
+
+An account the server holds is the server's from that moment, whatever the call answered: go on
+with steps 4 and 5. Only an add that ended without the account listed did not take it. Never post
 a ChatGPT login again once the server may have refreshed it; it refuses one older than what it
 holds. Stopping halfway, remove every account the server added on the Mac (step 5) before the menu
 bar app or `vibemon proxy` starts again. The app must not start while an account the server took is

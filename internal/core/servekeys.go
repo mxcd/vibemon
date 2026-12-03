@@ -37,7 +37,9 @@ var (
 const keyRunIdle = 24 * time.Hour
 
 // keyRunsMaximum bounds the live runs of one key (review round 1, finding 19): every new session id
-// makes a run, and a run fills an account's share of live runs and lives in runs.json.
+// makes a run, and a run fills an account's share of live runs and lives in runs.json. It bounds how
+// many sessions a key keeps, not how much it sends: what a user's keys have in flight together is
+// bounded by userInflight (review round 7), and one session's by runInflight.
 const keyRunsMaximum = 32
 
 // usableFor caches a user's usable accounts briefly: pick runs per request and per move, and a share
@@ -100,23 +102,53 @@ func (s *server) serveKey(w http.ResponseWriter, r *http.Request, harness, text 
 		s.refuse(w, r, harness, reason, &tok)
 		return
 	}
-	if !s.enterAs(tok, userID, keyID) {
-		s.refuse(w, r, harness, "run-busy", &tok)
+	if refusal := s.enterAs(tok, userID, keyID); refusal != "" {
+		s.refuse(w, r, harness, refusal, &tok)
 		return
 	}
 	defer s.leave(tok.Worker)
+	// Before the body (review round 7): a user without an account is answered without reading it.
+	placeable, err := s.placeable(r.Context(), tok.Worker)
+	if err != nil {
+		s.proxyError(w, r, tok, err)
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, retryBodyMax)
 	r.Header.Del("Authorization") // the key never goes upstream: attempt sets the account's credential
 	r.Header.Del("X-Api-Key")
-	s.backend.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), runTokenKey{}, tok)))
+	ctx := context.WithValue(r.Context(), runTokenKey{}, tok)
+	s.backend.ServeHTTP(w, r.WithContext(context.WithValue(ctx, placementKey{}, placement{placeable})))
+}
+
+// placementKey carries the accounts serveKey found a request may be placed on to RoundTrip, so a
+// request asks once (a lookup older than a ForgetUsable is never cached, so a second one would ask
+// the database again).
+type placementKey struct{}
+
+type placement struct{ placeable func(key string) bool }
+
+// placeableFor is what the request found before its body, else placeable: a request that did not
+// come through serveKey still asks.
+func (s *server) placeableFor(ctx context.Context, worker string) (func(key string) bool, error) {
+	if p, ok := ctx.Value(placementKey{}).(placement); ok {
+		return p.placeable, nil
+	}
+	return s.placeable(ctx, worker)
 }
 
 // enterAs is enter for a key's run: the run records its user and key, and lives keyRunIdle after
-// its last request.
-func (s *server) enterAs(tok runToken, userID, keyID string) bool {
+// its last request. It answers the refusal's reason, "" when the request may go on: user-busy when
+// the user's keys have userInflight requests in flight, key-runs above the key's bound of live runs,
+// run-busy when the session has runInflight in flight.
+func (s *server) enterAs(tok runToken, userID, keyID string) string {
 	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// First, so a refused request makes no run: one user's keys never take more than their share of
+	// the server's maxInflight, whatever their bodies or answers take (review round 7).
+	if s.userInflight[userID] >= s.cfg.UserInflight {
+		return "user-busy"
+	}
 	r := s.runs[tok.Worker]
 	// A new run, and one that comes back after it went idle, count against the key's bound (review
 	// round 2, I); a live one goes on.
@@ -128,7 +160,7 @@ func (s *server) enterAs(tok runToken, userID, keyID string) bool {
 			}
 		}
 		if live >= keyRunsMaximum {
-			return false
+			return "key-runs"
 		}
 	}
 	if r == nil {
@@ -136,12 +168,13 @@ func (s *server) enterAs(tok runToken, userID, keyID string) bool {
 		s.runs[tok.Worker] = r
 	}
 	if r.inflight >= s.cfg.RunInflight {
-		return false
+		return "run-busy"
 	}
 	r.inflight++
+	s.userInflight[userID]++
 	r.Expires, r.LastAt, s.dirty = now.Add(keyRunIdle).Unix(), now, true
 	defer tellChangeHooks()
-	return true
+	return ""
 }
 
 // usableAccounts is a user's usable accounts as Usable last answered them.
@@ -153,7 +186,7 @@ type usableAccounts struct {
 
 // placeable is what a run may be placed on: nil (every account) for a holo run or an admin's key,
 // the user's usable accounts otherwise. An error when they cannot be read refuses the request rather
-// than place it on an account the user may not use.
+// than place it on an account the user may not use; a user without any is a noAccountError.
 func (s *server) placeable(ctx context.Context, worker string) (func(key string) bool, error) {
 	s.mu.Lock()
 	userID := ""
@@ -180,8 +213,11 @@ func (s *server) placeable(ctx context.Context, worker string) (func(key string)
 		}
 		s.mu.Unlock()
 	}
-	if cached.every {
+	switch {
+	case cached.every:
 		return nil, nil
+	case len(cached.accounts) == 0:
+		return nil, &noAccountError{}
 	}
 	return func(key string) bool { return cached.accounts[key] }, nil
 }

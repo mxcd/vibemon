@@ -54,12 +54,19 @@ func TestMovingAnAccountThroughTheAPI(t *testing.T) {
 	send(http.MethodPut, "/api/v1/order/claude", map[string]any{"keys": []string{added.ID, "auto"}}, http.StatusNoContent)
 	var overview overviewBody
 	_ = json.Unmarshal(send(http.MethodGet, "/api/v1/overview", nil, http.StatusOK), &overview)
-	reserves := map[string]float64{}
+	reserves, owners := map[string]float64{}, map[string]string{}
 	for _, account := range overview.Accounts {
-		reserves[account.ID] = account.Reserve
+		reserves[account.ID], owners[account.ID] = account.Reserve, account.OwnerID
 	}
 	if reserves["codex:moved@example.com"] != 20 || reserves[added.ID] != 10 || !slices.Equal(overview.Order, []string{added.ID, "auto"}) {
 		t.Fatalf("overview: %+v", overview)
+	}
+	// How the README tells that the server holds an account whatever the call answered: listed with
+	// the key's user as its owner.
+	var me struct{ ID string }
+	_ = json.Unmarshal(send(http.MethodGet, "/api/v1/me", nil, http.StatusOK), &me)
+	if me.ID == "" || owners[added.ID] != me.ID || owners["codex:moved@example.com"] != me.ID {
+		t.Fatalf("owners %v, the key's user %q", owners, me.ID)
 	}
 }
 

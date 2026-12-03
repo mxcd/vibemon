@@ -3,12 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,15 +22,31 @@ import (
 )
 
 // engineCharts draws the rundown with core's engine: Serve.Charts, its chart cache under one
-// process-wide lock and the history read on the store serve uses. It counts the reads it answers.
+// process-wide lock and the history read on the store serve uses. It counts the draws that finished
+// and keeps the failures.
 type engineCharts struct {
-	engine *core.Serve
-	calls  atomic.Int64
+	engine   *core.Serve
+	mu       sync.Mutex
+	answered int
+	failures []error
 }
 
 func (e *engineCharts) Charts(ctx context.Context, rangeID string, gauges []string) ([]model.ChartRow, error) {
-	e.calls.Add(1)
-	return e.engine.Charts(ctx, rangeID, gauges)
+	rows, err := e.engine.Charts(ctx, rangeID, gauges)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err != nil {
+		e.failures = append(e.failures, err)
+	} else {
+		e.answered++
+	}
+	return rows, err
+}
+
+func (e *engineCharts) outcomes() (answered int, failures []error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.answered, slices.Clone(e.failures)
 }
 
 // Review round 5, finding 1: on PostgreSQL rundown reads never wedge the pool. Each read holds its
@@ -97,11 +114,20 @@ func TestRundownReadsLeaveThePoolUsable(t *testing.T) {
 			}
 		})
 	}
-	before := charts.calls.Load()
+	// Review round 7, finding 3: the six reruns have drawn their charts, not merely begun, before
+	// anything else asks; a rerun that failed fails the test.
+	before, _ := charts.outcomes()
 	app.pool.changed() // what a poll publishes: every subscription runs again
-	for deadline := time.Now().Add(20 * time.Second); charts.calls.Load() < before+6; time.Sleep(20 * time.Millisecond) {
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		answered, failures := charts.outcomes()
+		if len(failures) > 0 {
+			t.Fatalf("a rerun's charts: %v", errors.Join(failures...))
+		}
+		if answered >= before+6 {
+			break
+		}
 		if time.Now().After(deadline) {
-			t.Fatalf("the subscriptions ran again %d of 6 times", charts.calls.Load()-before)
+			t.Fatalf("the subscriptions' reruns drew %d of 6 charts", answered-before)
 		}
 	}
 

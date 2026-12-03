@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -49,25 +50,39 @@ func (s *server) proxyHandler() http.Handler {
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			tok, _ := r.Context().Value(runTokenKey{}).(runToken)
-			harness := harnessOf(r.URL.EscapedPath())
-			var tooLarge *http.MaxBytesError
-			var none *noAccountError
-			switch {
-			case errors.As(err, &tooLarge):
-				s.refuse(w, r, harness, "body", &tok) // a chunked body found too large while it was read
-			case errors.As(err, &none):
-				retry := 60
-				if !none.until.IsZero() {
-					retry = max(1, min(retry, int(none.until.Sub(s.now()).Seconds())))
-				}
-				s.refuseWith(w, r, harness, "no-account", &tok, retry, none.Error())
-			default:
-				log.Printf("vibemon serve: %s %s %d worker=%s (%v)", r.Method, logPath(r), http.StatusBadGateway, tok.Worker, err)
-				w.WriteHeader(http.StatusBadGateway)
-			}
+			s.proxyError(w, r, tok, err)
 		},
 	}
 }
+
+// proxyError answers an admitted request that got no answer from upstream: a body too large or too
+// late, no account, else 502.
+func (s *server) proxyError(w http.ResponseWriter, r *http.Request, tok runToken, err error) {
+	harness := harnessOf(r.URL.EscapedPath())
+	var tooLarge *http.MaxBytesError
+	var none *noAccountError
+	switch {
+	case errors.As(err, &tooLarge):
+		s.refuse(w, r, harness, "body", &tok) // a chunked body found too large while it was read
+	case errors.As(err, new(*requestBodyError)) && errors.Is(err, os.ErrDeadlineExceeded):
+		s.refuse(w, r, harness, "body-late", &tok) // bodyDeadline
+	case errors.As(err, &none):
+		retry := 60
+		if !none.until.IsZero() {
+			retry = max(1, min(retry, int(none.until.Sub(s.now()).Seconds())))
+		}
+		s.refuseWith(w, r, harness, "no-account", &tok, retry, none.Error())
+	default:
+		log.Printf("vibemon serve: %s %s %d worker=%s (%v)", r.Method, logPath(r), http.StatusBadGateway, tok.Worker, err)
+		w.WriteHeader(http.StatusBadGateway)
+	}
+}
+
+// requestBodyError is a failure to read the client's body, told apart from upstream's failures.
+type requestBodyError struct{ err error }
+
+func (e *requestBodyError) Error() string { return "the request's body: " + e.err.Error() }
+func (e *requestBodyError) Unwrap() error { return e.err }
 
 // credential is what one attempt goes out with.
 type credential struct {
@@ -256,14 +271,14 @@ func (s *server) RoundTrip(req *http.Request) (*http.Response, error) {
 	kind := harnessOf(req.URL.EscapedPath())
 	body, replay, err := keepBody(req)
 	if err != nil {
-		return nil, err
+		return nil, &requestBodyError{err}
 	}
 	family := ""
 	if kind == kindClaude {
 		family = modelFamily(requestModel(body)) // codex's body is zstd: nothing is read from it
 	}
 	refused := map[string]bool{}
-	placeable, err := s.placeable(req.Context(), tok.Worker)
+	placeable, err := s.placeableFor(req.Context(), tok.Worker)
 	if err != nil {
 		return nil, err
 	}
