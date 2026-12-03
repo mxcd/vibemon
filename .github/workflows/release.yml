@@ -104,8 +104,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Only the binaries: build-push-action uploads its build record (*.dockerbuild) as an artifact
+      # of the same run, which is no zip and fails a download of every artifact.
       - uses: actions/download-artifact@v4
         with:
+          pattern: vibemon-*
           path: dist
           merge-multiple: true
       - env:
