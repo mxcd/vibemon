@@ -50,7 +50,7 @@ The macOS menu bar app, its plain-HTML panel and settings window, a bare `vibemo
 | D13 | serve keeps its usage history in the database (`usage_samples`, 28 days), through a `HistoryStore` core consults; a `history.jsonl` in the state directory is moved in once at the start. The desktop keeps the file. | Scope addition 3. serve wrote its polls to `history.jsonl` until it had a database, so the import at the start keeps an upgraded server's charts; a Mac's history is loaded by SQL (D14). The charts read it beside the transaction of the read that asks for them (`Database.Aside`, review round 5). |
 | D14 | Moving a Mac's accounts to a server is not part of the app (MaPa, 03.12.2026). An operator adds each account through the write API (`addAccount` with method `login`, `token` or `key`; `setReserve`, `setOrder` with an admin's key), checks that the server polls it, then removes it on the Mac with `vibemon remove`; the Mac's `history.jsonl` is loaded once into `usage_samples` by SQL. The README's "Moving accounts to a server" names the payloads, the order and the history mapping. The handover built in phase 9 and hardened in review rounds 1 to 3 is removed: `vibemon handover`, `POST /api/v1/handover` and `/handover/status`, the bundle with its transfer id and receipt, the transfer id on vault entries, and `exec`'s per-account turn lock with the re-read of the account under it, which only the handover took. What those rounds added to the write API stays: the admission under vault.lock (`writableBy`, `claimFresh` through `Database.Exclusive`), a removed ChatGPT login's `auth.json` deleted under its refresh lock, the server's removal failing closed without vault.lock. `vibemon remote` keeps the handover's https-only, no-redirect client. | A one-time move of a handful of accounts does not carry a protocol of its own with a lock in `exec`; the write API already decides ownership under vault.lock, and the operator holds the one-refresher rule by the order of the steps. |
 | D15 | The Mac as a client: Claude Code and codex point at the server with an inference key (`vibemon remote env`), `vibemon remote status` reads the overview with a read key. The menu bar panel does not follow a server. | Works with phase 6 as built; the panel's remote mode is a change to the desktop app the order keeps unchanged. |
-| D16 | The image: `docker/vibemon.Dockerfile` (bun, then Go cross-compiled with `CGO_ENABLED=0`, distroless nonroot 65532, `/data` volume), `deploy/vibemon.yaml` as an example. Release on a tag `v*`: tests, the image to `ghcr.io/mxcd/vibemon` (version, tag, `sha-<short>`, amd64 and arm64), linux and darwin binaries, the GitHub release. | Scope additions 1 and 2. |
+| D16 | The image: `docker/vibemon.Dockerfile` (bun, then Go cross-compiled with `CGO_ENABLED=0`, distroless nonroot 65532, `/data` volume, base images pinned by digest), `deploy/kubernetes/` as the example deployment (`deploy/vibemon.yaml` was folded into it at the release merge, below). Release on a tag `v*`: tests, the image to `ghcr.io/mxcd/vibemon` (version, tag, `sha-<short>`, `latest` for a release that is no pre-release, amd64 and arm64), linux and darwin binaries, the GitHub release. `release.yml` is the only workflow that pushes the image. | Scope additions 1 and 2. |
 
 ## Connections beside a transaction (review round 5)
 
@@ -114,6 +114,29 @@ anything is served.
    keys, Users, Audit; the generated client; embedded build; Playwright e2e against a test server
    with the in-test OIDC issuer.
 8. **Docs**: README, CLAUDE.md, this plan's status.
+
+## Release merge with main (03.12.2026, branch `release/v0.5.0`)
+
+main got packages 8 (the image of the run tokens alone, its publish on a tag, `deploy/`, the alert
+rules, and the serve fix a954ecb) and 9 (server mode docs) while this branch ran. The merge keeps:
+
+- **The serve fix in the new layout.** `loadState` (a vault that does not parse refuses the start, a
+  torn `runs.json` is set aside: `resetRuns`, `vibemon_state_reset_total`) is what `OpenServe`
+  loads; `Serve.Run` reads every endpoint's ended runs once (`firstGrants`, 10 s) before the public
+  listener admits. `cmdServe` stays removed. `TestOpenServeStartsFromItsState` and
+  `TestServeRunReadsGrantsBeforeAdmitting` hold the path `cmd/vibemon` takes.
+- **One image, one publish path.** `docker/vibemon.Dockerfile` and `release.yml`; main's root
+  `Dockerfile` and ci.yml's `publish` job (the same `ghcr.io/mxcd/vibemon` tags on the same tag push)
+  are removed. From them: the base images and the release's actions pinned by digest and commit,
+  `latest` only for a release, ci.yml's `image` job (both platforms, never pushed) now on
+  `docker/vibemon.Dockerfile`. The image sets `VIBEMON_CONFIG=/config/server.json` (optional with an
+  IdP) and keeps `VIBEMON_WEB=off`.
+- **One example deployment.** `deploy/kubernetes/` (kustomize, network policy, the claim ArgoCD
+  never prunes, `deploy/argocd-application.yaml`) with the branch's environment as a Secret
+  `vibemon-env`; `deploy/vibemon.yaml` is gone. `deploy/server.example.json` stays: `server.json`
+  still holds holo's endpoints.
+- **The docs.** README "Server mode" is one section for both clients (holo's run tokens and the
+  dashboard's users); CLAUDE.md keeps main's server rules beside the branch's layers.
 
 ## Out of scope (named so nobody assumes them)
 

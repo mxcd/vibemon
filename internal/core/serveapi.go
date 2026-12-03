@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/mxcd/vibemon/internal/model"
 )
@@ -34,7 +35,8 @@ type ServeOptions struct {
 }
 
 // Serve is an opened vibemon serve: its configuration read, serve.lock held, both listeners bound,
-// its runs loaded.
+// its state loaded (loadState: a vault that does not read refuses the start, a torn runs.json is set
+// aside).
 type Serve struct {
 	server        *server
 	public, ops   net.Listener
@@ -74,7 +76,7 @@ func OpenServe(options *ServeOptions) (*Serve, error) {
 		return nil, err
 	}
 	s := newServer(cfg)
-	if err := s.loadRuns(); err != nil {
+	if err := s.loadState(); err != nil {
 		public.Close()
 		ops.Close()
 		release()
@@ -96,9 +98,10 @@ func (s *Serve) AddReadiness(check func(context.Context) error) { s.server.ready
 // AddMetrics appends more metrics to the ops listener's /metrics, after serve's own.
 func (s *Serve) AddMetrics(write func(io.Writer) error) { s.server.moreMetrics = write }
 
-// Run starts the poll, the loopback dashboard (unless VIBEMON_WEB is off) and holo's exchange, and
-// serves until ctx ends (the first SIGTERM), then drains until the streams finish, drainSeconds pass
-// or cut ends (a second signal), as cmdServe did.
+// Run starts the poll and the loopback dashboard (unless VIBEMON_WEB is off), reads every holo
+// endpoint's ended runs once before the public listener admits (firstGrants, at most 10 s), starts
+// holo's exchange, and serves until ctx ends (the first SIGTERM), then drains until the streams
+// finish, drainSeconds pass or cut ends (a second signal), as cmdServe did.
 func (s *Serve) Run(ctx, cut context.Context) error {
 	defer s.release()
 	go s.server.mon.loop()
@@ -106,6 +109,7 @@ func (s *Serve) Run(ctx, cut context.Context) error {
 		go s.server.mon.serveWeb()
 	}
 	log.Printf("vibemon serve %s: public listener %s, ops %s, %d endpoint(s)", version, s.PublicAddress, s.OpsAddress, len(s.server.cfg.Endpoints))
+	s.server.firstGrants(10 * time.Second) // the public listener queues connections meanwhile, admitting none
 	go s.server.holoLoops(ctx)
 	err := s.server.run(ctx, cut, s.public, s.ops)
 	log.Printf("vibemon serve: stopped")

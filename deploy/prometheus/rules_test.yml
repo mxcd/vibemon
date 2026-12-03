@@ -1,0 +1,111 @@
+# promtool test rules rules_test.yml (just rules-test)
+rule_files: [rules.yml]
+evaluation_interval: 1m
+tests:
+  # A factory ramping up with holo acknowledging every push: quiet.
+  - interval: 1m
+    input_series:
+      - series: vibemon_usage_unreported_runs
+        values: '1+0.05x180'
+      - series: 'vibemon_holo_calls_total{call="usage",outcome="ok"}'
+        values: '0+1x180'
+    alert_rule_test:
+      - eval_time: 150m
+        alertname: VibemonUsageUnreported
+        exp_alerts: []
+  # Before holo's release 2b: steady traffic, the usage calls answer 404 (refused, acknowledged),
+  # a few runs wait between two pushes: quiet.
+  - interval: 1m
+    input_series:
+      - series: vibemon_usage_unreported_runs
+        values: '2x180'
+      - series: 'vibemon_holo_calls_total{call="usage",outcome="refused"}'
+        values: '0+1x180'
+    alert_rule_test:
+      - eval_time: 150m
+        alertname: VibemonUsageUnreported
+        exp_alerts: []
+  # The target down: VibemonDown, and the per-harness absence rules with it.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="vibemon",instance="vibemon:6663"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: VibemonDown
+        exp_alerts:
+          - exp_labels: {job: vibemon, instance: "vibemon:6663"}
+  # holo refuses usage for good, a constant backlog: fires.
+  - interval: 1m
+    input_series:
+      - series: vibemon_usage_unreported_runs
+        values: '5x180'
+      - series: 'vibemon_holo_calls_total{call="usage",outcome="failed"}'
+        values: '0+1x180'
+    alert_rule_test:
+      - eval_time: 150m
+        alertname: VibemonUsageUnreported
+        exp_alerts:
+          - exp_labels: {}
+  # Every claude account dead; no codex account at all.
+  - interval: 1m
+    input_series:
+      - series: 'vibemon_account_usable{harness="claude",account="a@x.io"}'
+        values: '0x20'
+      - series: 'vibemon_account_needs_login{harness="claude",account="a@x.io"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: VibemonNoUsableAccount
+        exp_alerts:
+          - exp_labels: {harness: claude}
+      - eval_time: 10m
+        alertname: VibemonCredentialDead
+        exp_alerts:
+          - exp_labels: {harness: claude, account: a@x.io}
+      - eval_time: 10m
+        alertname: VibemonNoAccount
+        exp_alerts:
+          - exp_labels: {harness: codex}
+  # A torn runs.json at start: the counter's first sample is already 1.
+  - interval: 1m
+    input_series:
+      - series: 'vibemon_state_reset_total{file="runs.json"}'
+        values: '1x30'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: VibemonStateReset
+        exp_alerts:
+          - exp_labels: {file: runs.json}
+  # The first unpriced answer after a restart (first sample already above 0): fires for an hour,
+  # then quiet while the count stays; it fires again when it grows.
+  - interval: 1m
+    input_series:
+      - series: 'vibemon_usage_unpriced_tokens_total{harness="claude"}'
+        values: '_x10 500x100 800x30'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: VibemonUnpricedModel
+        exp_alerts:
+          - exp_labels: {harness: claude}
+      - eval_time: 100m
+        alertname: VibemonUnpricedModel
+        exp_alerts: []
+      - eval_time: 115m
+        alertname: VibemonUnpricedModel
+        exp_alerts:
+          - exp_labels: {harness: claude}
+  # Holo healthy: quiet.
+  - interval: 1m
+    input_series:
+      - series: vibemon_holo_grants_age_seconds
+        values: '0+0x20'
+      - series: 'vibemon_holo_calls_total{call="grants",outcome="ok"}'
+        values: '0+6x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: VibemonHoloGrantsStale
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: VibemonHoloConfigError
+        exp_alerts: []

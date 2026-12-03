@@ -605,5 +605,15 @@ func serveLock() (release func(), err error) {
 	return func() { f.Close() }, nil
 }
 
+// loadState reads the state serve starts from. A vault that does not read refuses the start: it holds
+// every login, and setting it aside would lose them (its message names the way out). A torn runs.json
+// is set aside instead (resetRuns).
+func (s *server) loadState() error {
+	if _, err := loadVault(); err != nil {
+		return err
+	}
+	return s.loadRuns()
+}
+
 // cmdServe is gone from here: cmd/vibemon bootstraps vibemon serve (OpenServe, Serve.Run) with the
 // dashboard and API around it.

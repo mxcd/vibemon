@@ -59,6 +59,23 @@ dashboard-e2e shots="":
     (cd web && bun e2e/dashboard.ts "$(cat "$dir/addr")" "{{shots}}")
     wait $pid || { cat "$dir/server.log" >&2; exit 1; }
 
+# The container image of vibemon serve (docker/vibemon.Dockerfile: the dashboard, then the binary)
+# for this machine's platform; CI builds amd64 and arm64 with docker. Apple's container CLI where it
+# is installed (a Mac), docker everywhere else.
+image:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if command -v container >/dev/null; then build=(container build); else build=(docker build); fi
+    "${build[@]}" -f docker/vibemon.Dockerfile --build-arg VERSION={{version}} -t vibemon:{{version}} .
+
+# The alert rules of deploy/prometheus against their tests: promtool in a container (Apple's
+# container CLI where it is installed, docker everywhere else, CI included).
+rules-test:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if command -v container >/dev/null; then run=(container run); else run=(docker run); fi
+    "${run[@]}" --rm -v "$PWD/deploy/prometheus":/r:ro -w /r --entrypoint promtool prom/prometheus:v3.5.0 test rules rules_test.yml
+
 run: build
     ./{{bin}}
 

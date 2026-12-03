@@ -1,7 +1,11 @@
 package core
 
 import (
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -254,5 +258,39 @@ func TestLiveRunsForgetIdleOnes(t *testing.T) {
 	}
 	if n := s.liveCountsLocked("", time.Now())["u-b@x.io"]; n != 1 {
 		t.Fatalf("b holds one live run, got %d", n)
+	}
+}
+
+// A runs.json that does not parse is set aside and serve starts with an empty table; a vault that
+// does not parse still refuses the start.
+func TestCorruptRunsAreSetAside(t *testing.T) {
+	logs := captureLog(t)
+	s := pickServe(t, Vault{"key:spendy": {UUID: "key:spendy", Email: "spendy", APIKey: "sk-ant-api-x", BudgetUSD: 10}}, prefs{})
+	if err := os.WriteFile(runsPath(), []byte(`{"runs": {"torn`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.loadState(); err != nil {
+		t.Fatalf("a torn runs.json must not stop serve: %v", err)
+	}
+	if _, err := os.Stat(runsPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("runs.json must be moved away: %v", err)
+	}
+	aside, _ := filepath.Glob(runsPath() + ".corrupt-*")
+	if len(aside) != 1 || !strings.Contains(logs.String(), aside[0]) {
+		t.Fatalf("the torn file is kept beside it and named in the log: %v\n%s", aside, logs)
+	}
+	if raw, _ := os.ReadFile(aside[0]); string(raw) != `{"runs": {"torn` {
+		t.Errorf("kept as it was: %q", raw)
+	}
+	if len(s.runs) != 0 || s.metrics.get("vibemon_state_reset_total", "file", "runs.json") != 1 ||
+		!strings.Contains(logs.String(), "spendy") || !strings.Contains(logs.String(), ".corrupt-") {
+		t.Fatalf("an empty table, the counter, the log naming the path and the key account:\n%s", logs)
+	}
+
+	if err := secrets.write(vaultService, `{torn`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.loadState(); err == nil || !strings.Contains(err.Error(), "vault is corrupt") {
+		t.Fatalf("a torn vault must refuse the start: %v", err)
 	}
 }

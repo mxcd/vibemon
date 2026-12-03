@@ -1,5 +1,12 @@
+# The build context of docker/vibemon.Dockerfile needs go.mod, go.sum, cmd/, internal/ (with the
+# committed internal/web/dist) and web/ (the dashboard's sources; the image builds it again).
 .git
-web/node_modules
-vibemon
+.github
+.claude
+/vibemon
 *.app
+deploy
 docs
+hack
+web/node_modules
+.dockerignore

@@ -69,8 +69,7 @@ func (s *server) holoLoops(ctx context.Context) {
 		}
 	}
 	var grants sync.WaitGroup
-	grants.Go(func() {
-		s.readGrants(ctx)
+	grants.Go(func() { // the first read ran before the listener admitted (firstGrants)
 		every(grantsIn, func() { s.readGrants(ctx) })
 	})
 	every(usageIn, func() {
@@ -78,6 +77,29 @@ func (s *server) holoLoops(ctx context.Context) {
 		s.retain()
 	})
 	grants.Wait() // returns only when both loops have ended
+}
+
+// firstGrants reads every endpoint's ended workers once before the public listener admits, so a
+// token of a run holo ended is refused from the first request even when runs.json was lost. Bounded
+// by within: a holo that does not answer is logged and admission starts with the list runs.json kept.
+func (s *server) firstGrants(within time.Duration) {
+	if len(s.cfg.holos) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), within)
+	defer cancel()
+	s.readGrants(ctx)
+	s.mu.Lock()
+	var missing []string
+	for _, h := range s.cfg.holos {
+		if !s.grantsOK[h.EndpointID] {
+			missing = append(missing, h.EndpointID)
+		}
+	}
+	s.mu.Unlock()
+	if len(missing) > 0 {
+		log.Printf("vibemon serve: no grants read for endpoint(s) %v before start; admitting with the last stored list", missing)
+	}
 }
 
 // holoCall sends one request with the endpoint's key and reads the answer (at most 1 MiB).

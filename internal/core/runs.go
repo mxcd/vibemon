@@ -245,7 +245,7 @@ func (s *server) loadRuns() error {
 	}
 	var f runsFile
 	if err := json.Unmarshal(raw, &f); err != nil {
-		return fmt.Errorf("%s: %w", runsPath(), err)
+		return s.resetRuns(err)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -261,6 +261,31 @@ func (s *server) loadRuns() error {
 			s.ended[e][w] = true
 		}
 	}
+	return nil
+}
+
+// resetRuns sets a runs.json that does not parse aside and starts with an empty table, so a crash
+// that left it torn does not keep serve from starting (and kubectl exec from reaching it). What is
+// lost: assignments (picked again by the same rule), unreported totals (holo has every total up to the
+// last acknowledged report), the ended lists (read again from holo before the first request) and this
+// month's spend of every key account, whose budget then counts from 0.
+func (s *server) resetRuns(cause error) error {
+	aside := fmt.Sprintf("%s.corrupt-%d", runsPath(), s.now().Unix())
+	if err := os.Rename(runsPath(), aside); err != nil {
+		return fmt.Errorf("%s does not parse (%v) and cannot be set aside: %w", runsPath(), cause, err)
+	}
+	var keys []string
+	if v, err := loadVault(); err == nil {
+		for _, a := range v {
+			if a.APIKey != "" {
+				keys = append(keys, a.Email)
+			}
+		}
+	}
+	slices.Sort(keys)
+	s.metrics.inc("vibemon_state_reset_total", "file", "runs.json")
+	log.Printf("vibemon serve: %s does not parse (%v): moved to %s, starting with an empty run table; this month's spend restarts at 0 for the key accounts %v",
+		runsPath(), cause, aside, keys)
 	return nil
 }
 

@@ -603,3 +603,34 @@ func TestServeSecondSignalCutsTheDrain(t *testing.T) {
 		t.Errorf("serve must exit holding vault.lock after a cut drain too: %v", err)
 	}
 }
+
+// Beside a server (VIBEMON_CONFIG set, a server.json or a serve.lock in the state directory) the
+// verbs name the server's ways in; elsewhere they keep the desktop's words.
+func TestNoAccountsWording(t *testing.T) {
+	sandbox(t)
+	t.Setenv("VIBEMON_CONFIG", "")
+	if out := captureStdout(t, func() { cmdList() }); !strings.Contains(out, "while Claude Code is logged in") {
+		t.Errorf("desktop: %q", out)
+	}
+	if out := captureStdout(t, func() { cmdAddToken("t@x.io", []string{"sk-ant-oat01-x"}) }); !strings.Contains(out, "`claude auth login`") {
+		t.Errorf("desktop add-token: %q", out)
+	}
+	server := func(name string) {
+		if out := captureStdout(t, func() { cmdList() }); !strings.Contains(out, "capture --stdin") {
+			t.Errorf("%s, list: %q", name, out)
+		}
+		if out := captureStdout(t, func() { cmdAddToken("t@x.io", []string{"sk-ant-oat01-x"}) }); !strings.Contains(out, "answers' headers") {
+			t.Errorf("%s, add-token: %q", name, out)
+		}
+		if err := saveVault(Vault{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saveVault(Vault{})
+	t.Setenv("VIBEMON_CONFIG", "/config/server.json")
+	server("VIBEMON_CONFIG")
+	t.Setenv("VIBEMON_CONFIG", "")
+	os.MkdirAll(stateDir(), 0o700)
+	os.WriteFile(filepath.Join(stateDir(), "serve.lock"), nil, 0o600)
+	server("serve.lock")
+}

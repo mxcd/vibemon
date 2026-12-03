@@ -101,10 +101,23 @@ func grantsOf(status int, workers ...string) func() (int, string) {
 // endpoint during a rotation (X), codex-1 another (Y).
 func holoServe(t *testing.T, stub *holoStub) *server {
 	t.Helper()
+	cfg, err := loadServerConfig(holoServeConfig(t, stub))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newServer(cfg)
+	s.now = func() time.Time { return serveNow }
+	return s
+}
+
+// holoServeConfig sandboxes the test and writes holoServe's server.json, for a test that opens serve
+// from it.
+func holoServeConfig(t *testing.T, stub *holoStub) string {
+	t.Helper()
 	sandbox(t)
 	hs := httptest.NewServer(stub)
 	t.Cleanup(hs.Close)
-	path := serveConfigFile(t, func(d map[string]any) {
+	return serveConfigFile(t, func(d map[string]any) {
 		dir := t.TempDir()
 		keyX, keyY := writeSecret(t, dir, "x", holoKeys[holoEndpointX]+"\n", 0o600), writeSecret(t, dir, "y", holoKeys[holoEndpointY], 0o600)
 		holo := func(e, key string) map[string]any {
@@ -116,13 +129,6 @@ func holoServe(t *testing.T, stub *holoStub) *server {
 			map[string]any{"keyId": codexKeyID, "harness": "codex", "secretFile": writeSecret(t, dir, "x1", codexSecret, 0o600), "holo": holo(holoEndpointY, keyY)},
 		}
 	})
-	cfg, err := loadServerConfig(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := newServer(cfg)
-	s.now = func() time.Time { return serveNow }
-	return s
 }
 
 // meteredRun gives worker's run (created on keyID's endpoint when missing) one answer of model.
@@ -547,5 +553,36 @@ func TestRetention(t *testing.T) {
 	}
 	if n := s.metrics.get("vibemon_usage_dropped_runs_total"); n != 2 || !strings.Contains(logs.String(), "dropped: worker "+workerID(2)) {
 		t.Fatalf("dropped %v:\n%s", n, logs)
+	}
+}
+
+// Before the listener admits, one grants read per endpoint: an ended run is refused from the first
+// request even with runs.json lost. A holo that does not answer holds the start for the bound only.
+func TestFirstGrantsBeforeAdmission(t *testing.T) {
+	stub := &holoStub{grants: map[string]func() (int, string){holoEndpointX: grantsOf(200, testWorker), holoEndpointY: grantsOf(200)}}
+	s := holoServe(t, stub)
+	s.firstGrants(10 * time.Second)
+	if w := call(s, "POST", "/v1/messages", claudeToken(), nil); w.Code != 401 || !strings.Contains(w.Body.String(), "ended") {
+		t.Fatalf("the first request of an ended run: %d %s", w.Code, w.Body)
+	}
+
+	logs := captureLog(t)
+	hang := make(chan struct{})
+	hs := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-hang }))
+	defer hs.Close()
+	defer close(hang) // before Close, which waits for the handler
+	s = holoServe(t, &holoStub{})
+	for _, h := range s.cfg.holos {
+		h.URL = hs.URL
+	}
+	done := make(chan struct{})
+	go func() { s.firstGrants(50 * time.Millisecond); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a hanging holo must hold the start for the bound only")
+	}
+	if !strings.Contains(logs.String(), "admitting with the last stored list") {
+		t.Fatalf("the start without grants is logged:\n%s", logs)
 	}
 }

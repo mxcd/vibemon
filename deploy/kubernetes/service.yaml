@@ -1,0 +1,11 @@
+# 6661 for the ingress (the proxy, the dashboard and its API), 6663 for the scrape.
+apiVersion: v1
+kind: Service
+metadata:
+  name: vibemon
+spec:
+  selector:
+    app.kubernetes.io/name: vibemon
+  ports:
+    - {name: public, port: 6661, targetPort: public}
+    - {name: ops, port: 6663, targetPort: ops}

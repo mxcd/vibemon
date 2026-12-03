@@ -1,0 +1,102 @@
+# One replica, and Recreate: the old pod stops before the new one starts, because each login has
+# exactly one refresher (plan 9.3). Never scale it; a second server on the same logins ends them.
+#
+# The configuration (README "Server mode"): the environment from the Secret vibemon-env (the IdP, the
+# session key, the admins, PostgreSQL), and server.json from the ConfigMap at /config (holo's run
+# token endpoints) with their secrets from the Secret vibemon-secrets at /secrets. Without holo, drop
+# the ConfigMap, both of its mounts and vibemon-secrets: with an IdP server.json is optional. Without
+# an IdP, leave the OIDC keys out of vibemon-env: then there is no dashboard and no API.
+#
+# Accounts go in through the dashboard or the API, or through the binary on stdin, since there is
+# no shell in the image (plan 13.1):
+#   kubectl -n vibemon exec -i deploy/vibemon -- vibemon add-token you@example.com < token.txt
+#   kubectl -n vibemon exec -i deploy/vibemon -- vibemon capture --stdin < .credentials.json
+#   kubectl -n vibemon exec -i deploy/vibemon -- vibemon codex add --auth-stdin < auth.json
+#   kubectl -n vibemon exec -i deploy/vibemon -- vibemon add-key [--kind codex] <name> < key.txt
+#   kubectl -n vibemon exec deploy/vibemon -- vibemon capture --pending   # logins a failed capture kept
+#   kubectl -n vibemon exec deploy/vibemon -- vibemon list
+# The dashboard is VIBEMON_PUBLIC_URL, through the Ingress. The desktop's loopback dashboard is off
+# in the image; VIBEMON_WEB=127.0.0.1:6660 in vibemon-env turns it on for kubectl port-forward.
+#
+# A runs.json that does not parse is set aside by serve itself (runs.json.corrupt-<time>, logged,
+# vibemon_state_reset_total) and the server starts with an empty run table; the ended runs are read
+# from holo before the first request. A vault.json that does not parse refuses the start, since it
+# holds every login: the pod crash-loops and the message names the file. Mending or removing it needs
+# a shell the image does not have: scale to 0, then mount the claim in a throwaway pod:
+#   kubectl -n vibemon scale deploy/vibemon --replicas 0
+#   kubectl -n vibemon run fix --rm -it --restart Never --image busybox:1.37 --overrides \
+#     '{"spec":{"securityContext":{"runAsUser":65532},"volumes":[{"name":"d","persistentVolumeClaim":{"claimName":"vibemon-data"}}],
+#       "containers":[{"name":"fix","image":"busybox:1.37","stdin":true,"tty":true,"volumeMounts":[{"name":"d","mountPath":"/data"}]}]}}'
+#   kubectl -n vibemon scale deploy/vibemon --replicas 1
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vibemon
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vibemon
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: vibemon
+    spec:
+      # vibemon never calls the Kubernetes API: no token in the pod that holds every login.
+      automountServiceAccountToken: false
+      # SIGTERM drains streams for drainSeconds (100) before it closes them.
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: vibemon
+          image: ghcr.io/mxcd/vibemon:v0.5.0
+          args: [serve]
+          # The image sets VIBEMON_STATE, VIBEMON_CODEX_HOMES, VIBEMON_CONFIG (/config/server.json),
+          # VIBEMON_LISTEN (:6661) and VIBEMON_OPS_LISTEN (:6663).
+          envFrom:
+            - secretRef:
+                name: vibemon-env
+          ports:
+            - {name: public, containerPort: 6661}
+            - {name: ops, containerPort: 6663}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          livenessProbe:
+            httpGet: {path: /healthz, port: ops}
+          # Not ready while the vault cannot be read or, with the dashboard, the database answers no
+          # ping within 3 s.
+          readinessProbe:
+            httpGet: {path: /readyz, port: ops}
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              # Bodies are kept for a resend: maxInflight times the largest body is the bound.
+              memory: 1Gi
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: config, mountPath: /config, readOnly: true}
+            - {name: secrets, mountPath: /secrets, readOnly: true}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: vibemon-data
+        - name: config
+          configMap:
+            name: vibemon-config
+        - name: secrets
+          secret:
+            secretName: vibemon-secrets
+            defaultMode: 0440

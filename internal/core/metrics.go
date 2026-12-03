@@ -41,6 +41,7 @@ var metricKinds = map[string][2]string{
 	"vibemon_account_window_percent":      {"gauge", "Utilisation of the account's limit windows, by harness, account and window (session, weekly)."},
 	"vibemon_usage_unreported_runs":       {"gauge", "Runs whose usage totals holo has not acknowledged yet."},
 	"vibemon_holo_grants_age_seconds":     {"gauge", "Seconds since the oldest endpoint's last grants read that answered (since start before the first)."},
+	"vibemon_state_reset_total":           {"counter", "State files that did not parse, set aside at start, by file."},
 	"vibemon_holo_calls_total":            {"counter", "Calls to holo, by call (grants, usage) and outcome (ok, failed, refused)."},
 }
 

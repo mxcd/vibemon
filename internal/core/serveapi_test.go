@@ -1,9 +1,11 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -405,5 +407,85 @@ func TestAFailedAdoptPutsTheHomesLoginBack(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(path); string(got) != string(held) {
 		t.Fatalf("the home after the failed add: %s", got)
+	}
+}
+
+// The path cmd/vibemon takes starts from loadState: a torn runs.json is set aside and serve opens; a
+// torn vault refuses the start and gives serve.lock back, so the next start after the mend opens.
+func TestOpenServeStartsFromItsState(t *testing.T) {
+	sandbox(t)
+	captureLog(t)
+	open := func() (*Serve, error) {
+		return OpenServe(&ServeOptions{WithKeys: true, Listen: "127.0.0.1:0", Ops: "127.0.0.1:0"})
+	}
+	if err := os.MkdirAll(stateDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(runsPath(), []byte(`{"runs": {"torn`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	engine, err := open()
+	if err != nil {
+		t.Fatalf("a torn runs.json must not stop serve: %v", err)
+	}
+	engine.Close()
+	if aside, _ := filepath.Glob(runsPath() + ".corrupt-*"); len(aside) != 1 {
+		t.Fatalf("the torn runs.json is set aside: %v", aside)
+	}
+
+	if err := secrets.write(vaultService, `{torn`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := open(); err == nil || !strings.Contains(err.Error(), "vault is corrupt") {
+		t.Fatalf("a torn vault must refuse the start: %v", err)
+	}
+	if err := secrets.write(vaultService, `{}`); err != nil {
+		t.Fatal(err)
+	}
+	engine, err = open()
+	if err != nil {
+		t.Fatalf("a refused start gives serve.lock back: %v", err)
+	}
+	engine.Close()
+}
+
+// Run reads every endpoint's ended runs before the public listener admits: the first request of a
+// run holo ended is refused although runs.json never held it.
+func TestServeRunReadsGrantsBeforeAdmitting(t *testing.T) {
+	stub := &holoStub{grants: map[string]func() (int, string){holoEndpointX: grantsOf(200, testWorker), holoEndpointY: grantsOf(200)}}
+	path := holoServeConfig(t, stub)
+	t.Setenv("VIBEMON_WEB", "off")
+	engine, err := OpenServe(&ServeOptions{ConfigPath: path, Listen: "127.0.0.1:0", Ops: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	cut, cutNow := context.WithCancel(context.Background())
+	defer cutNow()
+	done := make(chan error, 1)
+	go func() { done <- engine.Run(ctx, cut) }()
+
+	token := signRunToken([]byte(claudeSecret), claudeKeyID, testWorker, time.Now().Add(time.Hour))
+	request, _ := http.NewRequest("POST", "http://"+engine.PublicAddress+"/v1/messages", strings.NewReader(`{}`))
+	request.Header.Set("Authorization", "Bearer "+token)
+	response, err := (&http.Client{Timeout: 20 * time.Second}).Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(response.Body)
+	response.Body.Close()
+	if response.StatusCode != 401 || !strings.Contains(string(body), "ended") {
+		t.Fatalf("the first request of an ended run: %d %s", response.StatusCode, body)
+	}
+
+	stop()
+	cutNow()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("serve did not stop")
 	}
 }
