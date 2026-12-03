@@ -112,11 +112,13 @@ func (s *Serve) Run(ctx, cut context.Context) error {
 	return err
 }
 
-// Close gives up an opened serve that never ran.
+// Close gives up an opened serve that never ran, and the history store UseHistory gave it.
 func (s *Serve) Close() {
 	s.public.Close()
 	s.ops.Close()
 	s.release()
+	historyStore.Store(nil)
+	historyVersion.Add(1)
 }
 
 // OnChange calls hook after anything the dashboard shows changed: a poll's result, a run starting
