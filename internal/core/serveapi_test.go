@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -336,5 +338,37 @@ func TestTwoAddsOfAKeyUndoneLastFirst(t *testing.T) {
 	}
 	if v, _ := loadVault(); v["key:twice"] != nil {
 		t.Fatalf("after both undos the vault holds %+v", v["key:twice"])
+	}
+}
+
+// Review round 6, finding 3: a login that crosses into the refresh window while the profile is looked
+// up is refused, not refreshed.
+func TestALoginThatExpiresDuringTheLookupIsRefused(t *testing.T) {
+	s := quietServe(t)
+	refreshes := 0
+	tokens := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		refreshes++
+		fmt.Fprint(w, `{"access_token":"FRESH","refresh_token":"R2","expires_in":28800}`)
+	}))
+	t.Cleanup(tokens.Close)
+	oldToken := tokenURL
+	tokenURL = tokens.URL
+	t.Cleanup(func() { tokenURL = oldToken })
+	expires := time.Now().Add(5*time.Minute + 200*time.Millisecond)
+	profiles := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(time.Until(expires.Add(-5*time.Minute + 100*time.Millisecond))) // the lookup takes the login inside the window
+		fmt.Fprint(w, `{"account":{"uuid":"u-srv","email":"srv@x.io"},"organization":{}}`)
+	}))
+	t.Cleanup(profiles.Close)
+	oldProfile := profileURL
+	profileURL = profiles.URL
+	t.Cleanup(func() { profileURL = oldProfile })
+	raw := fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"A1","refreshToken":"R1","expiresAt":%d}}`, expires.UnixMilli())
+	if _, err := s.AddClaudeLogin([]byte(raw), func(string, bool) error { return nil }); err == nil ||
+		!strings.Contains(err.Error(), "expires within 5 minutes") || refreshes != 0 {
+		t.Fatalf("a login that crossed the line during the lookup: %v, refreshed %d times", err, refreshes)
+	}
+	if v, _ := loadVault(); len(v) != 0 {
+		t.Fatalf("the vault holds %v", v)
 	}
 }

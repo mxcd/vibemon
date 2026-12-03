@@ -511,10 +511,12 @@ func captureFrom(raw []byte) (*Account, error) {
 }
 
 // captureFromAs is captureFrom with the admission of the account it files. With a check (the server)
-// the login must not expire within the refresh window: the account is known only once the profile
-// answered, and a refresh before that would spend the grant whether or not the write is admitted;
-// one after it would spend the sender's copy for a write that a transaction which does not commit
-// takes back (review round 5, finding 2). So the server's path never refreshes.
+// it never refreshes: the account is known only once the profile answered, and a refresh before that
+// would spend the grant whether or not the write is admitted; one after it would spend the sender's
+// copy for a write that a transaction which does not commit takes back (review round 5, finding 2).
+// So a login inside the refresh window is refused, before vault.lock and again once the profile
+// answered, since the lookup may take it across the line (review round 6, finding 3); only the CLI's
+// path refreshes.
 func captureFromAs(raw []byte, check Admit) (*Account, error) {
 	blob := map[string]json.RawMessage{}
 	if err := json.Unmarshal(raw, &blob); err != nil {
@@ -529,7 +531,7 @@ func captureFromAs(raw []byte, check Admit) (*Account, error) {
 		return nil, errors.New("that is Claude Code's own login on this machine: log in again in a throwaway CLAUDE_CONFIG_DIR and pipe that one in")
 	}
 	if check != nil && o.expiresSoon() {
-		return nil, errors.New("that login has expired or expires within 5 minutes: refresh it first (vibemon usage refreshes a parked login) and send it again")
+		return nil, errExpiresSoon
 	}
 	var unlock func()
 	if check != nil {
@@ -548,6 +550,9 @@ func captureFromAs(raw []byte, check Admit) (*Account, error) {
 	if identified {
 		if p, err = fetchProfile(o.AccessToken); err != nil {
 			return nil, fmt.Errorf("identify the login: %w", err)
+		}
+		if check != nil && o.expiresSoon() {
+			return nil, errExpiresSoon
 		}
 		// A copy of a login the vault already holds in a later state (a pending file piped in twice,
 		// say) would replace the live login with a spent one.
@@ -573,7 +578,7 @@ func captureFromAs(raw []byte, check Admit) (*Account, error) {
 		}
 	}
 	incoming, refreshed := o.RefreshToken, false
-	if o.expiresSoon() {
+	if check == nil && o.expiresSoon() {
 		next, err := refreshToken(o.RefreshToken)
 		if err != nil {
 			return nil, fmt.Errorf("refresh the login: %w", err)
@@ -597,6 +602,9 @@ func captureFromAs(raw []byte, check Admit) (*Account, error) {
 	dropPending(incoming, a.OAuth.RefreshToken)
 	return a, nil
 }
+
+// errExpiresSoon: the server's path refuses a login it would have to refresh.
+var errExpiresSoon = errors.New("that login has expired or expires within 5 minutes: refresh it first (vibemon usage refreshes a parked login) and send it again")
 
 // errSuperseded: the vault holds a newer login of the same account.
 var errSuperseded = errors.New("superseded")
