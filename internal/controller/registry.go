@@ -144,7 +144,7 @@ func newRegistry(c *controllers, observer livewire.Observer, startUnit livewire.
 			Check:       authorization.CanLease(), Handle: c.revokeToken,
 		}),
 		livewire.NewObject("usage", "/usage", &livewire.ObjectOptions[api.LabelUsageItem, api.UsageParameters]{
-			Description: "The usage of the caller's user's lease tokens with a label, by model, kind and billing; final once they are quiet. 409 while a write of usage holds it longer than 5 s: ask again.",
+			Description: "The usage of the caller's user's lease tokens with a label, by model, kind and billing; final once they are quiet. 400 \"the server is busy\" while a write of usage holds it longer than 5 s: transient, ask again.",
 			Tables:      []string{repository.TableLeaseTokens}, Read: authorization.CanLease(), Load: c.usage,
 		}),
 		livewire.NewMutation("setUserRole", http.MethodPut, "/users/{id}/role", &livewire.MutationOptions[api.UserParameters, api.RoleRequest, api.UserItem]{
@@ -322,7 +322,7 @@ func (c *controllers) revokeToken(ctx context.Context, parameters *api.TokenPara
 func (c *controllers) usage(ctx context.Context, parameters *api.UsageParameters) (*api.LabelUsageItem, error) {
 	usage, err := c.leases.Usage(ctx, parameters.Label)
 	if err != nil {
-		return nil, usageError(err)
+		return nil, responseError(err)
 	}
 	item := &api.LabelUsageItem{Label: usage.Label, Final: usage.Final, Unmetered: usage.Unmetered, Entries: []api.UsageEntryItem{}}
 	for _, l := range usage.Lines {
@@ -330,15 +330,6 @@ func (c *controllers) usage(ctx context.Context, parameters *api.UsageParameters
 			CostMicroUSD: l.CostMicroUSD, Unpriced: l.Unpriced})
 	}
 	return item, nil
-}
-
-// usageError is responseError for a usage read, except that a read that waited for a flush too long
-// is a 409: it is retryable, not an invalid request, and the read has no other 409.
-func usageError(err error) error {
-	if errors.Is(err, model.ErrBusy) {
-		return livewire.Conflict()
-	}
-	return responseError(err)
 }
 
 func noContent(err error) (*livewire.NoContent, error) {

@@ -24,8 +24,9 @@ line, so vibemon's plan holds what its code follows. The implementation's notes 
   committed, which the next start skips, or not, which it applies).
 - **A usage read** shares a lock with the flush (the flush from the take to the acknowledgement). The
   flush takes it before it takes a connection; a read on SQLite holds no connection while it waits,
-  one on PostgreSQL holds its read transaction's and waits 5 s at most (then a plain 409, retryable:
-  the read has no other 409),
+  one on PostgreSQL holds its read transaction's and waits 5 s at most (then a 400 "the server is
+  busy: try again in a moment", livewire's mapping of model.ErrBusy; on GET /usage it is transient
+  and the client retries it, while a 409 keeps its meaning of a gone token on the extend route),
   so the two never wait for each other in a circle. The read adds the database, the pending usage,
   and each unacknowledged batch the database does not record (one it records is a replay waiting for
   the next flush). It reads the tokens from the database first and what is in flight second; a
