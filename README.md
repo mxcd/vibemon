@@ -641,7 +641,9 @@ routes are under `/api/v1` with `Authorization: Bearer <key>`:
   none has a request in flight. `unmetered` counts requests whose usage is not complete (an answer
   cut before its usage event); the totals are complete only when it is 0. An unknown label answers no
   entries, `final` true. The usage is written to the database at least every 30 s and read together
-  with what the server holds unwritten, so every request that completed before the read is in it.
+  with what the server holds unwritten, so every request that completed before the read is in it,
+  once (each write is a batch applied under its id). A read waits for a write in progress, 5 s at
+  most, then answers 400 "the server is busy" and the client asks again.
 - **Kept** 90 days after the lease ran out (a revocation ends it), then deleted with their usage.
 
 ### Getting accounts in without a desktop

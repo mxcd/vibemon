@@ -9,14 +9,27 @@ line, so vibemon's plan holds what its code follows. The implementation's notes 
 - **Routes, payloads, status codes and the token form are the spec's.** One addition: the extend
   route needs a JSON body (livewire decodes every mutation's body); `{}` takes the default lease, a
   request without a body is a 400.
-- **Where the usage lives until it is written:** each lease run holds the increments not yet in the
-  database (`run.Pending`, `run.PendingUnmetered`, kept in `runs.json`). `LeaseService.Flush` (every
-  30 s, `cmd/vibemon` `startLeaseKeeping`) takes them and adds them to `lease_usage` and
-  `lease_tokens.unmetered` in one transaction; a usage read shares a lock with it, taken once the
-  transaction holds its connection and given back by the commit or the rollback (which returns the
-  usage to the proxy), so a read sees every completed request in exactly one place. There is no
-  separate write at a revocation or a lapse: the 30 s pass covers both, and what is held at the exit
-  stays in `runs.json` for the next start (core takes nothing once it wrote it for the last time).
+- **Where the usage lives until it is written, and how it is written exactly once:** each lease run
+  holds the increments not yet taken (`run.Pending`, `run.PendingUnmetered`, kept in `runs.json`).
+  `LeaseService.Flush` (every 30 s, `cmd/vibemon` `startLeaseKeeping`) asks core for a batch
+  (`TakeLeaseBatch`): the oldest batch not yet acknowledged, else a new one of every run's pending
+  usage, with a random 32-hex id, which core writes into `runs.json` before it answers. The batch is
+  applied in one transaction that records its id in `lease_batches` first; an id recorded already
+  adds nothing. After the commit core forgets the batch (`AckLeaseBatch`). So a crash after the commit
+  replays the batch from `runs.json` and the database skips it; a rollback or a crash before the
+  commit leaves the batch with core, which answers it again; one save of `runs.json` at a time keeps
+  an older copy from overwriting the batch. At the exit the last `runs.json` holds the pending usage
+  and every unacknowledged batch, and core takes nothing after it (a flush in progress then either
+  committed, which the next start skips, or not, which it applies).
+- **A usage read** shares a lock with the flush (the flush from the take to the acknowledgement). The
+  flush takes it before it takes a connection; a read on SQLite holds no connection while it waits,
+  one on PostgreSQL holds its read transaction's and waits 5 s at most (then 400 "busy, try again"),
+  so the two never wait for each other in a circle. The read adds the database, the pending usage,
+  and each unacknowledged batch the database does not record (one it records is a replay waiting for
+  the next flush). It reads the tokens from the database first and what is in flight second; a
+  request checks its token again once it counts as in flight, so `final` never misses a request
+  admitted before a revocation or a lapse. There is no separate write at a revocation or a lapse:
+  the 30 s pass covers both, and a read always adds what is not written.
 - **A revocation ends the lease** (`lease_until` becomes the revocation's time when that is
   earlier), so "90 days after the revocation or the lapse" is one column: housekeeping (hourly)
   deletes the tokens whose `lease_until` is older than 90 days, and their usage.
@@ -28,8 +41,9 @@ line, so vibemon's plan holds what its code follows. The implementation's notes 
 - **`serve` needs the IdP now:** without the run token endpoints, keys and lease tokens are the only
   credentials, and keys are made in a browser session. `server.json` is optional; one that names
   `endpoints` or `usageKeepDays` is refused with what replaced them.
-- **The cap of 256** is a count then an insert: two mints at once on PostgreSQL can pass it by one
-  each (marked `ponytail:` in `service/lease.go`).
+- **The cap of 256:** a mint locks its user's row (`UPDATE users SET id = id`) before it counts, so
+  mints of one user count and insert one after the other until their mutation commits (SQLite's
+  write lock serializes them anyway); an extension takes no lock and counts nothing.
 - **Every mint, extension and revocation is an audit entry** (livewire audits every mutation).
 
 ---

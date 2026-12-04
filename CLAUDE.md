@@ -231,10 +231,13 @@ token's opaque label and never calls one. Its rules on top of the six above:
   `server.mu` is a leaf but for `metrics.mu`, itself a leaf, taken under it to count: nothing
   else is taken while it is held, and no file or network call happens under it.
 - **Lease usage moves once:** the proxy adds a lease run's usage to `Pending` (kept in `runs.json`);
-  `LeaseService.Flush` (every 30 s) takes it and adds it to `lease_usage` in one transaction, under
-  a lock a usage read shares, taken after the transaction holds its connection and given back by the
-  commit or the rollback (a rollback returns the usage). The read adds the database and what is
-  held. Once the exit wrote `runs.json` for the last time, nothing more is taken.
+  `LeaseService.Flush` (every 30 s) takes a batch (`TakeLeaseBatch`: in `runs.json` before it is
+  answered, answered again until `AckLeaseBatch`), applies it under its id in `lease_batches` (an id
+  seen before adds nothing) and acknowledges it after the commit. A usage read shares a lock with the
+  flush, which the flush takes before its connection (a read waits 5 s at most). The read takes the
+  database first and what is in flight second, and a lease request checks its token again once it is
+  in flight, so `final` never misses it. Once the exit wrote `runs.json` for the last time, nothing
+  more is taken.
 - **The start:** `OpenServe` loads the state (`loadState`: a vault that does not parse refuses the
   start, a torn `runs.json` is set aside). `serve` without an IdP refuses to start: keys and lease
   tokens are the only credentials.
