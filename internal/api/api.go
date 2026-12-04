@@ -65,18 +65,17 @@ type RunUsageItem struct {
 	CostMicroUSD map[string]int64 `json:"costMicroUsd"`
 }
 
-// RunItem is a run of serve: a holo worker, or a session of an API key.
+// RunItem is a run of serve: a lease token, or a session of an API key.
 type RunItem struct {
-	ID         string         `json:"id"`
-	Account    string         `json:"account"`
-	EndpointID string         `json:"endpointId,omitempty"`
-	UserID     string         `json:"userId,omitempty"`
-	APIKeyID   string         `json:"apiKeyId,omitempty"`
-	FirstAt    time.Time      `json:"firstAt"`
-	LastAt     time.Time      `json:"lastAt"`
-	InFlight   int            `json:"inFlight"`
-	Live       bool           `json:"live"`
-	Usage      []RunUsageItem `json:"usage"`
+	ID       string         `json:"id"`
+	Account  string         `json:"account"`
+	UserID   string         `json:"userId,omitempty"`
+	APIKeyID string         `json:"apiKeyId,omitempty"`
+	FirstAt  time.Time      `json:"firstAt"`
+	LastAt   time.Time      `json:"lastAt"`
+	InFlight int            `json:"inFlight"`
+	Live     bool           `json:"live"`
+	Usage    []RunUsageItem `json:"usage"`
 }
 
 // OverviewItem is the dashboard's main view.
@@ -249,7 +248,7 @@ type OrderRequest struct {
 // CreateKeyRequest issues an API key of the caller.
 type CreateKeyRequest struct {
 	Name      string     `json:"name" validate:"required,max=100"`
-	Scopes    []string   `json:"scopes" validate:"required,min=1,dive,oneof=read write inference"`
+	Scopes    []string   `json:"scopes" validate:"required,min=1,dive,oneof=read write inference lease"`
 	ExpiresAt *time.Time `json:"expiresAt"`
 }
 
@@ -261,4 +260,60 @@ type RoleRequest struct {
 // ActiveRequest signs a user in or out for good.
 type ActiveRequest struct {
 	Active bool `json:"active"`
+}
+
+// MintTokenRequest asks for a lease token: label is the client's, 1 to 200 of A-Z a-z 0-9 . _ : -;
+// leaseSeconds 60 to 3600, 900 when absent.
+type MintTokenRequest struct {
+	Label        string `json:"label" validate:"required"`
+	LeaseSeconds *int   `json:"leaseSeconds,omitempty"`
+}
+
+// MintedTokenItem is a minted lease token: the token's text is answered once.
+type MintedTokenItem struct {
+	ID         string    `json:"id"`
+	Token      string    `json:"token"`
+	Label      string    `json:"label"`
+	LeaseUntil time.Time `json:"leaseUntil"`
+}
+
+// TokenParameters name a lease token.
+type TokenParameters struct {
+	ID string `path:"id"`
+}
+
+// ExtendTokenRequest sets the lease to leaseSeconds from now: 60 to 3600, 900 when absent.
+type ExtendTokenRequest struct {
+	LeaseSeconds *int `json:"leaseSeconds,omitempty"`
+}
+
+// TokenLeaseItem is a lease token's lease after an extension.
+type TokenLeaseItem struct {
+	ID         string    `json:"id"`
+	LeaseUntil time.Time `json:"leaseUntil"`
+}
+
+// UsageParameters name the label whose usage is read.
+type UsageParameters struct {
+	Label string `query:"label"`
+}
+
+// UsageEntryItem is the tokens and cost of one model, kind and billing.
+type UsageEntryItem struct {
+	Model        string `json:"model"`
+	Kind         string `json:"kind" enum:"input,output,cache-read,cache-write"`
+	Billing      string `json:"billing" enum:"list,billed"`
+	Tokens       int64  `json:"tokens"`
+	CostMicroUSD int64  `json:"costMicroUsd"`
+	Unpriced     bool   `json:"unpriced"`
+}
+
+// LabelUsageItem is a label's usage: the totals over every token of the caller's user with it. final: every such
+// token is revoked or lapsed and none has a request in flight; unmetered: requests whose usage is not
+// complete (the totals are complete only when it is 0).
+type LabelUsageItem struct {
+	Label     string           `json:"label"`
+	Final     bool             `json:"final"`
+	Unmetered int64            `json:"unmetered"`
+	Entries   []UsageEntryItem `json:"entries"`
 }

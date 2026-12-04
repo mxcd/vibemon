@@ -125,6 +125,11 @@ export interface CreatedKeyItem {
   secret: string
 }
 
+/** github.com/mxcd/vibemon/internal/api.ExtendTokenRequest */
+export interface ExtendTokenRequest {
+  leaseSeconds?: number
+}
+
 /** github.com/mxcd/vibemon/internal/api.GaugeItem */
 export interface GaugeItem {
   label: string
@@ -146,6 +151,14 @@ export interface KeyItem {
   revokedAt: string | null
 }
 
+/** github.com/mxcd/vibemon/internal/api.LabelUsageItem */
+export interface LabelUsageItem {
+  label: string
+  final: boolean
+  unmetered: number
+  entries: UsageEntryItem[] | null
+}
+
 /** github.com/mxcd/vibemon/internal/api.MeItem */
 export interface MeItem {
   id: string
@@ -155,6 +168,20 @@ export interface MeItem {
   admin: boolean
   apiKeyId?: string
   scopes: string[] | null
+}
+
+/** github.com/mxcd/vibemon/internal/api.MintTokenRequest */
+export interface MintTokenRequest {
+  label: string
+  leaseSeconds?: number
+}
+
+/** github.com/mxcd/vibemon/internal/api.MintedTokenItem */
+export interface MintedTokenItem {
+  id: string
+  token: string
+  label: string
+  leaseUntil: string
 }
 
 /** github.com/mxcd/vibemon/internal/api.OrderRequest */
@@ -184,7 +211,6 @@ export interface RoleRequest {
 export interface RunItem {
   id: string
   account: string
-  endpointId?: string
   userId?: string
   apiKeyId?: string
   firstAt: string
@@ -213,6 +239,22 @@ export interface RundownItem {
 /** github.com/mxcd/vibemon/internal/api.ShareRequest */
 export interface ShareRequest {
   userId: string
+}
+
+/** github.com/mxcd/vibemon/internal/api.TokenLeaseItem */
+export interface TokenLeaseItem {
+  id: string
+  leaseUntil: string
+}
+
+/** github.com/mxcd/vibemon/internal/api.UsageEntryItem */
+export interface UsageEntryItem {
+  model: string
+  kind: 'input' | 'output' | 'cache-read' | 'cache-write'
+  billing: 'list' | 'billed'
+  tokens: number
+  costMicroUsd: number
+  unpriced: boolean
 }
 
 /** github.com/mxcd/vibemon/internal/api.UsageItem */

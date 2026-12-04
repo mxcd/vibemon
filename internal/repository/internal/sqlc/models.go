@@ -48,6 +48,27 @@ type AuditLog struct {
 	Summary    string
 }
 
+type LeaseToken struct {
+	ID         string
+	UserID     string
+	Label      string
+	SecretHash string
+	CreatedAt  time.Time
+	LeaseUntil time.Time
+	RevokedAt  sql.NullTime
+	Unmetered  int64
+}
+
+type LeaseUsage struct {
+	TokenID      string
+	Model        string
+	Kind         string
+	Billing      string
+	Tokens       int64
+	CostMicroUsd int64
+	Unpriced     bool
+}
+
 type UsageSample struct {
 	AccountKey string
 	At         time.Time

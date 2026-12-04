@@ -189,8 +189,12 @@ func (s *APIKeyService) Resolve(ctx context.Context, text string) (*auth.Identit
 }
 
 // parseKey splits vmk_<32 hex>.<43 base64url> into id and secret.
-func parseKey(text string) (id, secret string, ok bool) {
-	rest, found := strings.CutPrefix(text, APIKeyPrefix)
+func parseKey(text string) (id, secret string, ok bool) { return parseSecret(APIKeyPrefix, text) }
+
+// parseSecret splits <prefix><32 hex>.<43 base64url>, a key's or a lease token's form, into id and
+// secret.
+func parseSecret(prefix, text string) (id, secret string, ok bool) {
+	rest, found := strings.CutPrefix(text, prefix)
 	if !found {
 		return "", "", false
 	}

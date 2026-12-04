@@ -5,35 +5,53 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"log"
 	"net/http"
 	"strings"
 	"time"
 )
 
-// Users' API keys on serve's proxy (plan D9): a key with the inference scope sends a harness's
-// requests like a run token does, on the accounts its user may use. Each key's session is a run of
-// its own, keyed by the key and the session id Claude Code names, so a session keeps its account as
-// a holo run does; a request without a session id (codex) runs as the key's "default" session.
+// The two credentials of serve's proxy, both its users': an API key with the inference scope (plan
+// D9) and a lease token a client minted for a unit of work (docs/plan/impl/lease-tokens.md). Each
+// sends a harness's requests on the accounts its user may use. Each key's session is a run of its
+// own, keyed by the key and the session id Claude Code names, so a session keeps its account; a
+// request without a session id (codex) runs as the key's "default" session. A lease token is one run:
+// the run's id is the token's.
 
-// KeyAdmission is how serve learns about users' keys; cmd/vibemon wires it to the database.
+// KeyAdmission is how serve learns about users' keys and lease tokens; cmd/vibemon wires it to the
+// database.
 type KeyAdmission struct {
-	// LooksLikeKey reports whether a presented credential is a user's API key (and not a run token).
+	// LooksLikeKey reports whether a presented credential has the form of a user's API key.
 	LooksLikeKey func(text string) bool
 	// Resolve answers the key's user and id, ErrKeyRefused for a key that is unknown, revoked,
 	// expired or of a deactivated user, ErrKeyNotForInference for one without the inference scope.
 	Resolve func(ctx context.Context, text string) (userID, keyID string, err error)
+	// LooksLikeLease reports whether a presented credential has the form of a lease token.
+	LooksLikeLease func(text string) bool
+	// ResolveLease answers the token's user, id and lease, ErrKeyRefused for a token that is unknown,
+	// revoked or of a deactivated user, ErrLeaseLapsed for one whose lease ran out.
+	ResolveLease func(ctx context.Context, text string) (userID, tokenID string, leaseUntil time.Time, err error)
 	// Usable answers the accounts the user may send with; nil for every account (an admin).
 	Usable func(ctx context.Context, userID string) (map[string]bool, error)
 }
 
-// The refusals of a key.
+// The refusals of a key or a lease token.
 var (
 	ErrKeyRefused         = errors.New("API key refused")
 	ErrKeyNotForInference = errors.New("API key without the inference scope")
+	ErrLeaseLapsed        = errors.New("the lease token's lease ran out")
 )
 
-// keyRunIdle is how long a key's run lives after its last request: then it is over and goes like an
-// ended holo run.
+// runToken is the run an admitted request belongs to, carried in its context to the proxy: a key's
+// session (keyWorker) or a lease token's id, and until when the run counts as live.
+type runToken struct {
+	Worker  string
+	Expires time.Time
+}
+
+type runTokenKey struct{}
+
+// keyRunIdle is how long a key's run lives after its last request: then it is over.
 const keyRunIdle = 24 * time.Hour
 
 // keyRunsMaximum bounds the live runs of one key (review round 1, finding 19): every new session id
@@ -89,6 +107,34 @@ func (s *server) serveKey(w http.ResponseWriter, r *http.Request, harness, text 
 	}
 	session := r.Header.Get("X-Claude-Code-Session-Id")
 	tok := runToken{Worker: keyWorker(keyID, session), Expires: s.now().Add(keyRunIdle)}
+	s.serveRun(w, r, harness, tok, func() string { return s.enterAs(tok, userID, keyID) })
+}
+
+// serveLease admits a request that came with a lease token, then sends it on as the token's run. A
+// lapsed lease is a retryable 503, a revoked or unknown token a 401, both before anything goes
+// upstream.
+func (s *server) serveLease(w http.ResponseWriter, r *http.Request, harness, text string) {
+	userID, tokenID, leaseUntil, err := s.keys.ResolveLease(r.Context(), text)
+	switch {
+	case errors.Is(err, ErrLeaseLapsed):
+		s.refuse(w, r, harness, "lapsed", nil)
+		return
+	case errors.Is(err, ErrKeyRefused):
+		s.refuse(w, r, harness, "token", nil)
+		return
+	case err != nil:
+		log.Printf("vibemon serve: %s %s: the lease token could not be read: %v", r.Method, logPath(r), err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	tok := runToken{Worker: tokenID, Expires: leaseUntil}
+	s.serveRun(w, r, harness, tok, func() string { return s.enterLease(tok, userID) })
+}
+
+// serveRun is the admission both credentials share once they checked out: the path, the body's
+// size, the run's bounds (enter answers a refusal's reason, "" to go on), the accounts the user may
+// use; then the request goes on without the credential.
+func (s *server) serveRun(w http.ResponseWriter, r *http.Request, harness string, tok runToken, enter func() string) {
 	reason := ""
 	switch {
 	case harness == kindCodex && r.Header.Get("Upgrade") != "":
@@ -102,7 +148,7 @@ func (s *server) serveKey(w http.ResponseWriter, r *http.Request, harness, text 
 		s.refuse(w, r, harness, reason, &tok)
 		return
 	}
-	if refusal := s.enterAs(tok, userID, keyID); refusal != "" {
+	if refusal := enter(); refusal != "" {
 		s.refuse(w, r, harness, refusal, &tok)
 		return
 	}
@@ -114,7 +160,7 @@ func (s *server) serveKey(w http.ResponseWriter, r *http.Request, harness, text 
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, retryBodyMax)
-	r.Header.Del("Authorization") // the key never goes upstream: attempt sets the account's credential
+	r.Header.Del("Authorization") // the credential never goes upstream: attempt sets the account's
 	r.Header.Del("X-Api-Key")
 	ctx := context.WithValue(r.Context(), runTokenKey{}, tok)
 	s.backend.ServeHTTP(w, r.WithContext(context.WithValue(ctx, placementKey{}, placement{placeable})))
@@ -152,10 +198,10 @@ func (s *server) enterAs(tok runToken, userID, keyID string) string {
 	r := s.runs[tok.Worker]
 	// A new run, and one that comes back after it went idle, count against the key's bound (review
 	// round 2, I); a live one goes on.
-	if r == nil || !s.liveLocked(tok.Worker, r, now) {
+	if r == nil || !s.liveLocked(r, now) {
 		live := 0
 		for worker, other := range s.runs {
-			if worker != tok.Worker && other.APIKeyID == keyID && s.liveLocked(worker, other, now) {
+			if worker != tok.Worker && other.APIKeyID == keyID && s.liveLocked(other, now) {
 				live++
 			}
 		}
@@ -177,6 +223,28 @@ func (s *server) enterAs(tok runToken, userID, keyID string) string {
 	return ""
 }
 
+// enterLease is enter for a lease token's run: runInflight requests in flight per token and the
+// server's maxInflight bound it, never userInflight (every token of a factory belongs to one user,
+// which would cap the whole factory at it) nor keyRunsMaximum (the bound of 256 live tokens per user
+// replaces it). It answers run-busy, or "" when the request may go on.
+func (s *server) enterLease(tok runToken, userID string) string {
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.runs[tok.Worker]
+	if r == nil {
+		r = &run{UserID: userID, Lease: true, FirstAt: now}
+		s.runs[tok.Worker] = r
+	}
+	if r.inflight >= s.cfg.RunInflight {
+		return "run-busy"
+	}
+	r.inflight++
+	r.Expires, r.LastAt, s.dirty = tok.Expires.Unix(), now, true
+	defer tellChangeHooks()
+	return ""
+}
+
 // usableAccounts is a user's usable accounts as Usable last answered them.
 type usableAccounts struct {
 	every    bool
@@ -184,8 +252,8 @@ type usableAccounts struct {
 	until    time.Time
 }
 
-// placeable is what a run may be placed on: nil (every account) for a holo run or an admin's key,
-// the user's usable accounts otherwise. An error when they cannot be read refuses the request rather
+// placeable is what a run may be placed on: nil (every account) for an admin's key or token, the
+// user's usable accounts otherwise. An error when they cannot be read refuses the request rather
 // than place it on an account the user may not use; a user without any is a noAccountError.
 func (s *server) placeable(ctx context.Context, worker string) (func(key string) bool, error) {
 	s.mu.Lock()

@@ -24,7 +24,7 @@ func TestKeyAdmissionAnswersFromTheDatabase(t *testing.T) {
 		"name": "bobs-key"}, http.StatusCreated, &added)
 	carolID := carol.me()
 	inference, readOnly := carol.withKey("inference"), carol.withKey("read")
-	if !admission.LooksLikeKey(inference.key) || admission.LooksLikeKey("vmr1.k.w.1.mac") {
+	if !admission.LooksLikeKey(inference.key) || admission.LooksLikeKey("vmt_"+inference.key[4:]) {
 		t.Fatal("LooksLikeKey")
 	}
 	userID, keyID, err := admission.Resolve(ctx, inference.key)

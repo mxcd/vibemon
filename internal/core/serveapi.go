@@ -8,13 +8,13 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/mxcd/vibemon/internal/model"
 )
@@ -25,11 +25,9 @@ import (
 // returns a credential.
 
 // ServeOptions says where serve's configuration is: --config, else VIBEMON_CONFIG, else
-// $VIBEMON_STATE/server.json. WithKeys (the dashboard's users bring API keys) makes the file and its
-// run token endpoints optional; Listen and Ops, when set, replace the file's listeners.
+// $VIBEMON_STATE/server.json (optional); Listen and Ops, when set, replace the file's listeners.
 type ServeOptions struct {
 	ConfigPath string
-	WithKeys   bool
 	Listen     string
 	Ops        string
 }
@@ -50,7 +48,7 @@ func OpenServe(options *ServeOptions) (*Serve, error) {
 	if options == nil {
 		options = &ServeOptions{}
 	}
-	cfg, err := loadServerConfigFor(serverConfigPath(options.ConfigPath), options.WithKeys)
+	cfg, err := loadServerConfig(serverConfigPath(options.ConfigPath))
 	if err != nil {
 		return nil, err
 	}
@@ -98,19 +96,16 @@ func (s *Serve) AddReadiness(check func(context.Context) error) { s.server.ready
 // AddMetrics appends more metrics to the ops listener's /metrics, after serve's own.
 func (s *Serve) AddMetrics(write func(io.Writer) error) { s.server.moreMetrics = write }
 
-// Run starts the poll and the loopback dashboard (unless VIBEMON_WEB is off), reads every holo
-// endpoint's ended runs once before the public listener admits (firstGrants, at most 10 s), starts
-// holo's exchange, and serves until ctx ends (the first SIGTERM), then drains until the streams
-// finish, drainSeconds pass or cut ends (a second signal), as cmdServe did.
+// Run starts the poll and the loopback dashboard (unless VIBEMON_WEB is off) and serves until ctx
+// ends (the first SIGTERM), then drains until the streams finish, drainSeconds pass or cut ends (a
+// second signal), as cmdServe did.
 func (s *Serve) Run(ctx, cut context.Context) error {
 	defer s.release()
 	go s.server.mon.loop()
 	if os.Getenv("VIBEMON_WEB") != "off" {
 		go s.server.mon.serveWeb()
 	}
-	log.Printf("vibemon serve %s: public listener %s, ops %s, %d endpoint(s)", version, s.PublicAddress, s.OpsAddress, len(s.server.cfg.Endpoints))
-	s.server.firstGrants(10 * time.Second) // the public listener queues connections meanwhile, admitting none
-	go s.server.holoLoops(ctx)
+	log.Printf("vibemon serve %s: public listener %s, ops %s", version, s.PublicAddress, s.OpsAddress)
 	err := s.server.run(ctx, cut, s.public, s.ops)
 	log.Printf("vibemon serve: stopped")
 	return err
@@ -164,8 +159,8 @@ func (s *Serve) Runs() []model.PoolRun {
 	defer s.server.mu.Unlock()
 	runs := make([]model.PoolRun, 0, len(s.server.runs))
 	for id, r := range s.server.runs {
-		run := model.PoolRun{ID: id, Account: r.Account, EndpointID: r.EndpointID, UserID: r.UserID, APIKeyID: r.APIKeyID,
-			FirstAt: r.FirstAt, LastAt: r.LastAt, InFlight: r.inflight, Live: s.server.liveLocked(id, r, now)}
+		run := model.PoolRun{ID: id, Account: r.Account, UserID: r.UserID, APIKeyID: r.APIKeyID,
+			FirstAt: r.FirstAt, LastAt: r.LastAt, InFlight: r.inflight, Live: s.server.liveLocked(r, now)}
 		for _, u := range r.Usage {
 			c := u.clone()
 			run.Usage = append(run.Usage, model.RunUsage{Model: c.Model, Billing: c.Billing, Unpriced: c.Unpriced, Tokens: c.Tokens, CostMicroUSD: c.CostMicroUSD})
@@ -174,6 +169,69 @@ func (s *Serve) Runs() []model.PoolRun {
 	}
 	slices.SortFunc(runs, func(a, b model.PoolRun) int { return b.LastAt.Compare(a.LastAt) })
 	return runs
+}
+
+// TakeLeaseUsage takes the usage every lease run holds that is not yet written to the database (its
+// increments since the last take) and clears it; a write that fails gives it back (ReturnLeaseUsage).
+// What was taken is no longer in HeldLeaseUsage: the caller keeps a usage read out while it writes.
+// Once the exit wrote runs.json it takes nothing: that holds the usage for the next start.
+func (s *Serve) TakeLeaseUsage() []model.LeaseUsage {
+	s.server.mu.Lock()
+	defer s.server.mu.Unlock()
+	var taken []model.LeaseUsage
+	for id, r := range s.server.runs {
+		if s.server.stopped || !r.Lease || len(r.Pending) == 0 && r.PendingUnmetered == 0 {
+			continue
+		}
+		taken = append(taken, model.LeaseUsage{TokenID: id, Lines: usageLines(r.Pending), Unmetered: r.PendingUnmetered})
+		r.Pending, r.PendingUnmetered, s.server.dirty = nil, 0, true
+	}
+	return taken
+}
+
+// ReturnLeaseUsage puts back what TakeLeaseUsage took when it could not be written.
+func (s *Serve) ReturnLeaseUsage(taken []model.LeaseUsage) {
+	now := s.server.now()
+	s.server.mu.Lock()
+	defer s.server.mu.Unlock()
+	for _, u := range taken {
+		r := s.server.runs[u.TokenID]
+		if r == nil { // retain may have let it go meanwhile: a record that holds only what is unwritten
+			r = &run{Lease: true, Expires: now.Unix(), FirstAt: now, LastAt: now}
+			s.server.runs[u.TokenID] = r
+		}
+		for _, l := range u.Lines {
+			r.Pending = addUsage(r.Pending, l.Model, l.Billing, map[string]int64{l.Kind: l.Tokens}, map[string]int64{l.Kind: l.CostMicroUSD}, l.Unpriced)
+		}
+		r.PendingUnmetered += u.Unmetered
+		s.server.dirty = true
+	}
+}
+
+// HeldLeaseUsage is what the process holds of the lease tokens with the ids: the usage not yet
+// written to the database and the requests in flight. A token the process holds nothing of is absent.
+func (s *Serve) HeldLeaseUsage(ids []string) map[string]model.LeaseUsage {
+	s.server.mu.Lock()
+	defer s.server.mu.Unlock()
+	held := map[string]model.LeaseUsage{}
+	for _, id := range ids {
+		if r := s.server.runs[id]; r != nil && r.Lease {
+			held[id] = model.LeaseUsage{TokenID: id, Lines: usageLines(r.Pending), Unmetered: r.PendingUnmetered, InFlight: r.inflight}
+		}
+	}
+	return held
+}
+
+// usageLines is totals as one line per model, billing and kind, in a fixed order.
+func usageLines(totals []usageTotal) []model.LeaseUsageLine {
+	var lines []model.LeaseUsageLine
+	for _, t := range totals {
+		for _, kind := range slices.Sorted(maps.Keys(t.Tokens)) {
+			lines = append(lines, model.LeaseUsageLine{Model: t.Model, Kind: kind, Billing: t.Billing, Tokens: t.Tokens[kind],
+				CostMicroUSD: t.CostMicroUSD[kind], Unpriced: t.Unpriced})
+		}
+	}
+	return lines
 }
 
 // Refresh polls every account now, in the background.

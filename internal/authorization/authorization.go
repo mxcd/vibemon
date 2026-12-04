@@ -17,10 +17,11 @@ import (
 const (
 	ResourceVibemon   = "vibemon"
 	ResourceInference = "inference"
+	ResourceLease     = "lease"
 )
 
 // Permissions are what the scopes grant: read is vibemon:read, write vibemon:write (which includes
-// read), inference inference:write.
+// read), inference inference:write, lease lease:write.
 func Permissions(scopes []model.Scope) []auth.Permission {
 	var permissions []auth.Permission
 	for _, scope := range scopes {
@@ -31,6 +32,8 @@ func Permissions(scopes []model.Scope) []auth.Permission {
 			permissions = append(permissions, auth.Permission{Resource: ResourceVibemon, Access: auth.AccessWrite})
 		case model.ScopeInference:
 			permissions = append(permissions, auth.Permission{Resource: ResourceInference, Access: auth.AccessWrite})
+		case model.ScopeLease:
+			permissions = append(permissions, auth.Permission{Resource: ResourceLease, Access: auth.AccessWrite})
 		}
 	}
 	return permissions
@@ -59,6 +62,11 @@ func CanWrite() authz.Check {
 // CanInfer passes a user who may send model requests through the pool.
 func CanInfer() authz.Check {
 	return authz.All(authz.IsUser(), authz.HasPermission(ResourceInference, auth.AccessWrite))
+}
+
+// CanLease passes a user who may mint, extend and revoke lease tokens and read their usage.
+func CanLease() authz.Check {
+	return authz.All(authz.IsUser(), authz.HasPermission(ResourceLease, auth.AccessWrite))
 }
 
 // CanManageKeys passes a signed-in user, never an API key: a key cannot mint, list or revoke keys,

@@ -25,7 +25,7 @@ export const appMessages = {
         manageable: 'Accounts you manage', order: 'Order', orderHint: 'The order accounts are tried in; auto balances by pace. Admins only.',
         up: 'Move up', down: 'Move down', addAuto: 'Add auto', saveOrder: 'Save order', added: 'Account added.', removed: 'Account removed.', saved: 'Saved.',
       },
-      keys: { intro: 'Keys act as you, capped by their scopes: read sees the pool, write changes accounts and shares, inference sends model requests through the pool.', read: 'read', write: 'write', inference: 'inference', readHint: 'Usage, sessions, history, account status', writeHint: 'Accounts, settings, sharing', inferenceHint: 'Send Claude and Codex requests through the pool' },
+      keys: { intro: 'Keys act as you, capped by their scopes: read sees the pool, write changes accounts and shares, inference sends model requests through the pool, lease mints run tokens for an agent factory.', read: 'read', write: 'write', inference: 'inference', lease: 'lease', readHint: 'Usage, sessions, history, account status', writeHint: 'Accounts, settings, sharing', inferenceHint: 'Send Claude and Codex requests through the pool', leaseHint: 'Mint, extend and revoke lease tokens and read their usage, nothing else' },
       users: { admin: 'admin', user: 'user', makeAdmin: 'Make admin', makeUser: 'Make user' },
       clientSetup: 'Client setup',
       clientSetupText: 'Point Claude Code at this server with a key that has the inference scope:',

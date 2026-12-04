@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -25,18 +26,13 @@ func pickServe(t *testing.T, v Vault, p prefs) *server {
 	return s
 }
 
-// worker n is a run of the Claude endpoint (or the Codex one), live from now.
-func workerID(n int) string { return fmt.Sprintf("0d4f6c1e-8a53-4c0b-9a57-%012d", n) }
+// run n is a lease token's, live from now.
+func workerID(n int) string { return fmt.Sprintf("0d4f6c1e8a534c0b9a57%012d", n) }
 
-func addRun(s *server, n int, kind string) string {
-	key := claudeKeyID
-	if kind == kindCodex {
-		key = codexKeyID
-	}
+func addRun(s *server, n int, _ string) string {
 	w := workerID(n)
 	s.mu.Lock()
-	s.runs[w] = &run{KeyID: key, EndpointID: s.cfg.endpointOf[key], Expires: time.Now().Add(time.Hour).Unix(),
-		FirstAt: time.Now(), LastAt: time.Now()}
+	s.runs[w] = &run{Lease: true, UserID: "user-lease", Expires: time.Now().Add(time.Hour).Unix(), FirstAt: time.Now(), LastAt: time.Now()}
 	s.mu.Unlock()
 	return w
 }
@@ -202,34 +198,69 @@ func TestRunsSurviveARestart(t *testing.T) {
 	s := pickServe(t, claudeLogins("a@x.io"), prefs{})
 	w := addRun(s, 1, kindClaude)
 	mustPick(t, s, w, kindClaude, nil)
-	endpoint := s.cfg.endpointOf[claudeKeyID]
-	s.setEnded(endpoint, []string{workerID(9)})
 	s.recordUsage(w, kindClaude, &Account{UUID: "key:k", Email: "k", APIKey: "sk"}, usage{Model: "claude-opus-5-5", Input: 10}, true)
+	s.recordUsage(w, kindClaude, &Account{UUID: "key:k", Email: "k", APIKey: "sk"}, usage{}, false)
 	if err := s.saveRuns(); err != nil {
 		t.Fatal(err)
 	}
-
-	// The restart: the key id the run came with has left server.json (a rotation), its endpoint stays.
-	cfg, err := loadServerConfig(serveConfigFile(t, func(d map[string]any) {
-		d["endpoints"].([]any)[0].(map[string]any)["keyId"] = "claude-2"
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	again := newServer(cfg)
+	again := newServer(s.cfg)
 	if err := again.loadRuns(); err != nil {
 		t.Fatal(err)
 	}
 	r := again.runs[w]
-	if r == nil || r.Account != "u-a@x.io" || r.EndpointID != endpoint || r.KeyID != claudeKeyID {
+	if r == nil || r.Account != "u-a@x.io" || !r.Lease || r.UserID != "user-lease" {
 		t.Fatalf("run after a restart: %+v", r)
 	}
 	if u := r.Usage; len(u) != 1 || u[0].Tokens["input"] != 10 || u[0].Billing != "billed" || again.spend["key:k"].MicroUSD != 40 {
 		t.Errorf("totals and spend after a restart: %+v %+v", u, again.spend)
 	}
-	tok := runToken{KeyID: "claude-2", Worker: workerID(9)}
-	if !again.endedLocked(tok) {
-		t.Error("the ended list must survive a restart, for a token of either key id")
+	// What the database does not hold yet survives too: a restart loses no lease usage.
+	if p := r.Pending; len(p) != 1 || p[0].Tokens["input"] != 10 || r.Unmetered != 1 || r.PendingUnmetered != 1 {
+		t.Errorf("unwritten usage after a restart: %+v", r)
+	}
+}
+
+// A runs.json of v0.5 (holo's run fields and ended lists) still loads: the fields are dropped.
+func TestRunsOfTheOldContractLoad(t *testing.T) {
+	s, _ := testServe(t)
+	old := `{"runs":{"0d4f6c1e-8a53-4c0b-9a57-000000000001":{"keyId":"claude-1","endpointId":"6f1d2a7b-0d4f-4c0b-9a57-8a53e0010001",
+		"expires":1,"account":"u-a@x.io","seq":3,"acked":2}},"ended":{"6f1d2a7b-0d4f-4c0b-9a57-8a53e0010001":["w"]}}`
+	if err := os.MkdirAll(stateDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(runsPath(), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.loadRuns(); err != nil || s.runs["0d4f6c1e-8a53-4c0b-9a57-000000000001"].Account != "u-a@x.io" {
+		t.Fatalf("an old runs.json: %v %+v", err, s.runs)
+	}
+}
+
+// The defect of v0.5: runs.json was trimmed only by holo's loop. retain lets a run go once it is
+// over: a key's at its expiry, a lease's once its usage was taken and leaseRunKeep after its lease;
+// nothing with a request in flight.
+func TestRetainTrimsTheRunsWithoutHolo(t *testing.T) {
+	s, _ := testServe(t)
+	now := s.now()
+	past := now.Add(-time.Minute).Unix()
+	s.runs = map[string]*run{
+		"key-over":     {Expires: past},
+		"key-live":     {Expires: now.Add(time.Hour).Unix()},
+		"key-inflight": {Expires: past, inflight: 1},
+		"lease-kept":   {Lease: true, Expires: past},
+		"lease-over":   {Lease: true, Expires: now.Add(-leaseRunKeep - time.Minute).Unix()},
+		"lease-unwritten": {Lease: true, Expires: now.Add(-leaseRunKeep - time.Minute).Unix(),
+			Pending: []usageTotal{{Model: "m", Billing: "list", Tokens: map[string]int64{"input": 1}, CostMicroUSD: map[string]int64{}}}},
+		"lease-unmetered": {Lease: true, Expires: now.Add(-leaseRunKeep - time.Minute).Unix(), PendingUnmetered: 1},
+	}
+	s.retain()
+	var left []string
+	for id := range s.runs {
+		left = append(left, id)
+	}
+	slices.Sort(left)
+	if strings.Join(left, " ") != "key-inflight key-live lease-kept lease-unmetered lease-unwritten" || !s.dirty {
+		t.Fatalf("left after retain: %v", left)
 	}
 }
 
@@ -246,12 +277,12 @@ func TestLiveRunsForgetIdleOnes(t *testing.T) {
 	if got := mustPick(t, s, idle, kindClaude, nil); got != "a@x.io" {
 		t.Fatalf("an idle run keeps its account: %s", got)
 	}
-	// Ended and expired runs fill nothing either.
+	// Expired runs (a lapsed lease) fill nothing either.
 	s.cfg.RunsPerAccount = 2
 	ended, expired := addRun(s, 3, kindClaude), addRun(s, 4, kindClaude)
 	s.runs[ended].Account, s.runs[expired].Account = "u-b@x.io", "u-b@x.io"
 	s.runs[expired].Expires = time.Now().Add(-time.Second).Unix()
-	s.setEnded(s.cfg.endpointOf[claudeKeyID], []string{ended})
+	s.runs[ended].Expires = time.Now().Add(-time.Hour).Unix()
 	s.runs[workerID(2)].Account = "u-b@x.io"
 	if got := mustPick(t, s, addRun(s, 5, kindClaude), kindClaude, nil); got != "a@x.io" {
 		t.Fatalf("a holds one live run of two: %s", got)

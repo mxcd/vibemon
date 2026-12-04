@@ -12,8 +12,8 @@ import (
 	"time"
 )
 
-// The run table: which account answers each run (holo's worker), and which runs holo has ended. It
-// lives in memory under server.mu, a leaf lock: nothing else is taken while it is held and no file
+// The run table: which account answers each run (a lease token, or a session of an API key), and
+// what each run used. It lives in memory under server.mu, a leaf lock: nothing else is taken while it is held and no file
 // or network call happens under it. One goroutine writes runs.json when it changed, at most once a
 // second, and once more at shutdown.
 //
@@ -25,23 +25,24 @@ import (
 const runIdle = 30 * time.Minute
 
 type run struct {
-	KeyID      string       `json:"keyId"`
-	EndpointID string       `json:"endpointId,omitempty"` // set at the first request; usage goes by it (6.3)
-	Expires    int64        `json:"expires"`
-	Account    string       `json:"account,omitempty"`
-	FirstAt    time.Time    `json:"firstAt"`
-	LastAt     time.Time    `json:"lastAt"`
-	Seq        int64        `json:"seq"`               // grows with every change of the totals
-	Acked      int64        `json:"acked"`             // the seq holo acknowledged (6.3)
-	Refused    bool         `json:"refused,omitempty"` // holo refused the worker: nothing is sent again
-	UserID     string       `json:"userId,omitempty"`  // an API key's run: the key's user, whose accounts it runs on
-	APIKeyID   string       `json:"apiKeyId,omitempty"`
-	Usage      []usageTotal `json:"usage,omitempty"`
-	inflight   int
+	Expires   int64        `json:"expires"` // a key's run: its last request plus keyRunIdle; a lease's: its lease as last admitted
+	Account   string       `json:"account,omitempty"`
+	FirstAt   time.Time    `json:"firstAt"`
+	LastAt    time.Time    `json:"lastAt"`
+	UserID    string       `json:"userId,omitempty"` // the key's or the token's user, whose accounts it runs on
+	APIKeyID  string       `json:"apiKeyId,omitempty"`
+	Lease     bool         `json:"lease,omitempty"` // a lease token's run: its id is the token's
+	Usage     []usageTotal `json:"usage,omitempty"`
+	Unmetered int64        `json:"unmetered,omitempty"` // answers whose usage is not complete (recordUsage)
+	// A lease run's usage not yet written to the database (TakeLeaseUsage): increments, kept in
+	// runs.json until they are.
+	Pending          []usageTotal `json:"pending,omitempty"`
+	PendingUnmetered int64        `json:"pendingUnmetered,omitempty"`
+	inflight         int
 }
 
-// usageTotal is a run's total for one model and billing since its first request, per kind of plan
-// 6.3 (input, output, cache-read, cache-write): what is reported to holo, never increments.
+// usageTotal is a run's total for one model and billing, per kind (input, output, cache-read,
+// cache-write).
 type usageTotal struct {
 	Model        string           `json:"model"`
 	Billing      string           `json:"billing"` // list: a subscription answered; billed: an API key
@@ -63,43 +64,25 @@ type monthSpend struct {
 
 type runsFile struct {
 	Runs  map[string]*run       `json:"runs"`
-	Ended map[string][]string   `json:"ended,omitempty"` // holo's endpointId -> workers it ended (6.2)
 	Spend map[string]monthSpend `json:"spend,omitempty"` // by vault key of a key account
 }
 
 func runsPath() string { return filepath.Join(stateDir(), "runs.json") }
 
-// live: not ended, not expired, and its last request less than runIdle ago.
-func (s *server) liveLocked(worker string, r *run, now time.Time) bool {
-	return !s.ended[r.EndpointID][worker] && now.Unix() < r.Expires && now.Sub(r.LastAt) < runIdle
+// live: not expired, and its last request less than runIdle ago.
+func (s *server) liveLocked(r *run, now time.Time) bool {
+	return now.Unix() < r.Expires && now.Sub(r.LastAt) < runIdle
 }
 
 // liveCounts is the live runs per account, without except.
 func (s *server) liveCountsLocked(except string, now time.Time) map[string]int {
 	n := map[string]int{}
 	for w, r := range s.runs {
-		if w != except && r.Account != "" && s.liveLocked(w, r, now) {
+		if w != except && r.Account != "" && s.liveLocked(r, now) {
 			n[r.Account]++
 		}
 	}
 	return n
-}
-
-// endedLocked reports whether holo ended the worker on the token's endpoint.
-func (s *server) endedLocked(tok runToken) bool {
-	return s.ended[s.cfg.endpointOf[tok.KeyID]][tok.Worker]
-}
-
-// setEnded replaces an endpoint's list of ended workers (holo's grants answer).
-func (s *server) setEnded(endpoint string, workers []string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	set := map[string]bool{}
-	for _, w := range workers {
-		set[w] = true
-	}
-	s.ended[endpoint] = set
-	s.dirty = true
 }
 
 // noAccountError: no account can answer; until is when the first one passed over comes back.
@@ -255,20 +238,14 @@ func (s *server) loadRuns() error {
 	for k, sp := range f.Spend {
 		s.spend[k] = sp
 	}
-	for e, workers := range f.Ended {
-		s.ended[e] = map[string]bool{}
-		for _, w := range workers {
-			s.ended[e][w] = true
-		}
-	}
 	return nil
 }
 
 // resetRuns sets a runs.json that does not parse aside and starts with an empty table, so a crash
 // that left it torn does not keep serve from starting (and kubectl exec from reaching it). What is
-// lost: assignments (picked again by the same rule), unreported totals (holo has every total up to the
-// last acknowledged report), the ended lists (read again from holo before the first request) and this
-// month's spend of every key account, whose budget then counts from 0.
+// lost: assignments (picked again by the same rule), the lease usage not yet written to the database
+// (at most 30 seconds of it) and this month's spend of every key account, whose budget then counts
+// from 0.
 func (s *server) resetRuns(cause error) error {
 	aside := fmt.Sprintf("%s.corrupt-%d", runsPath(), s.now().Unix())
 	if err := os.Rename(runsPath(), aside); err != nil {
@@ -296,20 +273,11 @@ func (s *server) saveRuns() error {
 		s.mu.Unlock()
 		return nil
 	}
-	f := runsFile{Runs: map[string]*run{}, Ended: map[string][]string{}, Spend: maps.Clone(s.spend)}
+	f := runsFile{Runs: map[string]*run{}, Spend: maps.Clone(s.spend)}
 	for w, r := range s.runs {
 		c := *r
-		c.Usage = nil
-		for _, u := range r.Usage {
-			c.Usage = append(c.Usage, u.clone())
-		}
+		c.Usage, c.Pending = cloneTotals(r.Usage), cloneTotals(r.Pending)
 		f.Runs[w] = &c
-	}
-	for e, set := range s.ended {
-		for w := range set {
-			f.Ended[e] = append(f.Ended[e], w)
-		}
-		slices.Sort(f.Ended[e])
 	}
 	s.dirty = false
 	s.mu.Unlock()
@@ -342,8 +310,21 @@ func (s *server) overBudgetLocked(a *Account, now time.Time) bool {
 
 // recordUsage adds one metered answer of worker's run, answered by a, to the run's totals, a key
 // account's spend and the counters. A model without a price is counted at its vendor's highest
-// prices and marked unpriced, so a budget closes early rather than never.
+// prices and marked unpriced, so a budget closes early rather than never. An answer whose usage
+// could not be read (ok false), or was read without its terminal event (u.partial: its first counts
+// are kept), counts in the run's unmetered.
 func (s *server) recordUsage(worker, kind string, a *Account, u usage, ok bool) {
+	if !ok || u.partial {
+		s.mu.Lock()
+		if r := s.runs[worker]; r != nil {
+			r.Unmetered++
+			if r.Lease {
+				r.PendingUnmetered++
+			}
+			s.dirty = true
+		}
+		s.mu.Unlock()
+	}
 	if !ok {
 		s.metrics.inc("vibemon_usage_unreadable_total", "harness", kind)
 		return
@@ -365,18 +346,10 @@ func (s *server) recordUsage(worker, kind string, a *Account, u usage, ok bool) 
 	now := s.now()
 	s.mu.Lock()
 	if r := s.runs[worker]; r != nil {
-		i := slices.IndexFunc(r.Usage, func(t usageTotal) bool { return t.Model == u.Model && t.Billing == billing })
-		if i < 0 {
-			r.Usage = append(r.Usage, usageTotal{Model: u.Model, Billing: billing, Tokens: map[string]int64{}, CostMicroUSD: map[string]int64{}})
-			i = len(r.Usage) - 1
+		r.Usage = addUsage(r.Usage, u.Model, billing, tokens, cost, unpriced)
+		if r.Lease {
+			r.Pending = addUsage(r.Pending, u.Model, billing, tokens, cost, unpriced)
 		}
-		t := &r.Usage[i]
-		for k, n := range tokens {
-			t.Tokens[k] += n
-			t.CostMicroUSD[k] += cost[k]
-		}
-		t.Unpriced = t.Unpriced || unpriced
-		r.Seq++
 	}
 	if a.APIKey != "" {
 		sp := s.spend[a.UUID]
@@ -406,5 +379,54 @@ func (s *server) recordUsage(worker, kind string, a *Account, u usage, ok bool) 
 	}
 	if firstUnpriced {
 		log.Printf("vibemon serve: %s has no price in the table (asOf %s): counted at the highest %s prices, unpriced", u.Model, s.cfg.prices.AsOf, kind)
+	}
+}
+
+// addUsage adds one answer's tokens and cost to the totals' line of its model and billing.
+func addUsage(totals []usageTotal, model, billing string, tokens, cost map[string]int64, unpriced bool) []usageTotal {
+	i := slices.IndexFunc(totals, func(t usageTotal) bool { return t.Model == model && t.Billing == billing })
+	if i < 0 {
+		totals = append(totals, usageTotal{Model: model, Billing: billing, Tokens: map[string]int64{}, CostMicroUSD: map[string]int64{}})
+		i = len(totals) - 1
+	}
+	t := &totals[i]
+	for k, n := range tokens {
+		t.Tokens[k] += n
+		t.CostMicroUSD[k] += cost[k]
+	}
+	t.Unpriced = t.Unpriced || unpriced
+	return totals
+}
+
+func cloneTotals(totals []usageTotal) []usageTotal {
+	var c []usageTotal
+	for _, u := range totals {
+		c = append(c, u.clone())
+	}
+	return c
+}
+
+// leaseRunKeep is how long a lease run stays in the table after its lease as last admitted ran out:
+// a token revived within it keeps its account (thinking is bound to the account's organization).
+const leaseRunKeep = 24 * time.Hour
+
+// retain deletes the run records that are over, so runs.json does not grow for ever: a run with
+// nothing in flight whose expiry passed, a lease run only once its usage was taken for the database
+// and leaseRunKeep after its lease. A lease run that comes back afterwards starts afresh: its usage is
+// the database's, which adds what it sends from then on.
+func (s *server) retain() {
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for w, r := range s.runs {
+		expiry := time.Unix(r.Expires, 0)
+		if r.Lease {
+			expiry = expiry.Add(leaseRunKeep)
+		}
+		if r.inflight > 0 || now.Before(expiry) || len(r.Pending) > 0 || r.PendingUnmetered > 0 {
+			continue
+		}
+		delete(s.runs, w)
+		s.dirty = true
 	}
 }

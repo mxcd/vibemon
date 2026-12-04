@@ -19,44 +19,39 @@ import (
 	"time"
 )
 
-const (
-	claudeKeyID = "claude-1"
-	codexKeyID  = "codex-1"
-)
+// testWorker is the run of the tests' lease token: the token's id.
+const testWorker = "0123456789abcdef0123456789abcdef"
 
-var (
-	claudeSecret = strings.Repeat("c", 32)
-	codexSecret  = strings.Repeat("x", 40)
-	serveNow     = time.Unix(1_800_000_000, 0)
-)
+var serveNow = time.Unix(1_800_000_000, 0)
 
-// writeSecret writes a secret file with mode 0600 into dir.
-func writeSecret(t *testing.T, dir, name, value string, mode os.FileMode) string {
-	t.Helper()
-	path := filepath.Join(dir, name)
-	if err := os.WriteFile(path, []byte(value), mode); err != nil {
-		t.Fatal(err)
+// withLeases gives an admission the tests' lease tokens: "vmt_<id>" is a live token of user-lease,
+// whose user uses every account, with an hour of lease from now(); vmt_lapsed has a lapsed lease and
+// vmt_revoked is refused.
+func withLeases(a *KeyAdmission, now func() time.Time) *KeyAdmission {
+	a.LooksLikeLease = func(text string) bool { return strings.HasPrefix(text, "vmt_") }
+	a.ResolveLease = func(_ context.Context, text string) (string, string, time.Time, error) {
+		switch text {
+		case "vmt_lapsed":
+			return "", "", time.Time{}, ErrLeaseLapsed
+		case "vmt_revoked":
+			return "", "", time.Time{}, ErrKeyRefused
+		}
+		return "user-lease", strings.TrimPrefix(text, "vmt_"), now().Add(time.Hour), nil
 	}
-	if err := os.Chmod(path, mode); err != nil {
-		t.Fatal(err)
+	if a.LooksLikeKey == nil {
+		a.LooksLikeKey = func(string) bool { return false }
 	}
-	return path
+	if a.Usable == nil {
+		a.Usable = func(context.Context, string) (map[string]bool, error) { return nil, nil }
+	}
+	return a
 }
 
-// serveConfigFile writes a server.json with a Claude and a Codex endpoint; edit may change the
-// document before it is written.
+// serveConfigFile writes a server.json; edit may change the document before it is written.
 func serveConfigFile(t *testing.T, edit func(doc map[string]any)) string {
 	t.Helper()
 	dir := t.TempDir()
-	doc := map[string]any{
-		"listen": "127.0.0.1:0", "ops": "127.0.0.1:0", "maxInflight": 4,
-		"endpoints": []any{
-			map[string]any{"keyId": claudeKeyID, "harness": "claude", "secretFile": writeSecret(t, dir, "claude", claudeSecret+"\n", 0o600),
-				"holo": map[string]any{"url": "https://holo.example.org/", "endpointId": "6f1d2a7b-0d4f-4c0b-9a57-8a53e0010001",
-					"keyFile": writeSecret(t, dir, "holo-claude", "holo-key-claude\n", 0o400)}},
-			map[string]any{"keyId": codexKeyID, "harness": "codex", "secretFile": writeSecret(t, dir, "codex", codexSecret, 0o600)},
-		},
-	}
+	doc := map[string]any{"listen": "127.0.0.1:0", "ops": "127.0.0.1:0", "maxInflight": 4}
 	if edit != nil {
 		edit(doc)
 	}
@@ -68,7 +63,8 @@ func serveConfigFile(t *testing.T, edit func(doc map[string]any)) string {
 	return path
 }
 
-// testServe is a server on the standard configuration whose backend counts what reaches it.
+// testServe is a server on the standard configuration, admitting the tests' lease tokens, whose
+// backend counts what reaches it.
 func testServe(t *testing.T) (*server, *int) {
 	t.Helper()
 	sandbox(t)
@@ -78,6 +74,7 @@ func testServe(t *testing.T) (*server, *int) {
 	}
 	s := newServer(cfg)
 	s.now = func() time.Time { return serveNow }
+	s.keys = withLeases(&KeyAdmission{}, func() time.Time { return s.now() })
 	reached := 0
 	var mu sync.Mutex // concurrent requests in some tests; the count is read once they are done
 	noAccount := s.backend
@@ -90,13 +87,10 @@ func testServe(t *testing.T) (*server, *int) {
 	return s, &reached
 }
 
-func claudeToken() string {
-	return signRunToken([]byte(claudeSecret), claudeKeyID, testWorker, serveNow.Add(time.Hour))
-}
+// claudeToken and codexToken are the tests' lease token: one token serves either harness.
+func claudeToken() string { return "vmt_" + testWorker }
 
-func codexToken() string {
-	return signRunToken([]byte(codexSecret), codexKeyID, testWorker, serveNow.Add(time.Hour))
-}
+func codexToken() string { return "vmt_" + testWorker }
 
 func call(s http.Handler, method, target, token string, edit func(*http.Request)) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(method, target, strings.NewReader(`{}`))
@@ -113,15 +107,11 @@ func call(s http.Handler, method, target, token string, edit func(*http.Request)
 
 // Each row of plan 8.1 that needs no account: the status, the body's shape and the counter's reason.
 func TestServeAdmissionOrder(t *testing.T) {
-	expired := signRunToken([]byte(claudeSecret), claudeKeyID, testWorker, serveNow.Add(-time.Minute))
 	busy := func(s *server) { s.inflight.Store(int64(s.cfg.MaxInflight)) }
-	ended := func(s *server) { s.setEnded(s.cfg.endpointOf[claudeKeyID], []string{testWorker}) }
 	runBusy := func(s *server) {
-		s.runs[testWorker] = &run{KeyID: claudeKeyID, Expires: serveNow.Add(time.Hour).Unix(), inflight: s.cfg.RunInflight}
+		s.runs[testWorker] = &run{Lease: true, Expires: serveNow.Add(time.Hour).Unix(), inflight: s.cfg.RunInflight}
 	}
-	codexBusy := func(s *server) {
-		s.runs[testWorker] = &run{KeyID: codexKeyID, Expires: serveNow.Add(time.Hour).Unix(), inflight: s.cfg.RunInflight}
-	}
+	codexBusy := runBusy
 	huge := func(r *http.Request) { r.ContentLength = retryBodyMax + 1 }
 	upgrade := func(r *http.Request) { r.Header.Set("Upgrade", "websocket") }
 	for _, tc := range []struct {
@@ -140,14 +130,9 @@ func TestServeAdmissionOrder(t *testing.T) {
 		{row: "2 busy before the token", method: "POST", target: "/v1/messages", setup: busy, status: 503, reason: "busy", harness: "claude", retryAfter: "1"},
 		{row: "3 missing", method: "POST", target: "/v1/messages", status: 401, reason: "missing", harness: "claude"},
 		{row: "4 malformed", method: "POST", target: "/v1/messages", token: "vmr1.nope", status: 401, reason: "malformed", harness: "claude"},
-		{row: "5 unknown key", method: "POST", target: "/v1/messages", token: signRunToken([]byte(claudeSecret), "k9", testWorker, serveNow.Add(time.Hour)), status: 401, reason: "unknown-key", harness: "claude"},
-		{row: "6 mac", method: "POST", target: "/v1/messages", token: signRunToken([]byte(codexSecret), claudeKeyID, testWorker, serveNow.Add(time.Hour)), status: 401, reason: "mac", harness: "claude"},
-		{row: "7 expired", method: "POST", target: "/backend-api/codex/responses", token: expired, status: 401, reason: "expired", harness: "codex"},
-		{row: "8 ended", method: "POST", target: "/v1/messages", token: claudeToken(), setup: ended, status: 401, reason: "ended", harness: "claude"},
-		{row: "8 ended before the harness", method: "POST", target: "/backend-api/codex/responses", token: claudeToken(), setup: ended, status: 401, reason: "ended", harness: "codex"},
-		{row: "8 another endpoint's list", method: "POST", target: "/backend-api/codex/responses", token: codexToken(), setup: ended, status: 503, reason: "no-account", harness: "codex", retryAfter: "60", reachesBackend: true, logged: true},
-		{row: "9 harness", method: "POST", target: "/backend-api/codex/responses", token: claudeToken(), status: 401, reason: "harness", harness: "codex", logged: true},
-		{row: "9 harness before the upgrade", method: "GET", target: "/backend-api/codex/responses", token: claudeToken(), edit: upgrade, status: 401, reason: "harness", harness: "codex", logged: true},
+		{row: "5 revoked or unknown token", method: "POST", target: "/v1/messages", token: "vmt_revoked", status: 401, reason: "token", harness: "claude"},
+		{row: "6 lapsed lease", method: "POST", target: "/backend-api/codex/responses", token: "vmt_lapsed", status: 503, reason: "lapsed", harness: "codex", retryAfter: "30"},
+		{row: "6 lapsed lease before the body", method: "POST", target: "/v1/messages", token: "vmt_lapsed", edit: huge, status: 503, reason: "lapsed", harness: "claude", retryAfter: "30"},
 		{row: "10 websocket", method: "GET", target: "/backend-api/codex/responses", token: codexToken(), edit: upgrade, status: 426, reason: "websocket", harness: "codex", logged: true},
 		{row: "10 websocket before the allow list", method: "GET", target: "/backend-api/codex/elsewhere", token: codexToken(), edit: upgrade, status: 426, reason: "websocket", harness: "codex", logged: true},
 		{row: "11 path", method: "GET", target: "/api/oauth/profile", token: claudeToken(), status: 404, reason: "path", harness: "claude", logged: true},
@@ -282,21 +267,32 @@ func TestServeHelloAnswersLocally(t *testing.T) {
 	}
 }
 
-// An endpoint's tokens open its own harness's paths only, and the refusal has that path's shape.
-func TestServeHarnessOfTheToken(t *testing.T) {
-	s, _ := testServe(t)
-	w := call(s, "POST", "/v1/messages", codexToken(), nil)
-	if w.Code != 401 || !strings.Contains(w.Body.String(), `"type":"authentication_error"`) {
-		t.Errorf("codex token on Claude's path: %d %s", w.Code, w.Body)
+// A lease token opens both harnesses' paths (the client decides what runs under it), as a bearer
+// or in x-api-key as ANTHROPIC_API_KEY sends it; without an admission (no app) nothing is admitted.
+func TestServeLeaseTokenOnEitherHarness(t *testing.T) {
+	s, reached := testServe(t)
+	for _, c := range []struct {
+		target string
+		edit   func(*http.Request)
+	}{
+		{"/v1/messages", nil},
+		{"/backend-api/codex/responses", nil},
+		{"/v1/messages", func(r *http.Request) { r.Header.Set("X-Api-Key", claudeToken()) }},
+	} {
+		token := claudeToken()
+		if c.edit != nil {
+			token = ""
+		}
+		if w := call(s, "POST", c.target, token, c.edit); w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "no account") {
+			t.Errorf("%s: %d %s", c.target, w.Code, w.Body)
+		}
 	}
-	w = call(s, "POST", "/backend-api/codex/responses", claudeToken(), nil)
-	if w.Code != 401 || !strings.Contains(w.Body.String(), `"code":"harness"`) {
-		t.Errorf("claude token on codex's path: %d %s", w.Code, w.Body)
+	if *reached != 3 {
+		t.Fatalf("%d of 3 requests reached the backend", *reached)
 	}
-	// The token in x-api-key, as ANTHROPIC_API_KEY sends it, is admitted the same.
-	w = call(s, "POST", "/v1/messages", "", func(r *http.Request) { r.Header.Set("X-Api-Key", claudeToken()) })
-	if w.Code != http.StatusServiceUnavailable {
-		t.Errorf("x-api-key: %d %s", w.Code, w.Body)
+	s.keys = nil
+	if w := call(s, "POST", "/v1/messages", claudeToken(), nil); w.Code != http.StatusUnauthorized || *reached != 3 {
+		t.Fatalf("without an admission: %d", w.Code)
 	}
 }
 
@@ -332,42 +328,18 @@ func TestServeConfigPath(t *testing.T) {
 }
 
 func TestServeConfigErrors(t *testing.T) {
-	endpoint := func(doc map[string]any, i int) map[string]any { return doc["endpoints"].([]any)[i].(map[string]any) }
-	holo := func(doc map[string]any) map[string]any { return endpoint(doc, 0)["holo"].(map[string]any) }
-	secretFile := func(doc map[string]any, value string, mode os.FileMode) string {
-		return writeSecret(t, filepath.Dir(endpoint(doc, 1)["secretFile"].(string)), fmt.Sprintf("s%d", time.Now().UnixNano()), value, mode)
-	}
 	for _, tc := range []struct {
 		name, want string
 		edit       func(map[string]any)
 	}{
 		{"unknown field", "unknown field", func(d map[string]any) { d["listn"] = ":1" }},
-		{"no endpoints", "endpoints", func(d map[string]any) { d["endpoints"] = []any{} }},
-		{"short secret", "at least 32", func(d map[string]any) {
-			endpoint(d, 1)["secretFile"] = secretFile(d, strings.Repeat("a", 31)+"\n", 0o600)
+		// A deployment that still configures the HMAC run tokens fails loudly, naming what replaced them.
+		{"endpoints", "POST /api/v1/tokens", func(d map[string]any) {
+			d["endpoints"] = []any{map[string]any{"keyId": "claude-1", "harness": "claude", "secretFile": "/secrets/s",
+				"holo": map[string]any{"url": "https://holo.example.org"}}}
 		}},
-		{"world-readable secret", "readable by others", func(d map[string]any) { endpoint(d, 1)["secretFile"] = secretFile(d, claudeSecret, 0o644) }},
-		{"missing secret file", "endpoints[1].secretFile", func(d map[string]any) { endpoint(d, 1)["secretFile"] = "/nonexistent/secret" }},
-		{"duplicate key id", "configured twice", func(d map[string]any) { endpoint(d, 1)["keyId"] = claudeKeyID }},
-		{"bad key id", "endpoints[1].keyId", func(d map[string]any) { endpoint(d, 1)["keyId"] = "a.b" }},
-		{"bad harness", "endpoints[1].harness", func(d map[string]any) { endpoint(d, 1)["harness"] = "opencode" }},
-		{"holo without endpointId", "all required", func(d map[string]any) { delete(holo(d), "endpointId") }},
-		{"endpointId no UUID", "no UUID", func(d map[string]any) { holo(d)["endpointId"] = "endpoint-1" }},
-		{"url with /api/v1", "holo.url", func(d map[string]any) { holo(d)["url"] = "https://h/api/v1" }},
-		{"url with a path", "holo.url", func(d map[string]any) { holo(d)["url"] = "https://h/x" }},
-		{"url of ftp", "holo.url", func(d map[string]any) { holo(d)["url"] = "ftp://h" }},
-		{"url with a query", "holo.url", func(d map[string]any) { holo(d)["url"] = "https://h?x=1" }},
-		{"url with user info", "holo.url", func(d map[string]any) { holo(d)["url"] = "https://u:p@h" }},
-		{"empty key file", "is empty", func(d map[string]any) { holo(d)["keyFile"] = secretFile(d, " \n", 0o600) }},
-		{"world-readable key file", "readable by others", func(d map[string]any) { holo(d)["keyFile"] = secretFile(d, "k", 0o604) }},
-		{"one endpointId, another keyFile", "configured twice", func(d map[string]any) {
-			e := endpoint(d, 1)
-			e["harness"] = "claude"
-			e["holo"] = map[string]any{"url": holo(d)["url"], "endpointId": holo(d)["endpointId"], "keyFile": secretFile(d, "other", 0o600)}
-		}},
-		{"one endpointId, another harness", "configured twice", func(d map[string]any) {
-			endpoint(d, 1)["holo"] = map[string]any{"url": holo(d)["url"], "endpointId": holo(d)["endpointId"], "keyFile": holo(d)["keyFile"]}
-		}},
+		{"empty endpoints", "scope lease", func(d map[string]any) { d["endpoints"] = []any{} }},
+		{"usageKeepDays", "usageKeepDays: removed", func(d map[string]any) { d["usageKeepDays"] = 30 }},
 		{"runInflight 0", "runInflight", func(d map[string]any) { d["runInflight"] = 0 }},
 		{"userInflight 0", "userInflight", func(d map[string]any) { d["userInflight"] = 0 }},
 		{"bodySeconds 0", "bodySeconds", func(d map[string]any) { d["bodySeconds"] = 0 }},
@@ -391,28 +363,17 @@ func TestServeConfigErrors(t *testing.T) {
 	})
 
 	t.Run("accepted", func(t *testing.T) {
-		var paths []string
-		for _, u := range []string{"https://h", "https://h/"} {
-			cfg, err := loadServerConfig(serveConfigFile(t, func(d map[string]any) {
-				holo(d)["url"] = u
-				// A rotation: a second key id of the same endpoint with the same holo block.
-				second := map[string]any{"keyId": "claude-2", "harness": "claude", "secretFile": endpoint(d, 0)["secretFile"], "holo": holo(d)}
-				d["endpoints"] = append(d["endpoints"].([]any), second)
-			}))
-			if err != nil {
-				t.Fatal(err)
-			}
-			h := cfg.Endpoints[0].Holo
-			paths = append(paths, h.grantsURL())
-			if h.key != "holo-key-claude" || string(cfg.secrets[claudeKeyID]) != claudeSecret || cfg.harness[codexKeyID] != kindCodex ||
-				cfg.RunsPerAccount != 3 || cfg.RunInflight != 16 || cfg.MaxInflight != 4 || cfg.DrainSeconds != 100 ||
-				cfg.UserInflight != 16 || cfg.BodySeconds != 60 {
-				t.Errorf("loaded %+v, key %q", cfg, h.key)
-			}
+		cfg, err := loadServerConfig(serveConfigFile(t, nil))
+		if err != nil {
+			t.Fatal(err)
 		}
-		want := "https://h/api/v1/vibemon-endpoints/6f1d2a7b-0d4f-4c0b-9a57-8a53e0010001/grants"
-		if paths[0] != want || paths[1] != want {
-			t.Errorf("grants URLs %v, want %s", paths, want)
+		if cfg.RunsPerAccount != 3 || cfg.RunInflight != 16 || cfg.MaxInflight != 4 || cfg.DrainSeconds != 100 ||
+			cfg.UserInflight != 16 || cfg.BodySeconds != 60 {
+			t.Errorf("loaded %+v", cfg)
+		}
+		missing, err := loadServerConfig(filepath.Join(t.TempDir(), "none.json"))
+		if err != nil || missing.Listen != ":6661" || missing.MaxInflight != 64 {
+			t.Errorf("no file is the defaults: %+v %v", missing, err)
 		}
 	})
 }
@@ -538,8 +499,7 @@ func TestServeLogsCarryNoSecret(t *testing.T) {
 	log.SetOutput(&logs)
 	defer log.SetOutput(os.Stderr)
 
-	forged := signRunToken([]byte(codexSecret), claudeKeyID, testWorker, serveNow.Add(time.Hour))
-	for _, tok := range []string{"", "vmr1.x", forged, signRunToken([]byte(claudeSecret), claudeKeyID, testWorker, serveNow.Add(-time.Hour))} {
+	for _, tok := range []string{"", "vmr1.x", "vmt_revoked", "vmt_lapsed"} {
 		call(s, "POST", "/v1/messages?key=sk-ant-api03-secret", tok, nil)
 	}
 	s.inflight.Store(int64(s.cfg.MaxInflight))
@@ -561,7 +521,7 @@ func TestServeLogsCarryNoSecret(t *testing.T) {
 	if !strings.Contains(lines[1], "/v1/"+strings.Repeat("a", 196)+" ") || strings.Contains(lines[1], strings.Repeat("a", 197)) {
 		t.Errorf("a long path must be cut at 200 bytes: %q", lines[1])
 	}
-	for _, secret := range []string{claudeSecret, codexSecret, claudeToken(), "sk-ant-api03-secret", "holo-key-claude", "?"} {
+	for _, secret := range []string{claudeToken(), "sk-ant-api03-secret", "?"} {
 		if strings.Contains(logs.String(), secret) {
 			t.Errorf("the log carries %q", secret)
 		}

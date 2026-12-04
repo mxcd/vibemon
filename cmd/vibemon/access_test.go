@@ -12,7 +12,8 @@ import (
 
 // Every route answers every kind of caller as the checks say (one row per route): nobody gets 401,
 // a read key reads, a write key also writes, an inference key reads nothing, keys never manage
-// keys, and only an admin sets the order and the users' roles.
+// keys, only an admin sets the order and the users' roles, and a lease key opens the four lease
+// routes and nothing else (a session holds every scope).
 func TestEveryRouteAuthorizes(t *testing.T) {
 	app := startTestApplication(t, "")
 	ada, bob := app.signIn(t, "ada"), app.signIn(t, "bob")
@@ -20,7 +21,7 @@ func TestEveryRouteAuthorizes(t *testing.T) {
 	callers := map[string]*caller{
 		"anonymous": app.anonymous(t), "user": bob, "admin": ada,
 		"read key": bob.withKey("read"), "write key": bob.withKey("write"), "inference key": bob.withKey("inference"),
-		"admin write key": ada.withKey("write"),
+		"admin write key": ada.withKey("write"), "lease key": bob.withKey("lease"),
 	}
 	const (
 		ok        = 200
@@ -59,6 +60,10 @@ func TestEveryRouteAuthorizes(t *testing.T) {
 		{"PUT", "/api/v1/users/" + carolID + "/active", map[string]any{"active": true}, map[string]int{"admin": ok, "admin write key": ok}},
 		{"DELETE", "/api/v1/keys/00000000000000000000000000000000", nil, map[string]int{"user": 404, "admin": 404}},
 		{"DELETE", "/api/v1/accounts/no-such-account", nil, map[string]int{"user": 404, "admin": 404, "write key": 404, "admin write key": 404}},
+		{"POST", "/api/v1/tokens", map[string]any{"label": "run-1"}, map[string]int{"user": created, "admin": created, "lease key": created}},
+		{"POST", "/api/v1/tokens/00000000000000000000000000000000/extend", map[string]any{}, map[string]int{"user": 404, "admin": 404, "lease key": 404}},
+		{"DELETE", "/api/v1/tokens/00000000000000000000000000000000", nil, map[string]int{"user": 404, "admin": 404, "lease key": 404}},
+		{"GET", "/api/v1/usage?label=run-1", nil, map[string]int{"user": ok, "admin": ok, "lease key": ok}},
 	}
 	names := slices.Sorted(maps.Keys(callers)) // in order: a share made by "admin" is gone for "admin write key"
 	for _, route := range routes {

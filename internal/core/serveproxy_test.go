@@ -77,12 +77,8 @@ func proxyServe(t *testing.T, v Vault, p prefs, answers map[string]http.HandlerF
 	return s, stub
 }
 
-func tokenFor(kind string, n int) string {
-	if kind == kindCodex {
-		return signRunToken([]byte(codexSecret), codexKeyID, workerID(n), time.Now().Add(time.Hour))
-	}
-	return signRunToken([]byte(claudeSecret), claudeKeyID, workerID(n), time.Now().Add(time.Hour))
-}
+// tokenFor is the lease token of run n; one token serves either harness.
+func tokenFor(_ string, n int) string { return "vmt_" + workerID(n) }
 
 func send(s *server, kind string, n int) *httptest.ResponseRecorder {
 	path := "/v1/messages"

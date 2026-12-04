@@ -17,7 +17,7 @@ func TestMetricsExposition(t *testing.T) {
 	call(s, "HEAD", "/api/hello", "", nil)
 	s.metrics.inc("vibemon_proxy_refused_total", "harness", "claude", "reason", "a \"quoted\"\nvalue\\")
 	// Accounts for the gauges: a usable login with cached windows, a dead login, a login whose
-	// refresh was rejected (benched), a Codex key; a live run on the first, one unreported run.
+	// refresh was rejected (benched), a Codex key; a live run on the first.
 	// Also: a setup-token and a key whose credentials upstream rejected, and an account full on one
 	// model's window only (usable: other models still go there, as pick judges by the model).
 	v := claudeLogins("a@x.io", "b@x.io", "c@x.io", "f@x.io")
@@ -38,10 +38,8 @@ func TestMetricsExposition(t *testing.T) {
 			Scoped: &Gauge{Label: "Fable", Percent: 100, ResetsAt: &later}, FetchedAt: time.Now()}
 	})
 	s.mu.Lock()
-	s.runs[testWorker] = &run{KeyID: claudeKeyID, EndpointID: s.cfg.endpointOf[claudeKeyID], Account: "u-a@x.io",
-		Expires: serveNow.Add(time.Hour).Unix(), FirstAt: serveNow, LastAt: serveNow, Seq: 2, Acked: 1}
+	s.runs[testWorker] = &run{Lease: true, Account: "u-a@x.io", Expires: serveNow.Add(time.Hour).Unix(), FirstAt: serveNow, LastAt: serveNow}
 	s.mu.Unlock()
-	s.started = serveNow.Add(-90 * time.Second)
 	s.inflightOf[kindCodex].Add(2)
 	s.dropRankings() // the request above ranked the empty vault; the ranking is cached for 5 s
 
@@ -91,23 +89,18 @@ func TestMetricsExposition(t *testing.T) {
 		`vibemon_account_usable{harness="claude",account="f@x.io"} 1`,
 		`vibemon_account_window_percent{harness="claude",account="a@x.io",window="session"} 12.5`,
 		`vibemon_account_window_percent{harness="claude",account="a@x.io",window="weekly"} 40`,
-		`vibemon_usage_unreported_runs 1`,
-		`vibemon_holo_grants_age_seconds 90`,
 	} {
 		if !strings.Contains(out, want+"\n") {
 			t.Errorf("missing %s in\n%s", want, out)
 		}
 	}
-	for _, secret := range []string{testWorker, claudeToken(), claudeSecret, "sk-x", "u-a@x.io", claudeKeyID} {
+	for _, secret := range []string{testWorker, claudeToken(), "sk-x", "u-a@x.io"} {
 		if strings.Contains(out, secret) {
 			t.Errorf("the metrics carry %q", secret)
 		}
 	}
 
-	// A grants read that answered resets the age; an account that left the vault leaves the gauges.
-	s.mu.Lock()
-	s.grantsAt[s.cfg.endpointOf[claudeKeyID]] = serveNow.Add(-5 * time.Second)
-	s.mu.Unlock()
+	// An account that left the vault leaves the gauges; holo's gauges are gone.
 	delete(v, "u-c@x.io")
 	if err := saveVault(v); err != nil {
 		t.Fatal(err)
@@ -115,8 +108,8 @@ func TestMetricsExposition(t *testing.T) {
 	s.dropRankings()
 	w = httptest.NewRecorder()
 	s.opsHandler().ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
-	if out := w.Body.String(); !strings.Contains(out, "vibemon_holo_grants_age_seconds 5\n") || strings.Contains(out, "c@x.io") {
-		t.Errorf("after a grants read and a removal:\n%s", out)
+	if out := w.Body.String(); strings.Contains(out, "vibemon_holo") || strings.Contains(out, "unreported") || strings.Contains(out, "c@x.io") {
+		t.Errorf("after a removal:\n%s", out)
 	}
 }
 

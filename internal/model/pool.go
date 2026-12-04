@@ -50,18 +50,17 @@ type PoolAccount struct {
 	SharedWith   []string
 }
 
-// PoolRun is one run of serve: a holo worker, or a session of an API key.
+// PoolRun is one run of serve: a lease token, or a session of an API key.
 type PoolRun struct {
-	ID         string
-	Account    string
-	EndpointID string
-	UserID     string
-	APIKeyID   string
-	FirstAt    time.Time
-	LastAt     time.Time
-	InFlight   int
-	Live       bool
-	Usage      []RunUsage
+	ID       string
+	Account  string
+	UserID   string
+	APIKeyID string
+	FirstAt  time.Time
+	LastAt   time.Time
+	InFlight int
+	Live     bool
+	Usage    []RunUsage
 }
 
 // RunUsage is a run's tokens and cost of one model since its first request.

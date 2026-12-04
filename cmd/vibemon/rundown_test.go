@@ -66,7 +66,7 @@ func TestRundownReadsLeaveThePoolUsable(t *testing.T) {
 	app := startTestApplication(t, url+separator+"pool_max_conns=4")
 	t.Setenv("VIBEMON_STATE", t.TempDir())
 	t.Setenv("VIBEMON_CONFIG", "")
-	engine, err := core.OpenServe(&core.ServeOptions{WithKeys: true, Listen: "127.0.0.1:0", Ops: "127.0.0.1:0"})
+	engine, err := core.OpenServe(&core.ServeOptions{Listen: "127.0.0.1:0", Ops: "127.0.0.1:0"})
 	if err != nil {
 		t.Fatal(err)
 	}

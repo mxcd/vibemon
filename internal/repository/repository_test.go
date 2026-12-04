@@ -366,3 +366,85 @@ ON CONFLICT (account_key, at) DO NOTHING`,
 		}
 	})
 }
+
+// Lease tokens on both dialects: the live count, an extension, a revocation that ends the lease (and
+// keeps an earlier one), usage that adds up per line and unmetered per token, and the deletion of
+// tokens past a time with their usage.
+func TestLeaseTokens(t *testing.T) {
+	testdatabase.ForEachDialect(t, func(t *testing.T, db *database.Database) {
+		ctx, r := context.Background(), newRepositories(t, db)
+		leases, err := NewLeaseRepository(&Options{Database: db})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ada := newUser(t, r, "ada", model.RoleUser)
+		token := func(id, label string, until time.Time) *model.LeaseToken {
+			lease := &model.LeaseToken{ID: id, UserID: ada.ID, Label: label, SecretHash: "hash", CreatedAt: at, LeaseUntil: until}
+			if err := leases.Create(ctx, lease); err != nil {
+				t.Fatal(err)
+			}
+			return lease
+		}
+		one := token("0123456789abcdef0123456789abcde1", "w-1", at.Add(time.Hour))
+		two := token("0123456789abcdef0123456789abcde2", "w-1", at.Add(time.Minute))
+		token("0123456789abcdef0123456789abcde3", "w-2", at.Add(-time.Minute))
+		if n, err := leases.CountLive(ctx, ada.ID, at); err != nil || n != 2 {
+			t.Fatalf("CountLive = %d, %v", n, err)
+		}
+		if err := leases.Extend(ctx, ada.ID, two.ID, at.Add(2*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if err := leases.Extend(ctx, "someone-else", two.ID, at.Add(2*time.Hour)); !errors.Is(err, model.ErrNotFound) {
+			t.Fatalf("another user's extension: %v", err)
+		}
+		if err := leases.Revoke(ctx, ada.ID, one.ID, at.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if err := leases.Revoke(ctx, ada.ID, one.ID, at.Add(time.Minute)); !errors.Is(err, model.ErrNotFound) {
+			t.Fatalf("a second revocation: %v", err)
+		}
+		if err := leases.Extend(ctx, ada.ID, one.ID, at.Add(time.Hour)); !errors.Is(err, model.ErrNotFound) {
+			t.Fatalf("a revoked token's extension: %v", err)
+		}
+		got, err := leases.Get(ctx, one.ID)
+		if err != nil || got.RevokedAt == nil || !got.LeaseUntil.Equal(at.Add(time.Minute)) || !got.Over(at.Add(time.Minute)) {
+			t.Fatalf("a revoked token = %+v, %v", got, err)
+		}
+		if err := leases.Extend(ctx, ada.ID, two.ID, at.Add(-time.Hour)); err != nil { // lapsed before its revocation
+			t.Fatal(err)
+		}
+		if err := leases.Revoke(ctx, ada.ID, two.ID, at); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := leases.Get(ctx, two.ID); !got.LeaseUntil.Equal(at.Add(-time.Hour)) {
+			t.Fatalf("a revocation keeps an earlier lapse: %+v", got)
+		}
+		line := model.LeaseUsageLine{Model: "claude-opus-5-5", Kind: "input", Billing: "list", Tokens: 10, CostMicroUSD: 50}
+		unpriced := line
+		unpriced.Unpriced = true
+		for _, u := range [][]model.LeaseUsage{
+			{{TokenID: one.ID, Lines: []model.LeaseUsageLine{line}, Unmetered: 1}},
+			{{TokenID: one.ID, Lines: []model.LeaseUsageLine{unpriced}}, {TokenID: two.ID, Lines: []model.LeaseUsageLine{line}, Unmetered: 2}},
+		} {
+			if err := leases.AddUsage(ctx, u); err != nil {
+				t.Fatal(err)
+			}
+		}
+		tokens, lines, err := leases.OfLabel(ctx, ada.ID, "w-1")
+		if err != nil || len(tokens) != 2 || tokens[0].Unmetered != 1 || tokens[1].Unmetered != 2 {
+			t.Fatalf("OfLabel tokens = %+v, %v", tokens, err)
+		}
+		if l := lines[one.ID]; len(l) != 1 || l[0].Tokens != 20 || l[0].CostMicroUSD != 100 || !l[0].Unpriced {
+			t.Fatalf("one's usage adds up: %+v", l)
+		}
+		if bad := (model.LeaseUsage{TokenID: one.ID, Lines: []model.LeaseUsageLine{{Model: "m", Kind: "thinking", Billing: "list"}}}); !errors.Is(leases.AddUsage(ctx, []model.LeaseUsage{bad}), model.ErrInvalid) {
+			t.Fatal("a kind outside the four must be refused")
+		}
+		if n, err := leases.DeleteBefore(ctx, at.Add(30*time.Second)); err != nil || n != 2 { // two (lapsed) and the w-2 token
+			t.Fatalf("DeleteBefore = %d, %v", n, err)
+		}
+		if _, lines, _ := leases.OfLabel(ctx, ada.ID, "w-1"); len(lines[two.ID]) != 0 || len(lines[one.ID]) != 1 {
+			t.Fatalf("after the deletion: %+v", lines)
+		}
+	})
+}
