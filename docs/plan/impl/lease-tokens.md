@@ -13,7 +13,8 @@ line, so vibemon's plan holds what its code follows. The implementation's notes 
   holds the increments not yet taken (`run.Pending`, `run.PendingUnmetered`, kept in `runs.json`).
   `LeaseService.Flush` (every 30 s, `cmd/vibemon` `startLeaseKeeping`) asks core for a batch
   (`TakeLeaseBatch`): the oldest batch not yet acknowledged, else a new one of every run's pending
-  usage, with a random 32-hex id, which core writes into `runs.json` before it answers. The batch is
+  usage, with a random 32-hex id. Core answers a batch, new or one answered before, only once a save of
+`runs.json` holding it succeeded. The batch is
   applied in one transaction that records its id in `lease_batches` first; an id recorded already
   adds nothing. After the commit core forgets the batch (`AckLeaseBatch`). So a crash after the commit
   replays the batch from `runs.json` and the database skips it; a rollback or a crash before the
@@ -23,12 +24,14 @@ line, so vibemon's plan holds what its code follows. The implementation's notes 
   committed, which the next start skips, or not, which it applies).
 - **A usage read** shares a lock with the flush (the flush from the take to the acknowledgement). The
   flush takes it before it takes a connection; a read on SQLite holds no connection while it waits,
-  one on PostgreSQL holds its read transaction's and waits 5 s at most (then 400 "busy, try again"),
+  one on PostgreSQL holds its read transaction's and waits 5 s at most (then a plain 409, retryable:
+  the read has no other 409),
   so the two never wait for each other in a circle. The read adds the database, the pending usage,
   and each unacknowledged batch the database does not record (one it records is a replay waiting for
   the next flush). It reads the tokens from the database first and what is in flight second; a
   request checks its token again once it counts as in flight, so `final` never misses a request
-  admitted before a revocation or a lapse. There is no separate write at a revocation or a lapse:
+  admitted before a revocation or a lapse; the lapse is judged as of a time taken before what is in
+  flight is read, since a request that enters later checks its token later still. There is no separate write at a revocation or a lapse:
   the 30 s pass covers both, and a read always adds what is not written.
 - **A revocation ends the lease** (`lease_until` becomes the revocation's time when that is
   earlier), so "90 days after the revocation or the lapse" is one column: housekeeping (hourly)

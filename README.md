@@ -643,7 +643,7 @@ routes are under `/api/v1` with `Authorization: Bearer <key>`:
   entries, `final` true. The usage is written to the database at least every 30 s and read together
   with what the server holds unwritten, so every request that completed before the read is in it,
   once (each write is a batch applied under its id). A read waits for a write in progress, 5 s at
-  most, then answers 400 "the server is busy" and the client asks again.
+  most, then answers 409 (retryable: the read has no other 409) and the client asks again.
 - **Kept** 90 days after the lease ran out (a revocation ends it), then deleted with their usage.
 
 ### Getting accounts in without a desktop
