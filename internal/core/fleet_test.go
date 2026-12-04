@@ -565,3 +565,60 @@ func TestOrderVerb(t *testing.T) {
 	}
 	want([]string{autoSlot, "key:anthropic-1"}, []string{"codex:key:alpha", "codex:max@x.io"})
 }
+
+// The poll notes the first moment a window reached the reserve, once per window; the next window is
+// noted afresh, and an entry goes with its window's reset.
+func TestNoteReserveEntries(t *testing.T) {
+	sandbox(t)
+	now := time.Now()
+	reset := now.Add(48 * time.Hour)
+	week := func(pct float64, reset time.Time) Usage {
+		return Usage{Weekly: Gauge{Label: "Weekly", Percent: pct, ResetsAt: &reset}}
+	}
+	st := fleetState{}
+	st.noteReserveEntries("a", week(70, reset), 25, now)
+	st.noteReserveEntries("b", week(90, reset), 0, now)
+	if len(st.InReserve) != 0 {
+		t.Fatalf("under the reserve, or no reserve: nothing to note, got %v", st.InReserve)
+	}
+	st.noteReserveEntries("a", week(76, reset), 25, now)
+	st.noteReserveEntries("a", week(80, reset.Add(300*time.Millisecond)), 25, now.Add(time.Hour))
+	u := week(80, reset)
+	if got := st.enteredReserve("a", &u); !got["Weekly"].Equal(now) {
+		t.Errorf("the first poll at the reserve is the entry, the jitter of a reset does not move it: %v", got)
+	}
+	next := reset.Add(7 * 24 * time.Hour)
+	if u := week(80, next); len(st.enteredReserve("a", &u)) != 0 {
+		t.Error("the next window has not reached the reserve yet")
+	}
+	st.noteReserveEntries("a", week(80, next), 25, reset.Add(time.Hour))
+	if u := week(80, next); !st.enteredReserve("a", &u)["Weekly"].Equal(reset.Add(time.Hour)) {
+		t.Error("the next window's entry replaces the last one's")
+	}
+	if _, err := updateFleet(func(f *fleetState) {
+		f.InReserve = map[string]map[string]reserveEntry{"a": {"Weekly": {At: now.Add(-2 * time.Hour), Reset: now.Add(-time.Hour)}}}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if st := readFleet(); len(st.InReserve) != 0 {
+		t.Errorf("an entry goes with its window's reset: %v", st.InReserve)
+	}
+}
+
+// rank judges an account under its reserve's rundown: inside the reserve it runs once enough of the
+// time to the reset has passed.
+func TestRankRunsAnAccountIntoItsRunDownReserve(t *testing.T) {
+	sandbox(t)
+	v := Vault{"a": {UUID: "a", Email: "a@x.io", HeadlessToken: "sk-ant-oat01-x"}}
+	reset := time.Now().Add(5 * time.Hour)
+	st := fleetState{Usage: map[string]Usage{"a": {Weekly: Gauge{Label: "Weekly", Percent: 80, ResetsAt: &reset}, FetchedAt: time.Now()}}}
+	p := prefs{Reserve: map[string]float64{"a": 25}}
+	if runnable, _, _ := rank(v, p, &st, pickOptions{Dir: "/", Ceiling: 100}); len(runnable) != 0 {
+		t.Fatal("at 80 % with 25 % kept whole the account is spent")
+	}
+	st.InReserve = map[string]map[string]reserveEntry{"a": {"Weekly": {At: time.Now().Add(-5 * time.Hour), Reset: reset}}}
+	p.ReserveMin = map[string]float64{"a": 5}
+	if runnable, _, _ := rank(v, p, &st, pickOptions{Dir: "/", Ceiling: 100}); len(runnable) != 1 {
+		t.Error("half way from the entry to the reset the reserve is down to 15 %: the account runs at 80 %")
+	}
+}

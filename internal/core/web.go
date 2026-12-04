@@ -165,9 +165,11 @@ func rowOf(p *webPage, a panelAccount) rowView {
 }
 
 var webTmpl = template.Must(template.New("").Funcs(template.FuncMap{
-	"until":    until,
-	"pct":      func(f float64) string { return fmt.Sprintf("%.0f%%", f) },
-	"reserved": func(g Gauge, reserve float64) reservedGauge { return reservedGauge{g, reserve} },
+	"until": until,
+	"pct":   func(f float64) string { return fmt.Sprintf("%.0f%%", f) },
+	// reserved marks on a bar what the account keeps of the window now: its reserve, less while the
+	// reserve runs down.
+	"reserved": func(g Gauge, a panelAccount) reservedGauge { return reservedGauge{g, a.keep().of(&g, time.Now())} },
 	"stamp":    func(t time.Time) string { return localTime(t, layoutStamp) },
 	"clock":    func(t time.Time) string { return localTime(t, layoutSeconds) },
 	"ms":       func(t time.Time) int64 { return t.UnixMilli() },

@@ -29,7 +29,7 @@ type Pool interface {
 	Remove(key string) error
 	Order(kind string) []string
 	SetOrder(kind string, keys []string) error
-	SetReserve(key string, percent float64) error
+	SetReserve(key string, percent float64, floor *float64) error
 }
 
 // Admit is what the Pool asks, under vault.lock and before it writes a vault key, whether the write
@@ -310,9 +310,13 @@ func (s *PoolService) RemoveAccount(ctx context.Context, key string) error {
 
 // SetReserve keeps a share of an account out of the pool; admins only, since it ranks every user's
 // runs (plan D8, review round 1, finding 28).
-func (s *PoolService) SetReserve(ctx context.Context, key string, percent float64) error {
+// floor, when given, is what the reserve runs down to (core's keep).
+func (s *PoolService) SetReserve(ctx context.Context, key string, percent float64, floor *float64) error {
 	if percent < 0 || percent > 100 {
 		return model.Invalid("a reserve is 0 to 100 percent")
+	}
+	if floor != nil && (*floor < 0 || *floor > 100) {
+		return model.Invalid("a reserve's minimum is 0 to 100 percent")
 	}
 	who, err := acting(ctx)
 	if err != nil {
@@ -324,12 +328,15 @@ func (s *PoolService) SetReserve(ctx context.Context, key string, percent float6
 	if !s.exists(key) {
 		return model.ErrNotFound
 	}
-	if percent == 0 {
+	switch {
+	case percent == 0:
 		auditnote.Note(ctx, "removed the reserve of %s", s.emailOf(key))
-	} else {
+	case floor != nil && *floor < percent:
+		auditnote.Note(ctx, "kept %g %% of %s in reserve, running down to %g %%", percent, s.emailOf(key), *floor)
+	default:
 		auditnote.Note(ctx, "kept %g %% of %s in reserve", percent, s.emailOf(key))
 	}
-	return s.pool.SetReserve(key, percent)
+	return s.pool.SetReserve(key, percent, floor)
 }
 
 // SetOrder stores a kind's order; admins only, since it ranks every user's runs.

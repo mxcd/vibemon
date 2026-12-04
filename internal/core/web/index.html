@@ -220,7 +220,7 @@
   svg .warn { stroke: var(--warning); stroke-width: 1; stroke-dasharray: 4 4; opacity: .5; }
   svg .crit { stroke: var(--critical); stroke-width: 1; stroke-dasharray: 4 4; opacity: .5; }
   svg .kept { fill: var(--muted); opacity: .1; }
-  svg .budget { stroke: var(--muted); stroke-width: 1; }
+  svg .budget, .chart svg polyline.budget { stroke: var(--muted); stroke-width: 1; stroke-linecap: butt; }
   svg .sched { stroke: var(--text); stroke-width: 1; stroke-dasharray: 2 3; opacity: .45; }
   svg polyline { fill: none; stroke: var(--ok); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
   svg .end { fill: var(--ok); }
@@ -452,7 +452,7 @@
       const box = svg.getBoundingClientRect(), scale = box.width / 320;
       const vx = (clientX - box.left) / scale;
       let best = null;
-      for (const line of svg.querySelectorAll('polyline')) {
+      for (const line of svg.querySelectorAll('polyline:not(.budget)')) {
         for (const pair of line.getAttribute('points').split(' ')) {
           const [x, y] = pair.split(',').map(Number);
           if (!best || Math.abs(x - vx) < Math.abs(best[0] - vx)) best = [x, y];
@@ -562,10 +562,10 @@
         {{- else if $a.Active}}active
         {{- else if eq $a.Kind "codex"}}<span class="dim">in pool</span>
         {{- else}}<span class="dim">parked</span>{{end}}</td>
-      {{else if eq .ID "session"}}{{template "gaugecell" (and $u (reserved $u.Session $a.Reserve))}}
-      {{else if eq .ID "weekly"}}{{template "gaugecell" (and $u (reserved $u.Weekly $a.Reserve))}}
+      {{else if eq .ID "session"}}{{template "gaugecell" (and $u (reserved $u.Session $a))}}
+      {{else if eq .ID "weekly"}}{{template "gaugecell" (and $u (reserved $u.Weekly $a))}}
       {{else if eq .ID "model"}}<td class="gauge">
-        {{- if $u}}{{with $u.Scoped}}{{if ne .Label $p.ModelName}}<div class="dim">{{.Label}}</div>{{end}}<div class="{{.Class}}">{{template "gaugebody" (reserved . $a.Reserve)}}</div>{{end}}
+        {{- if $u}}{{with $u.Scoped}}{{if ne .Label $p.ModelName}}<div class="dim">{{.Label}}</div>{{end}}<div class="{{.Class}}">{{template "gaugebody" (reserved . $a)}}</div>{{end}}
         {{- if $u.Extra}}<div class="model num">{{range $u.Extra}}<span class="{{.Class}}"><span class="dim">{{.Label}}</span> <b class="pct" style="font-size:14px">{{pct .Percent}}</b>{{with .ResetsAt}}<span class="reset"><time data-until="{{ms .}}">{{until .}}</time></span>{{end}}</span>{{end}}</div>{{end}}
         {{- if and (not $u.Scoped) (not $u.Extra)}}<span class="dim">-</span>{{end}}{{else}}<span class="dim">-</span>{{end}}</td>
       {{else if eq .ID "turns"}}<td class="dim num">{{if $a.Turns}}{{$a.Turns}}{{else}}-{{end}}</td>
@@ -635,20 +635,20 @@
 {{define "chart"}}<div id="{{.ID}}" class="card chart {{.Class}}">
     <div class="top"><b>{{.Title}}</b>{{with .Pace.Label}}<span class="pace" title="Pace is how many times its even rate this window would have to be used from now on to reach its budget exactly at the reset: under 1 it has used more than its schedule, over 1 less, and the pool draws on the highest first.">{{.}}</span>{{end}}<span class="pct num">{{pct .Percent}}</span>{{with .ResetsAt}}<span class="resets">resets {{weekday .}} · in <time data-until="{{ms .}}">{{until .}}</time></span>{{end}}</div>
     <svg viewBox="0 0 320 106" xmlns="http://www.w3.org/2000/svg" data-plot="{{plot}}" data-since="{{.Since}}" data-asof="{{.AsOf}}" role="img" aria-label="{{.Title}} over the range, now {{pct .Percent}}">
-      {{if .Reserve}}<rect class="kept" x="28" y="6" width="284" height="{{.KeptHeight}}"/>{{end}}
+      {{with .KeptArea}}<polygon class="kept" points="{{.}}"/>{{end}}
       <line class="grid" x1="28" x2="312" y1="{{y 0}}" y2="{{y 0}}"/>
       <line class="grid" x1="28" x2="312" y1="{{y 50}}" y2="{{y 50}}"/>
       <line class="grid" x1="28" x2="312" y1="{{y 100}}" y2="{{y 100}}"/>
       {{if .Below 80}}<line class="warn" x1="28" x2="312" y1="{{y 80}}" y2="{{y 80}}"/>{{end}}
       {{if .Below 95}}<line class="crit" x1="28" x2="312" y1="{{y 95}}" y2="{{y 95}}"/>{{end}}
       <text x="23" y="{{y 100}}" dy="4" text-anchor="end">100</text><text x="23" y="{{y 50}}" dy="4" text-anchor="end">50</text><text x="23" y="{{y 0}}" text-anchor="end">0</text>
-      {{if .Reserve}}<line class="budget" x1="28" x2="312" y1="{{.KeepY}}" y2="{{.KeepY}}"/>{{end}}
+      {{with .KeepLine}}<polyline class="budget" points="{{.}}"/>{{end}}
       {{if .Stop}}<line class="budget" x1="28" x2="312" y1="{{.StopY}}" y2="{{.StopY}}"/>{{end}}
       {{with .Schedule}}<line class="sched" x1="{{.X1}}" y1="{{.Y1}}" x2="{{.X2}}" y2="{{.Y2}}"/>{{end}}
       {{range .Ticks}}<line class="grid" x1="{{.X}}" x2="{{.X}}" y1="86" y2="90"/><text x="{{.X}}" y="103" text-anchor="middle">{{.Label}}</text>{{end}}
       {{range .Lines}}<polyline points="{{.}}"/>{{end}}
       <circle class="end" cx="{{.EndX}}" cy="{{.EndY}}" r="3"/>
-      {{if .Reserve}}<text class="keep" x="32" y="{{.KeepLabelY}}">keep {{pct .Reserve}}</text>{{end}}
+      {{if .KeepLine}}<text class="keep" x="32" y="{{.KeepLabelY}}">keep {{pct .Reserve}}{{if .RunsDown}} → {{pct .RunsDownTo}}{{end}}</text>{{end}}
       {{if .Stop}}<text class="keep" x="309" y="{{.StopLabelY}}" text-anchor="end">pool stops at {{pct .Stop}}</text>{{end}}
     </svg>
   </div>{{end}}

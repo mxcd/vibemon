@@ -49,7 +49,7 @@ func TestStandingOf(t *testing.T) {
 			"sonnet", 100, 0.9 * 7, now.Add(day), 90},
 	}
 	for _, tc := range cases {
-		s := standingOf(tc.usage, tc.model, tc.budget, now)
+		s := standingOf(tc.usage, tc.model, tc.budget, keep{}, now)
 		if math.Abs(s.Pace-tc.pace) > 1e-9 || !s.Reset.Equal(tc.reset) || math.Abs(s.Headroom-tc.headroom) > 1e-9 {
 			t.Errorf("%s: pace %.4f reset %v headroom %.1f, want %.4f %v %.1f", tc.name, s.Pace, s.Reset, s.Headroom, tc.pace, tc.reset, tc.headroom)
 		}
@@ -98,7 +98,7 @@ func TestSpentGaugeNamesTheReserve(t *testing.T) {
 		{"no reserve, under the limit", at(99), math.Inf(1), 0, ""},
 	}
 	for _, tc := range cases {
-		reason, g := spentGauge(tc.usage, "", tc.ceiling, tc.reserve, now)
+		reason, g := spentGauge(tc.usage, "", tc.ceiling, keep{reserve: tc.reserve}, now)
 		if reason != tc.want || (g == nil) != (tc.want == "") {
 			t.Errorf("%s: %q (%v), want %q", tc.name, reason, g, tc.want)
 		}
@@ -117,5 +117,47 @@ func TestPaceOfAWindowDrivenEvenly(t *testing.T) {
 				t.Errorf("budget %.0f, minute %d: pace %.4f, want 1", budget, m, p)
 			}
 		}
+	}
+}
+
+// A reserve stays whole until its window reaches it, then runs down in a straight line to its
+// minimum at the reset; the next window starts whole again.
+func TestKeepRunsDownFromTheEntryToTheReset(t *testing.T) {
+	entered := time.Date(2026, 12, 4, 8, 0, 0, 0, time.UTC)
+	reset := entered.Add(10 * time.Hour)
+	week := &Gauge{Label: "Weekly", Percent: 80, ResetsAt: &reset}
+	k := keep{reserve: 25, floor: 5, entered: map[string]time.Time{"Weekly": entered}}
+	for _, tc := range []struct {
+		name string
+		at   time.Time
+		want float64
+	}{
+		{"before the entry", entered.Add(-time.Hour), 25},
+		{"at the entry", entered, 25},
+		{"half way to the reset", entered.Add(5 * time.Hour), 15},
+		{"just before the reset", reset.Add(-time.Second), 5},
+		{"the next window", reset, 25},
+	} {
+		if got := k.of(week, tc.at); math.Abs(got-tc.want) > 0.01 {
+			t.Errorf("%s: %.2f, want %.0f", tc.name, got, tc.want)
+		}
+	}
+	if got := k.of(&Gauge{Label: "Fable", ResetsAt: &reset}, entered.Add(5*time.Hour)); got != 25 {
+		t.Errorf("a window that never reached the reserve keeps it whole: %v", got)
+	}
+	if got := (keep{reserve: 25, floor: 25, entered: k.entered}).of(week, entered.Add(5*time.Hour)); got != 25 {
+		t.Errorf("a minimum at the reserve keeps it whole: %v", got)
+	}
+	// Half way the pool may use 85 %: at 80 the account runs, standing on the run-down budget.
+	mid := entered.Add(5 * time.Hour)
+	u := &Usage{Weekly: *week, FetchedAt: mid}
+	if reason, g := spentGauge(u, "", 100, k, mid); g != nil {
+		t.Errorf("at 80 %% under a reserve run down to 15 %%: %s", reason)
+	}
+	if s := standingOf(u, "", 100, k, mid); math.Abs(s.Headroom-5) > 0.01 {
+		t.Errorf("headroom %.2f, want 5", s.Headroom)
+	}
+	if reason, _ := spentGauge(u, "", 100, k, entered.Add(time.Minute)); reason != "Weekly at 80% (25% kept in reserve)" {
+		t.Errorf("just after the entry the reserve stops it: %q", reason)
 	}
 }

@@ -95,7 +95,7 @@ func (p *fakePool) Rundown(ctx context.Context, rangeID string, gauges []string,
 		}}})
 		// One pool per account here: the stand-in accounts are one of each kind.
 		rundown.Pools = append(rundown.Pools, model.PoolChart{ID: "pool-" + account.Kind + "-weekly", Kind: account.Kind, Window: "weekly",
-			Title: "Weekly", Available: 100 - account.Usage.Weekly.Percent, Budget: 100, BudgetY: 22, NowX: 800,
+			Title: "Weekly", Available: 100 - account.Usage.Weekly.Percent, Budget: 100, BudgetLine: "44,22 944,22", NowX: 800,
 			Bands: []model.PoolBand{{AccountKey: account.Key, Email: account.Email, Plan: account.Plan, Weight: 1,
 				Available: 100 - account.Usage.Weekly.Percent, Points: "44,120 944,22 944,248 44,248"}},
 			Ticks:   []model.ChartTick{{X: 300, Label: "12:00"}},
@@ -245,13 +245,16 @@ func (p *fakePool) SetOrder(kind string, keys []string) error {
 	return nil
 }
 
-func (p *fakePool) SetReserve(key string, percent float64) error {
+func (p *fakePool) SetReserve(key string, percent float64, floor *float64) error {
 	p.mutex.Lock()
 	defer p.changed()
 	defer p.mutex.Unlock()
 	for i := range p.accounts {
 		if p.accounts[i].Key == key {
-			p.accounts[i].Reserve = percent
+			p.accounts[i].Reserve, p.accounts[i].ReserveMin = percent, percent
+			if floor != nil && *floor < percent {
+				p.accounts[i].ReserveMin = *floor
+			}
 			return nil
 		}
 	}

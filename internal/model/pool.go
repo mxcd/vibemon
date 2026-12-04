@@ -15,6 +15,7 @@ type Gauge struct {
 	Severity      string
 	ResetsAt      *time.Time
 	WindowSeconds int64
+	Keep          float64 // the percent of this window the account keeps back now (its reserve, maybe run down)
 }
 
 // Usage is an account's windows as the last poll saw them.
@@ -43,6 +44,7 @@ type PoolAccount struct {
 	BenchedUntil *time.Time
 	BenchReason  string
 	Reserve      float64
+	ReserveMin   float64 // what the reserve runs down to once a window reaches it; the reserve when it does not
 	Rank         int
 	Usage        *Usage
 	LiveRuns     int
@@ -93,10 +95,13 @@ type Chart struct {
 	Lines       []string
 	EndX, EndY  float64
 	Ticks       []ChartTick
-	Reserve     float64
-	KeepY       float64
+	Reserve     float64 // kept back at the last poll
+	RunsDown    bool    // the reserve runs down to RunsDownTo at the reset
+	RunsDownTo  float64
+	KeepY       float64 // the keep line at the left edge
 	KeepLabelY  float64
-	KeptHeight  float64
+	KeepLine    string // the keep line, sloped while the reserve runs down; "" without a reserve
+	KeptArea    string // the band above it
 	Stop        float64
 	StopY       float64
 	StopLabelY  float64
@@ -122,7 +127,8 @@ type Rundown struct {
 type PoolChart struct {
 	ID, Kind, Window, Title string
 	Available, Budget       float64
-	BudgetY, NowX           float64
+	BudgetLine              string
+	NowX                    float64
 	Bands                   []PoolBand
 	Ticks                   []ChartTick
 	Resets                  []PoolReset

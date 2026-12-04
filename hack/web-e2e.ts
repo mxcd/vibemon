@@ -94,7 +94,7 @@ try {
   check(groups === "Claude | Codex · ChatGPT", `the rundown is grouped by kind like the table (${groups})`);
 
   // 1. The range switch: charts change in place, the pressed button follows, focus stays.
-  const pointsOf = () => page.$$eval("#charts polyline", (ls: Element[]) => ls.map((l) => l.getAttribute("points")).join("|"));
+  const pointsOf = () => page.$$eval("#charts polyline:not(.budget)", (ls: Element[]) => ls.map((l) => l.getAttribute("points")).join("|"));
   const ticksOf = () => page.$$eval("#charts .chart:first-of-type svg text", (ts: Element[]) => ts.map((t) => t.textContent).join(" "));
   const before = await pointsOf();
   await page.click("#range-7d");

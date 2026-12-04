@@ -40,9 +40,11 @@ const (
 type poolChart struct {
 	ID, Kind, Window, Title string
 	// Available is the share of the pool available at the last poll and Budget the share the
-	// accounts' budgets allow (reserves and the pool's ceiling taken off), both in percent.
+	// accounts' budgets allow then (reserves and the pool's ceiling taken off), both in percent;
+	// BudgetLine is that share across the axis, rising where a reserve runs down.
 	Available, Budget float64
-	BudgetY, NowX     float64
+	BudgetLine        string
+	NowX              float64
 	Bands             []poolBand
 	Ticks             []tick
 	Resets            []poolReset
@@ -86,11 +88,19 @@ type poolWindow struct {
 // poolSeries is one window of one account across the chart: its history, and ahead of the poll its
 // usage now until its reset.
 type poolSeries struct {
-	label  string
+	g      *Gauge // the window as polled; nil when the account has none
 	past   []point
 	now    float64
 	reset  *time.Time
 	absent bool // the account has no such window (Ultra's 5 h): nothing of it is used
+}
+
+// budgetAt is the percent of the window the pool may use at t, what k keeps of it taken off.
+func (s poolSeries) budgetAt(ceiling float64, k keep, t time.Time) float64 {
+	if s.g == nil {
+		return budget(ceiling, k.reserve)
+	}
+	return budget(ceiling, k.of(s.g, t))
 }
 
 // used is the window's usage at t: the last sample at or before it (the first one before the
@@ -133,8 +143,9 @@ func (s poolSeries) resetsSeen() []time.Time {
 // poolMember is one account in a pool chart.
 type poolMember struct {
 	panelAccount
-	weight, budget float64
-	own            poolSeries
+	weight, ceiling float64
+	keep            keep
+	own             poolSeries
 	// week is the account's week when the window draws on it (the 5 h and the per-model window):
 	// neither offers more than the week has left. nil for the week itself.
 	week *poolSeries
@@ -142,9 +153,9 @@ type poolMember struct {
 
 // share is the member's headroom at t, in percent of the whole pool (weight total).
 func (m poolMember) share(t, asOf time.Time, total float64) float64 {
-	left := max(m.budget-m.own.used(t, asOf), 0)
+	left := max(m.own.budgetAt(m.ceiling, m.keep, t)-m.own.used(t, asOf), 0)
 	if m.week != nil {
-		left = min(left, max(m.budget-m.week.used(t, asOf), 0))
+		left = min(left, max(m.week.budgetAt(m.ceiling, m.keep, t)-m.week.used(t, asOf), 0))
 	}
 	return m.weight * left / total
 }
@@ -207,7 +218,7 @@ func poolSeriesOf(a panelAccount, series seriesSet, w string) poolSeries {
 	if g == nil {
 		return poolSeries{absent: true}
 	}
-	return poolSeries{label: g.Label, past: series[a.UUID][g.Label], now: g.Percent, reset: g.ResetsAt}
+	return poolSeries{g: g, past: series[a.UUID][g.Label], now: g.Percent, reset: g.ResetsAt}
 }
 
 func drawPool(accounts []panelAccount, series seriesSet, kind string, w poolWindow, r chartRange, asOf time.Time, server bool) (poolChart, bool) {
@@ -215,8 +226,8 @@ func drawPool(accounts []panelAccount, series seriesSet, kind string, w poolWind
 	var members []poolMember
 	var total float64
 	for _, a := range accounts {
-		m := poolMember{panelAccount: a, weight: planWeight(a.Kind, a.Plan),
-			budget: budget(poolPick(a.Kind, server).Ceiling, a.Reserve), own: poolSeriesOf(a, series, w.ID)}
+		m := poolMember{panelAccount: a, weight: planWeight(a.Kind, a.Plan), ceiling: poolPick(a.Kind, server).Ceiling,
+			keep: a.keep(), own: poolSeriesOf(a, series, w.ID)}
 		if w.ID != "weekly" {
 			week := poolSeriesOf(a, series, "weekly")
 			m.week = &week
@@ -266,6 +277,14 @@ func drawPool(accounts []panelAccount, series seriesSet, kind string, w poolWind
 	for _, cand := range candidates {
 		steps = append(steps, cand.at.Add(-time.Millisecond), cand.at)
 	}
+	for _, m := range members {
+		// Where a reserve starts to run down the budget bends.
+		if m.own.g != nil {
+			if at, ok := m.keep.entered[m.own.g.Label]; ok {
+				steps = append(steps, at)
+			}
+		}
+	}
 	steps = slices.DeleteFunc(steps, func(t time.Time) bool { return t.Before(since) || t.After(until) })
 	slices.SortFunc(steps, func(a, b time.Time) int { return a.Compare(b) })
 	steps = slices.CompactFunc(steps, func(a, b time.Time) bool { return a.Equal(b) })
@@ -284,10 +303,18 @@ func drawPool(accounts []panelAccount, series seriesSet, kind string, w poolWind
 		c.Bands = append(c.Bands, poolBand{Key: m.UUID, Email: m.Email, Plan: m.Plan, Weight: m.weight,
 			Available: round1(now), Points: strings.Join(append(top, bottom...), " ")})
 		c.Available += now
-		c.Budget += m.weight * m.budget / total
+		c.Budget += m.weight * m.own.budgetAt(m.ceiling, m.keep, asOf) / total
 	}
 	c.Available, c.Budget = round1(c.Available), round1(c.Budget)
-	c.BudgetY = y(c.Budget)
+	line := make([]string, 0, len(steps))
+	for _, t := range steps {
+		var b float64
+		for _, m := range members {
+			b += m.weight * m.own.budgetAt(m.ceiling, m.keep, t) / total
+		}
+		line = append(line, fmt.Sprintf("%.1f,%.1f", x(t), y(b)))
+	}
+	c.BudgetLine = strings.Join(line, " ")
 
 	for _, cand := range candidates {
 		m := members[cand.m]

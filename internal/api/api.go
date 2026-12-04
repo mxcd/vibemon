@@ -22,6 +22,7 @@ type GaugeItem struct {
 	Severity      string     `json:"severity"`
 	ResetsAt      *time.Time `json:"resetsAt,omitempty"`
 	WindowSeconds int64      `json:"windowSeconds,omitempty"`
+	Keep          float64    `json:"keep"`
 }
 
 // UsageItem is an account's windows as the last poll saw them.
@@ -49,6 +50,7 @@ type AccountItem struct {
 	BenchedUntil *time.Time `json:"benchedUntil,omitempty"`
 	BenchReason  string     `json:"benchReason,omitempty"`
 	Reserve      float64    `json:"reserve"`
+	ReserveMin   float64    `json:"reserveMin"`
 	Rank         int        `json:"rank"`
 	Usage        *UsageItem `json:"usage,omitempty"`
 	LiveRuns     int        `json:"liveRuns"`
@@ -117,9 +119,12 @@ type ChartItem struct {
 	EndY       float64           `json:"endY"`
 	Ticks      []ChartTickItem   `json:"ticks"`
 	Reserve    float64           `json:"reserve"`
+	RunsDown   bool              `json:"runsDown"`
+	RunsDownTo float64           `json:"runsDownTo"`
 	KeepY      float64           `json:"keepY"`
 	KeepLabelY float64           `json:"keepLabelY"`
-	KeptHeight float64           `json:"keptHeight"`
+	KeepLine   string            `json:"keepLine"`
+	KeptArea   string            `json:"keptArea"`
 	Stop       float64           `json:"stop"`
 	StopY      float64           `json:"stopY"`
 	StopLabelY float64           `json:"stopLabelY"`
@@ -172,21 +177,21 @@ type PoolColumnItem struct {
 // PoolChartItem is one account kind's pool in one window, in the coordinates of viewBox 0 0 960 280;
 // percents are of the pool, its accounts weighted by plan.
 type PoolChartItem struct {
-	ID        string           `json:"id"`
-	Kind      string           `json:"kind" enum:"claude,codex"`
-	Window    string           `json:"window" enum:"weekly,model,session"`
-	Title     string           `json:"title"`
-	Available float64          `json:"available"`
-	Budget    float64          `json:"budget"`
-	BudgetY   float64          `json:"budgetY"`
-	NowX      float64          `json:"nowX"`
-	Bands     []PoolBandItem   `json:"bands"`
-	Ticks     []ChartTickItem  `json:"ticks"`
-	Resets    []PoolResetItem  `json:"resets"`
-	Columns   []PoolColumnItem `json:"columns"`
-	Since     int64            `json:"since"`
-	AsOf      int64            `json:"asOf"`
-	Until     int64            `json:"until"`
+	ID         string           `json:"id"`
+	Kind       string           `json:"kind" enum:"claude,codex"`
+	Window     string           `json:"window" enum:"weekly,model,session"`
+	Title      string           `json:"title"`
+	Available  float64          `json:"available"`
+	Budget     float64          `json:"budget"`
+	BudgetLine string           `json:"budgetLine"`
+	NowX       float64          `json:"nowX"`
+	Bands      []PoolBandItem   `json:"bands"`
+	Ticks      []ChartTickItem  `json:"ticks"`
+	Resets     []PoolResetItem  `json:"resets"`
+	Columns    []PoolColumnItem `json:"columns"`
+	Since      int64            `json:"since"`
+	AsOf       int64            `json:"asOf"`
+	Until      int64            `json:"until"`
 }
 
 // RundownItem is the charts of the accounts the user may use, and their pools.
@@ -280,9 +285,12 @@ type AddAccountRequest struct {
 	BudgetUSD  float64 `json:"budgetUsd,omitempty" validate:"gte=0"`
 }
 
-// ReserveRequest keeps a percent of every window of an account out of the pool; 0 removes it.
+// ReserveRequest keeps a percent of every window of an account out of the pool; 0 removes it. Min,
+// when sent, is what a window's reserve runs down to by its reset once the window reaches it; at
+// the reserve or above it the reserve stays whole. Without it the minimum set before stays.
 type ReserveRequest struct {
-	Percent float64 `json:"percent" validate:"gte=0,lte=100"`
+	Percent float64  `json:"percent" validate:"gte=0,lte=100"`
+	Min     *float64 `json:"min,omitempty" validate:"omitempty,gte=0,lte=100"`
 }
 
 // ShareRequest shares an account with a user.

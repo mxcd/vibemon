@@ -75,6 +75,10 @@
             "format": "double",
             "type": "number"
           },
+          "reserveMin": {
+            "format": "double",
+            "type": "number"
+          },
           "sharedWith": {
             "items": {
               "type": "string"
@@ -95,6 +99,7 @@
           "hasToken",
           "needsReauth",
           "reserve",
+          "reserveMin",
           "rank",
           "liveRuns",
           "sharedWith"
@@ -294,13 +299,15 @@
             "format": "double",
             "type": "number"
           },
+          "keepLine": {
+            "type": "string"
+          },
           "keepY": {
             "format": "double",
             "type": "number"
           },
-          "keptHeight": {
-            "format": "double",
-            "type": "number"
+          "keptArea": {
+            "type": "string"
           },
           "lines": {
             "items": {
@@ -326,6 +333,13 @@
           "resetsAt": {
             "format": "date-time",
             "type": "string"
+          },
+          "runsDown": {
+            "type": "boolean"
+          },
+          "runsDownTo": {
+            "format": "double",
+            "type": "number"
           },
           "schedule": {
             "$ref": "#/components/schemas/ChartSegmentItem"
@@ -371,9 +385,12 @@
           "endY",
           "ticks",
           "reserve",
+          "runsDown",
+          "runsDownTo",
           "keepY",
           "keepLabelY",
-          "keptHeight",
+          "keepLine",
+          "keptArea",
           "stop",
           "stopY",
           "stopLabelY",
@@ -681,6 +698,10 @@
       },
       "GaugeItem": {
         "properties": {
+          "keep": {
+            "format": "double",
+            "type": "number"
+          },
           "label": {
             "type": "string"
           },
@@ -703,7 +724,8 @@
         "required": [
           "label",
           "percent",
-          "severity"
+          "severity",
+          "keep"
         ],
         "type": "object"
       },
@@ -1007,9 +1029,8 @@
             "format": "double",
             "type": "number"
           },
-          "budgetY": {
-            "format": "double",
-            "type": "number"
+          "budgetLine": {
+            "type": "string"
           },
           "columns": {
             "items": {
@@ -1073,7 +1094,7 @@
           "title",
           "available",
           "budget",
-          "budgetY",
+          "budgetLine",
           "nowX",
           "bands",
           "ticks",
@@ -1181,6 +1202,10 @@
       },
       "ReserveRequest": {
         "properties": {
+          "min": {
+            "format": "double",
+            "type": "number"
+          },
           "percent": {
             "format": "double",
             "type": "number"

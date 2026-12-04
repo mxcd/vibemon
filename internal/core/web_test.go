@@ -638,7 +638,7 @@ func TestBuildChartsWithReserve(t *testing.T) {
 		}
 	}
 	for _, name := range []string{"a@x.io/5h window", "a@x.io/Weekly", "a@x.io/Fable"} {
-		if c := byTitle[name]; c.Reserve != 25 || c.KeepY != yOf(75) || c.KeptHeight() != yOf(75)-plotY0 {
+		if c := byTitle[name]; c.Reserve != 25 || c.KeepY != yOf(75) || !strings.HasSuffix(c.KeptArea, fmt.Sprintf("%.2f,%.2f %.2f,%.2f", plotX1, plotY0, plotX0, plotY0)) || c.RunsDown {
 			t.Errorf("%s: budget line %+v", name, c)
 		}
 		// The label sits in the band's top-left corner, 8 units clear of the line.
@@ -692,7 +692,7 @@ func TestChartsJudgeLikeThePool(t *testing.T) {
 		t.Fatalf("no chart for %s", email)
 		return chart{}
 	}
-	if reason, g := spentGauge(c.Usage, "", codexPick.Ceiling, 0, now); g == nil {
+	if reason, g := spentGauge(c.Usage, "", codexPick.Ceiling, keep{}, now); g == nil {
 		t.Fatal("the Codex pool must judge the week spent at 91 %")
 	} else if got := weekly("c@x.io"); got.Pace.Word != "budget spent" || got.Stop != defaultCeiling || got.StopY != yOf(defaultCeiling) || got.Reserve != 0 {
 		t.Errorf("the pool says %q, the chart %+v", reason, got)
@@ -702,7 +702,7 @@ func TestChartsJudgeLikeThePool(t *testing.T) {
 	}
 	// vibemon serve ranks either kind up to its real limit: there the week at 91 % still runs.
 	server = true
-	if reason, g := spentGauge(c.Usage, "", serverPick(kindCodex).Ceiling, 0, now); g != nil {
+	if reason, g := spentGauge(c.Usage, "", serverPick(kindCodex).Ceiling, keep{}, now); g != nil {
 		t.Fatalf("serve's pool must not judge the week spent: %s", reason)
 	} else if got := weekly("c@x.io"); got.Pace.Word == "budget spent" || got.Stop != 0 {
 		t.Errorf("on a server the chart must judge as serve's pool: %+v", got)
@@ -1050,7 +1050,7 @@ func TestAFailedHistoryReadIsNotCached(t *testing.T) {
 }
 
 // webShowcase is the fixture the preview, the browser test and the screenshots render: two weeks of
-// history with a night the monitor was off, a reserve, sessions in every state on the proxy, the
+// history with a night the monitor was off, a reserve, one running down, sessions in every state on the proxy, the
 // Codex proxy's sticky account with an exchange in flight, an API key, accounts without sessions,
 // two addresses sharing a long local part, and one address in both kinds.
 func webShowcase(t *testing.T) *monitor {
@@ -1061,6 +1061,9 @@ func webShowcase(t *testing.T) *monitor {
 	a := &m.state.Accounts[0]
 	a.Reserve = 25
 	a.Usage.Session.Percent, a.Usage.Session.ResetsAt = 52, ptr(resets["session"])
+	// b's week reached its 20 % reserve 18 hours ago; it runs down to 5 % by the reset.
+	b := &m.state.Accounts[1]
+	b.Reserve, b.ReserveMin, b.InReserve = 20, 5, map[string]time.Time{"Weekly": now.Add(-18 * time.Hour)}
 	m.state.Accounts[2].Usage.Extra = nil
 	m.state.Accounts = slices.Insert(m.state.Accounts, 2, panelAccount{UUID: "key:ci", Kind: kindClaude, Email: "ci", Plan: "API key",
 		APIKey: true, Error: "API key: used by vibemon serve only"})

@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 )
@@ -55,11 +56,33 @@ func budget(ceiling, reserve float64) float64 {
 	return min(ceiling, 100-reserve)
 }
 
+// keep is what an account holds back of its windows. Its reserve stays whole until a window's usage
+// first reaches it; from then on that window's reserve runs down in a straight line to the floor at
+// the window's reset, so a reserve nobody claimed is spent by the pool instead of lost at the reset
+// (MaPa, 04.12.2026). A floor at the reserve (the default) keeps it whole.
+type keep struct {
+	reserve, floor float64
+	// entered is, by gauge label, when the running window's usage first reached the reserve, noted
+	// by the poll (noteReserveEntries); a window not in it has not.
+	entered map[string]time.Time
+}
+
+// of is the percent of window g kept back at t. At or after g's reset a new window runs, which has
+// not reached its reserve yet.
+func (k keep) of(g *Gauge, t time.Time) float64 {
+	at, ok := k.entered[g.Label]
+	if k.floor >= k.reserve || !ok || g.ResetsAt == nil || !g.ResetsAt.After(at) || !t.After(at) || !t.Before(*g.ResetsAt) {
+		return k.reserve
+	}
+	return k.reserve - (k.reserve-k.floor)*float64(t.Sub(at))/float64(g.ResetsAt.Sub(at))
+}
+
 // spentGauge returns the first gating window at or over its budget and the reason it stops the
 // account, which names the reserve when that, not the ceiling or the limit itself, is what stopped
 // it.
-func spentGauge(u *Usage, model string, ceiling, reserve float64, now time.Time) (reason string, g *Gauge) {
+func spentGauge(u *Usage, model string, ceiling float64, k keep, now time.Time) (reason string, g *Gauge) {
 	for _, w := range gatingWindows(u, model) {
+		reserve := k.of(w.Gauge, now)
 		if w.Percent >= budget(ceiling, reserve) && windowOpen(w.Gauge, u.FetchedAt, now) {
 			reason = fmt.Sprintf("%s at %.0f%%", w.Label, w.Percent)
 			if reserve > 0 && w.Percent < min(ceiling, 100) {
@@ -125,13 +148,17 @@ type standing struct {
 
 var farOff = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
 
-// standingOf weighs an account's gating windows under budget. An account without numbers is fresh.
-func standingOf(u *Usage, model string, budget float64, now time.Time) standing {
-	s := standing{Pace: 1, Reset: farOff, Headroom: budget}
+// standingOf weighs an account's gating windows, each under its budget: the ceiling, less what k
+// keeps of it. An account without numbers is fresh.
+func standingOf(u *Usage, model string, ceiling float64, k keep, now time.Time) standing {
+	s := standing{Pace: 1, Reset: farOff, Headroom: budget(ceiling, k.reserve)}
 	if u == nil {
 		return s
 	}
+	// Every account has a week, so the least headroom of its windows replaces this.
+	s.Headroom = math.Inf(1)
 	for i, w := range gatingWindows(u, model) {
+		budget := budget(ceiling, k.of(w.Gauge, now))
 		if p := w.pace(budget, now); i == 0 || p < s.Pace {
 			s.Pace, s.Reset = p, farOff
 			if !w.fresh(now) {

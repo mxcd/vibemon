@@ -55,10 +55,18 @@ type panelAccount struct {
 	Turns        int        `json:"turns"`
 	BenchedUntil *time.Time `json:"benchedUntil,omitempty"`
 	BenchReason  string     `json:"benchReason,omitempty"`
-	// Reserve is the percent kept back from the pool, marked on the bars.
-	Reserve float64 `json:"reserve,omitempty"`
+	// Reserve is the percent kept back from the pool, marked on the bars. ReserveMin is what it runs
+	// down to once a window reaches it, InReserve when each running window did (keep).
+	Reserve    float64              `json:"reserve,omitempty"`
+	ReserveMin float64              `json:"reserveMin,omitempty"`
+	InReserve  map[string]time.Time `json:"inReserve,omitempty"`
 	// Sessions is how many sessions on the auth proxy the account served in the last hour.
 	Sessions int `json:"sessions,omitempty"`
+}
+
+// keep is what the account keeps back of its windows, as rank judges it.
+func (a panelAccount) keep() keep {
+	return keep{reserve: a.Reserve, floor: a.ReserveMin, entered: a.InReserve}
 }
 
 type panelState struct {
@@ -426,6 +434,11 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 	cacheUsage(polled)
 	for k, u := range polled {
 		fleet.Usage[k] = u
+		fleet.noteReserveEntries(k, u, saved.reserve(k), time.Now())
+	}
+	for j := range accounts {
+		key := accounts[j].UUID
+		accounts[j].ReserveMin, accounts[j].InReserve = saved.reserveMin(key), fleet.enteredReserve(key, accounts[j].Usage)
 	}
 	o := switchPick
 	o.Server = m.server

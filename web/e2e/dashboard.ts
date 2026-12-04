@@ -111,6 +111,10 @@ try {
   await added.locator('[data-action="shareAccount"]').click()
   await added.locator('.accounts__share', { hasText: 'Bob Builder' }).waitFor()
   check(true, 'sharing an account shows who it is shared with')
+  await added.locator('input[name="reserve"]').fill('25')
+  await added.locator('input[name="reserveMin"]').fill('5')
+  await added.locator('[data-action="setReserve"]').click()
+  check(await added.getByText('keeps 25 %, runs down to 5 %').waitFor({ timeout: 10000 }).then(() => true, () => false), 'a reserve runs down to its minimum, as saved')
   await shot(page, 'accounts')
 
   // API keys: the secret is shown once, the key is listed without it.

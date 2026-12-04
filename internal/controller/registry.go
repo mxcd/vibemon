@@ -249,7 +249,7 @@ func (c *controllers) removeAccount(ctx context.Context, parameters *api.Account
 }
 
 func (c *controllers) setReserve(ctx context.Context, parameters *api.AccountParameters, body *api.ReserveRequest) (*livewire.NoContent, error) {
-	return noContent(c.pool.SetReserve(ctx, parameters.ID, body.Percent))
+	return noContent(c.pool.SetReserve(ctx, parameters.ID, body.Percent, body.Min))
 }
 
 func (c *controllers) share(ctx context.Context, parameters *api.AccountParameters, body *api.ShareRequest) (*livewire.NoContent, error) {

@@ -81,14 +81,20 @@ async function addAccount(): Promise<void> {
 
 // Reserve, shares and removal of a managed account.
 const reserves = reactive<Record<string, number>>({})
-watch(managed, (list) => { for (const account of list) reserves[account.id] ??= account.reserve }, { immediate: true })
+const reserveMins = reactive<Record<string, number>>({})
+watch(managed, (list) => {
+  for (const account of list) {
+    reserves[account.id] ??= account.reserve
+    reserveMins[account.id] ??= account.reserveMin
+  }
+}, { immediate: true })
 const shareTo = reactive<Record<string, string | null>>({})
 const candidates = (account: AccountItem) => users.items.value
   .filter((user) => user.id !== account.ownerId && !(account.sharedWith ?? []).includes(user.id) && user.active)
   .map((user) => ({ value: user.id, label: user.email !== '' ? `${user.name} (${user.email})` : user.name }))
 const removing = ref<AccountItem | undefined>()
 
-const saveReserve = (account: AccountItem) => attempt(() => connection.value.call(calls.setReserve, { id: account.id }, { percent: Number(reserves[account.id]) || 0 }), t('app.accounts.saved'))
+const saveReserve = (account: AccountItem) => attempt(() => connection.value.call(calls.setReserve, { id: account.id }, { percent: Number(reserves[account.id]) || 0, min: Number(reserveMins[account.id]) || 0 }), t('app.accounts.saved'))
 const share = async (account: AccountItem) => {
   const userId = shareTo[account.id]
   if (userId === null || userId === undefined) return
@@ -147,10 +153,13 @@ const saveOrder = (kind: 'claude' | 'codex') => attempt(() => connection.value.c
           </div>
         </template>
         <div class="accounts__body">
-          <p class="accounts__meta">{{ account.plan }}<template v-if="account.apiKey"> · API key</template><template v-if="account.reserve > 0"> · keeps {{ percent(account.reserve) }}</template></p>
+          <p class="accounts__meta">{{ account.plan }}<template v-if="account.apiKey"> · API key</template><template v-if="account.reserve > 0"> · keeps {{ percent(account.reserve) }}<template v-if="account.reserveMin < account.reserve">, runs down to {{ percent(account.reserveMin) }}</template></template></p>
           <form v-if="admin" class="accounts__row" @submit.prevent="saveReserve(account)">
             <Field :label="t('app.accounts.reserve')">
               <Input v-model="reserves[account.id]" type="number" min="0" max="100" step="5" name="reserve" size="sm" />
+            </Field>
+            <Field :label="t('app.accounts.reserveMin')" :hint="t('app.accounts.reserveMinHint')">
+              <Input v-model="reserveMins[account.id]" type="number" min="0" max="100" step="5" name="reserveMin" size="sm" />
             </Field>
             <Button type="submit" size="sm" data-action="setReserve">{{ t('app.accounts.saveReserve') }}</Button>
           </form>

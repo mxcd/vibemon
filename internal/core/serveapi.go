@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/mxcd/vibemon/internal/model"
 )
@@ -142,8 +143,8 @@ func (s *Serve) Accounts() []model.PoolAccount {
 	for _, a := range state.Accounts {
 		accounts = append(accounts, model.PoolAccount{Key: a.UUID, Kind: a.Kind, Email: a.Email, Label: a.Label, Plan: a.Plan,
 			Organization: a.OrgName, APIKey: a.APIKey, HasLogin: a.HasLogin, HasToken: a.HasToken, NeedsReauth: a.NeedsReauth,
-			Error: a.Error, BenchedUntil: a.BenchedUntil, BenchReason: a.BenchReason, Reserve: a.Reserve, Rank: a.Rank,
-			Usage: modelUsage(a.Usage), LiveRuns: live[a.UUID]})
+			Error: a.Error, BenchedUntil: a.BenchedUntil, BenchReason: a.BenchReason, Reserve: a.Reserve, ReserveMin: a.ReserveMin,
+			Rank: a.Rank, Usage: modelUsage(a.Usage, a.keep(), state.UpdatedAt), LiveRuns: live[a.UUID]})
 	}
 	slices.SortStableFunc(accounts, func(a, b model.PoolAccount) int {
 		if a.Kind != b.Kind {
@@ -554,9 +555,10 @@ func (s *Serve) SetOrder(kind string, keys []string) error {
 	return err
 }
 
-// SetReserve keeps percent of every window of the account back from the pool, as reserve does; 0
+// SetReserve keeps percent of every window of the account back from the pool, as reserve does, and
+// lets it run down to floor when floor is given (reserve --min); 0
 // removes it.
-func (s *Serve) SetReserve(key string, percent float64) error {
+func (s *Serve) SetReserve(key string, percent float64, floor *float64) error {
 	v, err := loadVault()
 	if err != nil {
 		return err
@@ -564,7 +566,12 @@ func (s *Serve) SetReserve(key string, percent float64) error {
 	if v[key] == nil {
 		return ErrNoAccount
 	}
-	err = updatePrefs(func(p *prefs) error { return p.setReserve(v, key, percent) })
+	err = updatePrefs(func(p *prefs) error {
+		if err := p.setReserve(v, key, percent); err != nil || floor == nil {
+			return err
+		}
+		return p.setReserveMin(key, *floor)
+	})
 	if err == nil {
 		s.changedVault()
 	}
@@ -622,7 +629,7 @@ func (s *Serve) Rundown(ctx context.Context, rangeID string, gauges []string, us
 
 func modelPool(p poolChart) model.PoolChart {
 	converted := model.PoolChart{ID: p.ID, Kind: p.Kind, Window: p.Window, Title: p.Title, Available: p.Available,
-		Budget: p.Budget, BudgetY: p.BudgetY, NowX: p.NowX, Since: p.Since, AsOf: p.AsOf, Until: p.Until}
+		Budget: p.Budget, BudgetLine: p.BudgetLine, NowX: p.NowX, Since: p.Since, AsOf: p.AsOf, Until: p.Until}
 	for _, b := range p.Bands {
 		converted.Bands = append(converted.Bands, model.PoolBand{AccountKey: b.Key, Email: b.Email, Plan: b.Plan,
 			Weight: b.Weight, Available: b.Available, Points: b.Points})
@@ -643,11 +650,8 @@ func modelPool(p poolChart) model.PoolChart {
 func modelChart(c chart) model.Chart {
 	converted := model.Chart{ID: c.ID, Title: c.Title, Class: c.Class, Percent: c.Percent,
 		Lines: slices.Clone(c.Lines), EndX: c.EndX, EndY: c.EndY, Reserve: c.Reserve, KeepY: c.KeepY,
-		KeepLabelY: c.KeepLabelY, Stop: c.Stop, StopY: c.StopY, StopLabelY: c.StopLabelY, Pace: c.Pace.Text,
+		KeepLabelY: c.KeepLabelY, RunsDown: c.RunsDown, RunsDownTo: c.RunsDownTo, KeepLine: c.KeepLine, KeptArea: c.KeptArea, Stop: c.Stop, StopY: c.StopY, StopLabelY: c.StopLabelY, Pace: c.Pace.Text,
 		PaceWord: c.Pace.Word, ResetsAt: c.ResetsAt, Since: c.Since, AsOf: c.AsOf}
-	if c.Reserve > 0 {
-		converted.KeptHeight = c.KeptHeight()
-	}
 	for _, t := range c.Ticks {
 		converted.Ticks = append(converted.Ticks, model.ChartTick{X: t.X, Label: t.Label})
 	}
@@ -665,23 +669,26 @@ func modelChart(c chart) model.Chart {
 	return converted
 }
 
-func modelUsage(u *Usage) *model.Usage {
+// modelUsage converts u, each gating window with what k keeps of it as of the poll at asOf.
+func modelUsage(u *Usage, k keep, asOf time.Time) *model.Usage {
 	if u == nil {
 		return nil
 	}
-	converted := &model.Usage{Session: modelGauge(u.Session), Weekly: modelGauge(u.Weekly), FetchedAt: u.FetchedAt}
+	converted := &model.Usage{Session: modelGauge(u.Session, k, asOf), Weekly: modelGauge(u.Weekly, k, asOf), FetchedAt: u.FetchedAt}
 	if u.Scoped != nil {
-		scoped := modelGauge(*u.Scoped)
+		scoped := modelGauge(*u.Scoped, k, asOf)
 		converted.Scoped = &scoped
 	}
+	// Codex's per-model limits never gate: nothing is kept of them.
 	for _, g := range u.Extra {
-		converted.Extra = append(converted.Extra, modelGauge(g))
+		converted.Extra = append(converted.Extra, modelGauge(g, keep{}, asOf))
 	}
 	return converted
 }
 
-func modelGauge(g Gauge) model.Gauge {
-	return model.Gauge{Label: g.Label, Percent: g.Percent, Severity: g.Severity, ResetsAt: g.ResetsAt, WindowSeconds: g.WindowSeconds}
+func modelGauge(g Gauge, k keep, asOf time.Time) model.Gauge {
+	return model.Gauge{Label: g.Label, Percent: g.Percent, Severity: g.Severity, ResetsAt: g.ResetsAt, WindowSeconds: g.WindowSeconds,
+		Keep: k.of(&g, asOf)}
 }
 
 // StateDir is vibemon's state directory: VIBEMON_STATE, else the platform's config directory.

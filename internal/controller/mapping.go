@@ -23,14 +23,14 @@ func orEmpty[T any](values []T) []T {
 
 func toGaugeItem(gauge model.Gauge) api.GaugeItem {
 	return api.GaugeItem{Label: gauge.Label, Percent: gauge.Percent, Severity: gauge.Severity, ResetsAt: gauge.ResetsAt,
-		WindowSeconds: gauge.WindowSeconds}
+		WindowSeconds: gauge.WindowSeconds, Keep: gauge.Keep}
 }
 
 func toAccountItem(account model.PoolAccount) api.AccountItem {
 	item := api.AccountItem{ID: account.Key, Kind: account.Kind, Email: account.Email, Label: account.Label, Plan: account.Plan,
 		Organization: account.Organization, APIKey: account.APIKey, HasLogin: account.HasLogin, HasToken: account.HasToken,
 		NeedsReauth: account.NeedsReauth, Error: account.Error, BenchedUntil: account.BenchedUntil, BenchReason: account.BenchReason,
-		Reserve: account.Reserve, Rank: account.Rank, LiveRuns: account.LiveRuns, OwnerID: account.OwnerID,
+		Reserve: account.Reserve, ReserveMin: account.ReserveMin, Rank: account.Rank, LiveRuns: account.LiveRuns, OwnerID: account.OwnerID,
 		SharedWith: orEmpty(account.SharedWith)}
 	if usage := account.Usage; usage != nil {
 		item.Usage = &api.UsageItem{Session: toGaugeItem(usage.Session), Weekly: toGaugeItem(usage.Weekly),
@@ -58,7 +58,7 @@ func toChartRowItem(row model.ChartRow) api.ChartRowItem {
 func toChartItem(chart model.Chart) api.ChartItem {
 	item := api.ChartItem{ID: chart.ID, Title: chart.Title, Class: chart.Class, Percent: chart.Percent, Lines: orEmpty(chart.Lines),
 		EndX: chart.EndX, EndY: chart.EndY, Reserve: chart.Reserve, KeepY: chart.KeepY, KeepLabelY: chart.KeepLabelY,
-		KeptHeight: chart.KeptHeight, Stop: chart.Stop, StopY: chart.StopY, StopLabelY: chart.StopLabelY, Pace: chart.Pace,
+		RunsDown: chart.RunsDown, RunsDownTo: chart.RunsDownTo, KeepLine: chart.KeepLine, KeptArea: chart.KeptArea, Stop: chart.Stop, StopY: chart.StopY, StopLabelY: chart.StopLabelY, Pace: chart.Pace,
 		PaceWord: chart.PaceWord, ResetsAt: chart.ResetsAt, Since: chart.Since, AsOf: chart.AsOf, WarnY: chart.WarnY, CriticalY: chart.CriticalY,
 		Ticks: mapItems(chart.Ticks, func(tick model.ChartTick) api.ChartTickItem { return api.ChartTickItem{X: tick.X, Label: tick.Label} })}
 	if segment := chart.Schedule; segment != nil {
@@ -69,7 +69,7 @@ func toChartItem(chart model.Chart) api.ChartItem {
 
 func toPoolChartItem(pool model.PoolChart) api.PoolChartItem {
 	return api.PoolChartItem{ID: pool.ID, Kind: pool.Kind, Window: pool.Window, Title: pool.Title, Available: pool.Available,
-		Budget: pool.Budget, BudgetY: pool.BudgetY, NowX: pool.NowX, Since: pool.Since, AsOf: pool.AsOf, Until: pool.Until,
+		Budget: pool.Budget, BudgetLine: pool.BudgetLine, NowX: pool.NowX, Since: pool.Since, AsOf: pool.AsOf, Until: pool.Until,
 		Bands: mapItems(pool.Bands, func(band model.PoolBand) api.PoolBandItem {
 			return api.PoolBandItem{AccountID: band.AccountKey, Email: band.Email, Plan: band.Plan, Weight: band.Weight,
 				Available: band.Available, Points: band.Points}

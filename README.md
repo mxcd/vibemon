@@ -444,6 +444,22 @@ is measured against that budget. Their usage counts as used, so the pool's share
 use the account and grows when they do not, and what they leave over is used before the reset
 instead of lost. Listing an account after the slot still makes it a last resort on top of that.
 
+**A reserve that runs down.** A reserve nobody claims is lost at the reset. `--min` lets the pool
+spend it carefully instead:
+
+```sh
+vibemon reserve phone@example.com 25 --min 5   # 75% until a window reaches it, then down to 5% by the reset
+```
+
+Nothing changes until a window's usage first reaches `100 - reserve`. From the poll that sees it
+there, that window's reserve runs down in a straight line to the minimum at its reset, so the pool
+may use a little more of it as the reset nears, and the next window starts with the whole reserve
+again. Each window (5h, weekly, per-model) runs down on its own. The moment is kept in `fleet.json`,
+so a restart does not lose it. Without `--min` the reserve stays whole (a minimum set before stays
+when you change the reserve; a minimum at the reserve removes it). On a server the Accounts page
+has the same field beside the reserve. The charts draw the keep line sloped from that moment and
+label it "keep 17% → 5%"; the bars mark what is kept now.
+
 The reserve is hard. When no account is left under its budget, `exec` exits 2 and the Codex proxy
 answers 503. The Claude proxy answers the request itself with a 429 shaped like a real usage
 refusal (Claude Code shows it as a limit with its reset), whose message says that every account is

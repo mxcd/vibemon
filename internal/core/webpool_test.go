@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -47,8 +48,8 @@ func TestDrawPoolsWeighsAccountsByPlan(t *testing.T) {
 	if f := pools["claude/model"]; f.Title != "Fable" || f.Available != round1((3*20.0+18)/21) {
 		t.Errorf("Fable pool: %+v", f.Available)
 	}
-	if c := pools["codex/weekly"]; c.Budget != defaultCeiling || c.Available != defaultCeiling-8 || abs(c.BudgetY-(poolY1-0.9*(poolY1-poolY0))) > 0.01 {
-		t.Errorf("Codex pool stops at the ceiling: budget %v at %v, available %v", c.Budget, c.BudgetY, c.Available)
+	if c := pools["codex/weekly"]; c.Budget != defaultCeiling || c.Available != defaultCeiling-8 || !strings.HasPrefix(c.BudgetLine, fmt.Sprintf("%.1f,%.1f ", poolX0, poolY1-0.9*(poolY1-poolY0))) {
+		t.Errorf("Codex pool stops at the ceiling: budget %v along %.40s, available %v", c.Budget, c.BudgetLine, c.Available)
 	}
 	for id, p := range pools {
 		for _, b := range p.Bands {
@@ -160,5 +161,45 @@ func TestServeRundownShowsTheViewersAccounts(t *testing.T) {
 	}
 	if len(rundown.Pools) == 0 {
 		t.Error("b's weekly pool is missing")
+	}
+}
+
+// While a reserve runs down, the account's chart draws the keep line sloped from the moment the
+// window reached it, and the pool's budget rises with it, toward the reset ahead.
+func TestChartsDrawTheReserveRunningDown(t *testing.T) {
+	m := webFixture(t)
+	now := m.state.UpdatedAt
+	a := &m.state.Accounts[1] // b: weekly 82 %, resets in 3 days
+	entered := now.Add(-12 * time.Hour)
+	a.Reserve, a.ReserveMin, a.InReserve = 25, 5, map[string]time.Time{"Weekly": entered}
+	samples := []sample{{At: now.Add(-time.Hour), Account: "b", Gauges: map[string]float64{"Weekly": 82}}}
+	rows := buildCharts(m.state, samples, setOf([]string{"weekly"}), rangeOf("24h"), now, false)
+	var c chart
+	for _, row := range rows {
+		if row.Email == "b@x.io" {
+			c = row.Charts[0]
+		}
+	}
+	want := a.keep().of(&a.Usage.Weekly, now)
+	if !c.RunsDown || c.RunsDownTo != 5 || abs(c.Reserve-want) > 0.01 || want >= 25 || strings.Count(c.KeepLine, " ") != 2 || c.KeepY != yOf(75) {
+		t.Fatalf("keep line %q, reserve %.2f (want %.2f), runs down %v to %v", c.KeepLine, c.Reserve, want, c.RunsDown, c.RunsDownTo)
+	}
+	week := poolsByID(drawPools(m.state, seriesSet{}, everyone, rangeOf("24h"), now, false))["claude/weekly"]
+	points := strings.Split(week.BudgetLine, " ")
+	if points[0] == points[len(points)-1] {
+		t.Errorf("the pool's budget must move with b's reserve: %s ... %s", points[0], points[len(points)-1])
+	}
+	// Ahead of the poll b's headroom grows as its reserve runs down, before any reset.
+	var before, later float64
+	for _, col := range week.Columns {
+		at := time.UnixMilli(col.At)
+		if !at.After(now) {
+			before = col.Values[1]
+		} else if at.Before(now.Add(60 * time.Hour)) {
+			later = col.Values[1]
+		}
+	}
+	if later <= before {
+		t.Errorf("b's band ahead %.2f, at the poll %.2f", later, before)
 	}
 }

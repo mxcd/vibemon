@@ -19,6 +19,10 @@ const colorOf = (accountId: string): string => {
   const index = bands.value.findIndex((band) => band.accountId === accountId)
   return `var(--ui-series-${(Math.max(index, 0) % 6) + 1})`
 }
+// The budget's line is drawn where it is under the top somewhere; its label sits above its left end.
+const budgetYs = computed(() => props.pool.budgetLine.split(' ').map((point) => Number(point.split(',')[1])))
+const showBudget = computed(() => budgetYs.value.some((value) => value > Y0 + 0.05))
+const budgetLabelY = computed(() => (budgetYs.value[0] ?? Y0) - 5)
 const next = computed(() => (props.pool.resets ?? []).find((reset) => reset.ahead))
 
 const pointer = ref<number | null>(null)
@@ -53,9 +57,9 @@ const readout = computed(() => {
         <text :x="X0 - 6" :y="y(value) + 4" text-anchor="end">{{ value }}</text>
       </template>
       <polygon v-for="band in bands" :key="band.accountId" class="pool__band" :points="band.points" :style="{ fill: colorOf(band.accountId) }" />
-      <template v-if="pool.budget < 100">
-        <line class="pool__budget" :x1="X0" :x2="X1" :y1="pool.budgetY" :y2="pool.budgetY" />
-        <text class="pool__label" :x="X0 + 4" :y="pool.budgetY - 5">budget {{ percent(pool.budget) }}</text>
+      <template v-if="showBudget">
+        <polyline class="pool__budget" :points="pool.budgetLine" />
+        <text class="pool__label" :x="X0 + 4" :y="budgetLabelY">budget {{ percent(pool.budget) }}</text>
       </template>
       <line class="pool__now" :x1="pool.nowX" :x2="pool.nowX" :y1="Y0 - 14" :y2="Y1" />
       <text class="pool__label" :x="pool.nowX + 4" :y="Y0 - 6">now {{ clock(pool.asOf) }}</text>
@@ -95,7 +99,7 @@ svg text { fill: var(--ui-muted); }
 .pool__grid { stroke: var(--ui-divider); }
 .pool__ahead { fill: var(--ui-sunk); }
 .pool__band { fill-opacity: 0.6; stroke: var(--ui-surface); stroke-width: 0.5; }
-.pool__budget { stroke: var(--ui-ink-2); stroke-dasharray: 6 4; }
+.pool__budget { fill: none; stroke: var(--ui-ink-2); stroke-dasharray: 6 4; }
 .pool__now { stroke: var(--ui-ink); stroke-width: 1.5; }
 .pool__reset { stroke-opacity: 0.6; }
 .pool__reset--seen { stroke-dasharray: 2 3; stroke-opacity: 0.4; }

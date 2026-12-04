@@ -111,8 +111,38 @@ func TestCmdReserve(t *testing.T) {
 	if _, err := run("nobody@x.io", "5"); err == nil {
 		t.Error("an unknown email must be refused")
 	}
-	if out, err := run("a@x.io", "0"); err != nil || !strings.Contains(out, "keeps nothing") || loadPrefs().reserve("a") != 0 {
+	if out, err := run("a@x.io", "25", "--min", "5"); err != nil || !strings.Contains(out, "then runs it down to 5% by the reset") || loadPrefs().reserveMin("a") != 5 {
+		t.Errorf("min: %q %v", out, err)
+	}
+	if out, err := run(); err != nil || !strings.Contains(out, "25%, runs down to 5%") {
+		t.Errorf("list with a minimum: %q %v", out, err)
+	}
+	if _, err := run("a@x.io", "20"); err != nil || loadPrefs().reserveMin("a") != 5 {
+		t.Error("without --min the minimum set before stays")
+	}
+	if out, err := run("a@x.io", "0"); err != nil || !strings.Contains(out, "keeps nothing") || loadPrefs().reserve("a") != 0 || loadPrefs().ReserveMin != nil {
 		t.Errorf("remove: %q %v", out, err)
+	}
+}
+
+// A minimum never exceeds its reserve, and one at the reserve keeps the reserve whole.
+func TestReserveMin(t *testing.T) {
+	v := testVault()
+	p := prefs{}
+	if err := p.setReserve(v, "a", 25); err != nil {
+		t.Fatal(err)
+	}
+	if p.reserveMin("a") != 25 {
+		t.Errorf("no minimum: the reserve stays whole, got %v", p.reserveMin("a"))
+	}
+	if err := p.setReserveMin("a", 5); err != nil || p.reserveMin("a") != 5 {
+		t.Fatalf("set: %v %v", p.reserveMin("a"), err)
+	}
+	if err := p.setReserve(v, "a", 3); err != nil || p.reserveMin("a") != 3 || p.ReserveMin != nil {
+		t.Errorf("a reserve lowered under its minimum takes the minimum along: %v %v", p.reserveMin("a"), p.ReserveMin)
+	}
+	if err := p.setReserveMin("a", -1); err == nil {
+		t.Error("a negative minimum must be refused")
 	}
 }
 

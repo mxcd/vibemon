@@ -38,11 +38,65 @@ type benchEntry struct {
 }
 
 type fleetState struct {
-	Usage   map[string]Usage      `json:"usage,omitempty"` // by vault key, written by the monitor
-	Turns   []turn                `json:"turns,omitempty"`
-	Bench   map[string]benchEntry `json:"bench,omitempty"`
-	Login   *loginRecord          `json:"login,omitempty"`
-	Updated time.Time             `json:"updated"`
+	Usage map[string]Usage      `json:"usage,omitempty"` // by vault key, written by the monitor
+	Turns []turn                `json:"turns,omitempty"`
+	Bench map[string]benchEntry `json:"bench,omitempty"`
+	Login *loginRecord          `json:"login,omitempty"`
+	// InReserve is, by vault key and gauge label, when a window's usage first reached the account's
+	// reserve: where its rundown starts (keep). Noted by every poll, dropped after the window's reset.
+	InReserve map[string]map[string]reserveEntry `json:"inReserve,omitempty"`
+	Updated   time.Time                          `json:"updated"`
+}
+
+// reserveEntry is the moment a window's usage reached the reserve, and which window it was: the one
+// that resets at Reset.
+type reserveEntry struct {
+	At    time.Time `json:"at"`
+	Reset time.Time `json:"reset"`
+}
+
+// sameWindow: the API reports a reset with sub-second jitter, so two polls of one window may differ
+// by a fraction of a second; the next window resets hours later.
+func sameWindow(a, b time.Time) bool { return a.Sub(b).Abs() < time.Minute }
+
+// noteReserveEntries notes, for the windows of u that now run at or over the account's reserve,
+// the first poll that saw them there. A window without a reset has no rundown.
+func (st *fleetState) noteReserveEntries(key string, u Usage, reserve float64, now time.Time) {
+	if reserve <= 0 {
+		return
+	}
+	for _, g := range []*Gauge{&u.Session, &u.Weekly, u.Scoped} {
+		if g == nil || g.ResetsAt == nil || !g.ResetsAt.After(now) || g.Percent < 100-reserve {
+			continue
+		}
+		if e, ok := st.InReserve[key][g.Label]; ok && sameWindow(e.Reset, *g.ResetsAt) {
+			continue
+		}
+		if st.InReserve == nil {
+			st.InReserve = map[string]map[string]reserveEntry{}
+		}
+		if st.InReserve[key] == nil {
+			st.InReserve[key] = map[string]reserveEntry{}
+		}
+		st.InReserve[key][g.Label] = reserveEntry{At: now, Reset: *g.ResetsAt}
+	}
+}
+
+// enteredReserve is, by gauge label, when u's running windows reached the reserve.
+func (st *fleetState) enteredReserve(key string, u *Usage) map[string]time.Time {
+	if u == nil || len(st.InReserve[key]) == 0 {
+		return nil
+	}
+	out := map[string]time.Time{}
+	for _, g := range []*Gauge{&u.Session, &u.Weekly, u.Scoped} {
+		if g == nil || g.ResetsAt == nil {
+			continue
+		}
+		if e, ok := st.InReserve[key][g.Label]; ok && sameWindow(e.Reset, *g.ResetsAt) {
+			out[g.Label] = e.At
+		}
+	}
+	return out
 }
 
 // loginRecord is who last made an account Claude Code's login. One made by hand (the panel, the tray,
@@ -118,6 +172,16 @@ func updateFleet(fn func(*fleetState)) (fleetState, error) {
 		}
 	}
 	st.Turns = kept
+	for key, windows := range st.InReserve {
+		for label, e := range windows {
+			if e.Reset.Before(time.Now()) {
+				delete(windows, label)
+			}
+		}
+		if len(windows) == 0 {
+			delete(st.InReserve, key)
+		}
+	}
 	for k, b := range st.Bench {
 		if time.Now().After(b.Until) {
 			delete(st.Bench, k)
@@ -376,12 +440,13 @@ func judgeAll(v Vault, p prefs, st *fleetState, o pickOptions, now time.Time) ma
 		if u, ok := st.Usage[key]; ok {
 			c.Usage = &u
 		}
-		c.standing = standingOf(c.Usage, o.Model, budget(o.Ceiling, p.reserve(key)), now)
+		k := p.keepOf(st, key, c.Usage)
+		c.standing = standingOf(c.Usage, o.Model, o.Ceiling, k, now)
 		judged := func() {
 			if b, ok := st.benched(key); ok {
 				c.Reason, c.Until = b.Reason, b.Until
 			} else if c.Usage != nil {
-				if reason, gauge := spentGauge(c.Usage, o.Model, o.Ceiling, p.reserve(key), now); gauge != nil {
+				if reason, gauge := spentGauge(c.Usage, o.Model, o.Ceiling, k, now); gauge != nil {
 					c.Reason, c.window = reason, "seven_day"
 					if gauge == &c.Usage.Session {
 						c.window = "five_hour"

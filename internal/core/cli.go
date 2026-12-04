@@ -123,10 +123,12 @@ func usageText() {
                                       only vibemon serve sends with it
   vibemon order [--kind claude|codex] [<email|name|auto>...]
                                       print the account order, or set it
-  vibemon reserve [<email> <percent> [--kind claude|codex]]
+  vibemon reserve [<email> <percent> [--min <percent>] [--kind claude|codex]]
                            list the reserves, or keep a percent of every window of an account
                            for others (the phone, coworkers); exec, the proxies and auto-switch
-                           never use it past 100 minus that. 0 removes it
+                           never use it past 100 minus that. 0 removes it. --min lets the pool
+                           run a window's reserve down to that percent by its reset once the
+                           window reaches the reserve, so an unclaimed reserve is not lost
   vibemon pick [--kind claude|codex|all] [--workdir d] [--model m] [--json]
                            show which account exec would use there, and why the others are skipped;
                            pace: how far behind its schedule an account is (1 on it, above behind)
@@ -499,10 +501,13 @@ func cacheUsage(polled map[string]Usage) {
 	if len(polled) == 0 {
 		return
 	}
-	_ = recordHistory(polled, time.Now())
+	now := time.Now()
+	_ = recordHistory(polled, now)
+	p := loadPrefs()
 	_, _ = updateFleet(func(st *fleetState) {
 		for k, u := range polled {
 			st.Usage[k] = u
+			st.noteReserveEntries(k, u, p.reserve(k), now)
 		}
 	})
 }
@@ -559,16 +564,20 @@ func cmdToken(email string) error {
 	return nil
 }
 
-const reserveUsage = "usage: vibemon reserve [<email> <percent> [--kind claude|codex]]"
+const reserveUsage = "usage: vibemon reserve [<email> <percent> [--min <percent>] [--kind claude|codex]]"
 
-// cmdReserve lists the reserves, or sets one by email (findByEmail, as every command does).
+// cmdReserve lists the reserves, or sets one by email (findByEmail, as every command does), with the
+// minimum it runs down to when --min names one; without --min the minimum set before stays.
 func cmdReserve(args []string) error {
-	kind := ""
+	kind, floor := "", ""
 	var rest []string
 	for i := 0; i < len(args); i++ {
 		switch {
 		case args[i] == "--kind" && i+1 < len(args):
 			kind = args[i+1]
+			i++
+		case args[i] == "--min" && i+1 < len(args):
+			floor = args[i+1]
 			i++
 		case strings.HasPrefix(args[i], "-"):
 			return errors.New(reserveUsage)
@@ -590,7 +599,11 @@ func cmdReserve(args []string) error {
 		listed := false
 		for _, a := range v.sorted() {
 			if r := p.reserve(a.UUID); r > 0 && (kind == "" || a.kind() == kind) {
-				fmt.Printf("  %-7s %-34s %3.0f%%\n", a.kind(), a.Email, r)
+				fmt.Printf("  %-7s %-34s %3.0f%%", a.kind(), a.Email, r)
+				if m := p.reserveMin(a.UUID); m < r {
+					fmt.Printf(", runs down to %.0f%%", m)
+				}
+				fmt.Println()
 				listed = true
 			}
 		}
@@ -610,14 +623,35 @@ func cmdReserve(args []string) error {
 	if err != nil {
 		return fmt.Errorf("%q is not a percent", rest[1])
 	}
-	if err := updatePrefs(func(p *prefs) error { return p.setReserve(v, a.UUID, pct) }); err != nil {
+	var saved prefs
+	err = updatePrefs(func(p *prefs) error {
+		if err := p.setReserve(v, a.UUID, pct); err != nil {
+			return err
+		}
+		if floor != "" {
+			m, err := strconv.ParseFloat(strings.TrimSuffix(floor, "%"), 64)
+			if err != nil {
+				return fmt.Errorf("--min %q is not a percent", floor)
+			}
+			if err := p.setReserveMin(a.UUID, m); err != nil {
+				return err
+			}
+		}
+		saved = *p
+		return nil
+	})
+	if err != nil {
 		return err
 	}
 	if pct == 0 {
 		fmt.Printf("%s keeps nothing in reserve\n", a.Email)
 		return nil
 	}
-	fmt.Printf("%s keeps %.0f%% in reserve: the pool stops at %.0f%% of each window\n", a.Email, pct, 100-pct)
+	fmt.Printf("%s keeps %.0f%% in reserve: the pool stops at %.0f%% of each window", a.Email, pct, 100-pct)
+	if m := saved.reserveMin(a.UUID); m < pct {
+		fmt.Printf(" until the window reaches it, then runs it down to %.0f%% by the reset", m)
+	}
+	fmt.Println()
 	return nil
 }
 

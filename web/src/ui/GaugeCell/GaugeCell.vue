@@ -14,7 +14,9 @@ const severity = computed(() => {
   return ''
 })
 const width = computed(() => `${Math.min(Math.max(props.gauge?.percent ?? 0, 0), 100)}%`)
-const stop = computed(() => `${100 - (props.reserve ?? 0)}%`)
+// What the account keeps of this window now: its reserve, less while the reserve runs down.
+const kept = computed(() => props.gauge?.keep ?? props.reserve ?? 0)
+const stop = computed(() => `${100 - kept.value}%`)
 </script>
 
 <template>
@@ -26,7 +28,7 @@ const stop = computed(() => `${100 - (props.reserve ?? 0)}%`)
     </span>
     <span class="gauge__bar" role="presentation">
       <i class="gauge__fill" :style="{ inlineSize: width }"></i>
-      <b v-if="reserve" class="gauge__stop" :style="{ insetInlineStart: stop }" :title="`${percent(reserve)} kept in reserve`"></b>
+      <b v-if="kept > 0" class="gauge__stop" :style="{ insetInlineStart: stop }" :title="`${percent(kept)} kept in reserve`"></b>
     </span>
   </span>
 </template>

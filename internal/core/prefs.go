@@ -46,7 +46,10 @@ type prefs struct {
 	// phone, coworkers): it never takes the account past 100 minus that. Their usage counts as used,
 	// so the pool's share shrinks when they draw on it and grows when they do not.
 	Reserve map[string]float64 `json:"reserve,omitempty"`
-	Web     webPrefs           `json:"web"` // the dashboard's column and chart selection
+	// ReserveMin is, by vault key, what an account's reserve runs down to by a window's reset once
+	// that window's usage has reached the reserve (keep); without an entry the reserve stays whole.
+	ReserveMin map[string]float64 `json:"reserveMin,omitempty"`
+	Web        webPrefs           `json:"web"` // the dashboard's column and chart selection
 }
 
 // maxReserve leaves the pool at least a tenth of every account it lists.
@@ -57,8 +60,24 @@ func (p prefs) reserve(key string) float64 {
 	return min(max(p.Reserve[key], 0), maxReserve)
 }
 
-// setReserve keeps pct of the account under key back from the pool; 0 removes the entry. Entries of
-// accounts that are not in the vault go.
+// reserveMin is what the account's reserve runs down to, never above the reserve: the reserve itself
+// (no rundown) when none is set.
+func (p prefs) reserveMin(key string) float64 {
+	r := p.reserve(key)
+	if floor, ok := p.ReserveMin[key]; ok {
+		return min(max(floor, 0), r)
+	}
+	return r
+}
+
+// keepOf is what the account under key keeps back of its windows: its reserve, run down from the
+// moments st noted its running windows reached it.
+func (p prefs) keepOf(st *fleetState, key string, u *Usage) keep {
+	return keep{reserve: p.reserve(key), floor: p.reserveMin(key), entered: st.enteredReserve(key, u)}
+}
+
+// setReserve keeps pct of the account under key back from the pool; 0 removes the entry, and its
+// minimum with it. Entries of accounts that are not in the vault go.
 func (p *prefs) setReserve(v Vault, key string, pct float64) error {
 	if !(pct >= 0 && pct <= maxReserve) {
 		return fmt.Errorf("a reserve is 0 to %d percent, not %g", maxReserve, pct)
@@ -73,7 +92,34 @@ func (p *prefs) setReserve(v Vault, key string, pct float64) error {
 		next[key] = pct
 	}
 	p.Reserve = next
+	p.pruneReserveMin()
 	return nil
+}
+
+// setReserveMin lets the account's reserve run down to floor once a window's usage has reached it;
+// a floor at or over the reserve keeps the reserve whole and removes the entry.
+func (p *prefs) setReserveMin(key string, floor float64) error {
+	if !(floor >= 0 && floor <= maxReserve) {
+		return fmt.Errorf("a reserve's minimum is 0 to %d percent, not %g", maxReserve, floor)
+	}
+	if p.ReserveMin == nil {
+		p.ReserveMin = map[string]float64{}
+	}
+	p.ReserveMin[key] = floor
+	p.pruneReserveMin()
+	return nil
+}
+
+// pruneReserveMin drops the minimums of accounts without a reserve and the ones that keep it whole.
+func (p *prefs) pruneReserveMin() {
+	for k, floor := range p.ReserveMin {
+		if floor >= p.reserve(k) {
+			delete(p.ReserveMin, k)
+		}
+	}
+	if len(p.ReserveMin) == 0 {
+		p.ReserveMin = nil
+	}
 }
 
 // setReserves replaces every reserve with in, each checked as setReserve checks it.
@@ -119,6 +165,7 @@ func loadPrefs() prefs {
 	p.CodexOrder = stored.CodexOrder
 	p.Projects = stored.Projects
 	p.Reserve = stored.Reserve
+	p.ReserveMin = stored.ReserveMin
 	p.Web = stored.Web
 	return p
 }
@@ -214,6 +261,10 @@ func migrateAccountKey(old, next string) {
 			p.Reserve[next] = r
 			delete(p.Reserve, old)
 		}
+		if floor, ok := p.ReserveMin[old]; ok {
+			p.ReserveMin[next] = floor
+			delete(p.ReserveMin, old)
+		}
 		return nil
 	})
 	_, _ = updateFleet(func(st *fleetState) {
@@ -224,6 +275,10 @@ func migrateAccountKey(old, next string) {
 		if b, ok := st.Bench[old]; ok {
 			st.Bench[next] = b
 			delete(st.Bench, old)
+		}
+		if e, ok := st.InReserve[old]; ok {
+			st.InReserve[next] = e
+			delete(st.InReserve, old)
 		}
 		for i := range st.Turns {
 			if st.Turns[i].Account == old {

@@ -75,10 +75,14 @@ type chart struct {
 	Lines      []string // polylines, one per stretch without a gap
 	EndX, EndY float64
 	Ticks      []tick
-	// Reserve is the percent the account keeps back: the band above the line at KeepY is shaded and
-	// labelled "keep N%" at KeepLabelY; 0 draws neither.
-	Reserve           float64
-	KeepY, KeepLabelY float64
+	// Reserve is the percent the account keeps back at the last poll: the band above its line
+	// (KeepLine, from the left edge, where it is KeepY, to the right) is shaded (KeptArea) and
+	// labelled "keep N%" at KeepLabelY; no line draws neither. The line slopes while the reserve runs
+	// down (keep), to RunsDownTo at the reset.
+	Reserve, RunsDownTo float64
+	RunsDown            bool
+	KeepY, KeepLabelY   float64
+	KeepLine, KeptArea  string
 	// Stop is where the pool stops when its ceiling, not the reserve, sets the budget (the Codex
 	// pool's 90): a plain line at StopY, labelled at StopLabelY; 0 draws none.
 	Stop              float64
@@ -127,7 +131,7 @@ func (c chart) lines() []float64 {
 			out = append(out, yOf(pct))
 		}
 	}
-	if c.Reserve > 0 {
+	if c.KeepLine != "" {
 		out = append(out, c.KeepY)
 	}
 	if c.Stop > 0 {
@@ -150,9 +154,6 @@ func clearBaseline(from float64, lines []float64) float64 {
 	}
 	return y
 }
-
-// KeptHeight is the height of the band above the reserve's line.
-func (c chart) KeptHeight() float64 { return c.KeepY - plotY0 }
 
 func yOf(pct float64) float64 { return plotY1 - min(max(pct, 0), 100)/100*(plotY1-plotY0) }
 
@@ -440,25 +441,24 @@ func drawCharts(state panelState, series seriesSet, charted map[string]bool, r c
 			last := pts[len(pts)-1]
 			c.EndX, c.EndY = xOf(last.at, since, asOf), yOf(last.pct)
 			// Codex's per-model limits (Extra) never gate, so no pool stops at them.
-			budgetPct := 100.0
+			// Codex's per-model limits (Extra) never gate, so no pool stops at them and nothing is kept.
+			ceiling, k := 100.0, keep{}
 			if g.gating {
-				budgetPct = budget(poolPick(a.Kind, server).Ceiling, a.Reserve)
+				ceiling, k = poolPick(a.Kind, server).Ceiling, a.keep()
 			}
-			if g.gating && a.Reserve > 0 {
-				c.Reserve, c.KeepY = a.Reserve, yOf(100-a.Reserve)
-				// The label sits in the kept band's top-left corner, clear of the line, or under the
-				// line when the band is too thin for a line of text with room around it.
-				c.KeepLabelY = plotY0 + 12
-				if c.KeepY-plotY0 < 16 {
-					c.KeepLabelY = c.KeepY + 13
-				}
+			budgetPct, budgetEnd := budget(ceiling, k.of(&g.Gauge, asOf)), budget(ceiling, k.of(&g.Gauge, asOf))
+			if g.ResetsAt != nil && g.ResetsAt.After(asOf) {
+				budgetEnd = budget(ceiling, k.of(&g.Gauge, g.ResetsAt.Add(-time.Nanosecond)))
+			}
+			if k.reserve > 0 {
+				drawKeep(&c, k, &g.Gauge, since, asOf)
 			}
 			// The ceiling, not the reserve, sets the budget: a plain line where the pool stops.
-			if budgetPct < 100-a.Reserve {
+			if budgetPct < 100-c.Reserve {
 				c.Stop, c.StopY = budgetPct, yOf(budgetPct)
 				c.StopLabelY = clearBaseline(c.StopY-4, c.lines())
 			}
-			if c.Schedule = schedule(g.Gauge, g.length, budgetPct, since, asOf); c.Schedule != nil {
+			if c.Schedule = schedule(g.Gauge, g.length, budgetEnd, since, asOf); c.Schedule != nil {
 				c.Pace = paceOf(window{&g.Gauge, g.length}.pace(budgetPct, asOf))
 			}
 			row.Charts = append(row.Charts, c)
@@ -468,6 +468,34 @@ func drawCharts(state panelState, series seriesSet, charted map[string]bool, r c
 		}
 	}
 	return out
+}
+
+// drawKeep draws what k keeps of window g across [since, asOf]: whole up to the moment the window
+// reached the reserve, running down from there.
+func drawKeep(c *chart, k keep, g *Gauge, since, asOf time.Time) {
+	at := []time.Time{since}
+	entered, running := k.entered[g.Label]
+	running = running && k.floor < k.reserve && k.of(g, asOf) < k.reserve
+	if running && entered.After(since) && entered.Before(asOf) {
+		at = append(at, entered)
+	}
+	at = append(at, asOf)
+	points := make([]string, 0, len(at))
+	for _, t := range at {
+		points = append(points, fmt.Sprintf("%.2f,%.2f", xOf(t, since, asOf), yOf(100-k.of(g, t))))
+	}
+	c.KeepLine = strings.Join(points, " ")
+	c.KeptArea = fmt.Sprintf("%s %.2f,%.2f %.2f,%.2f", c.KeepLine, plotX1, plotY0, plotX0, plotY0)
+	c.Reserve, c.KeepY = k.of(g, asOf), yOf(100-k.of(g, since))
+	if running {
+		c.RunsDown, c.RunsDownTo = true, k.floor
+	}
+	// The label sits in the kept band's top-left corner, clear of the line, or under the line when
+	// the band is too thin for a line of text with room around it.
+	c.KeepLabelY = plotY0 + 12
+	if c.KeepY-plotY0 < 16 {
+		c.KeepLabelY = c.KeepY + 13
+	}
 }
 
 // chartTime is the moment the charts are drawn as of: the last poll, so they do not change between

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // One limit window over the range, drawn from the server's geometry (webchart.go, viewBox
-// 0 0 320 106): the grid, the 80 and 95 lines outside the kept band, the reserve's band and line,
+// 0 0 320 106): the grid, the 80 and 95 lines outside the kept band, the reserve's band and line
+// (sloped while the reserve runs down),
 // the pool's stop, the window's schedule, the usage line and its end; the reset under the title.
 import { computed } from 'vue'
 import type { ChartItem } from '@/api/types'
@@ -23,14 +24,14 @@ const severity = computed(() => (props.chart.class !== '' ? `chart--${props.char
       <span v-if="chart.resetsAt" class="chart__resets">resets {{ weekdayTime(chart.resetsAt) }} · {{ until(chart.resetsAt) }}</span>
     </figcaption>
     <svg viewBox="0 0 320 106" role="img" :aria-label="`${chart.title} over the range, now ${percent(chart.percent)}`">
-      <rect v-if="chart.reserve > 0" class="chart__kept" :x="plotX0" y="6" :width="plotX1 - plotX0" :height="chart.keptHeight" />
+      <polygon v-if="chart.keptArea" class="chart__kept" :points="chart.keptArea" />
       <line v-for="value in [0, 50, 100]" :key="value" class="chart__grid" :x1="plotX0" :x2="plotX1" :y1="y(value)" :y2="y(value)" />
       <line v-if="chart.warnY !== undefined" class="chart__warn" :x1="plotX0" :x2="plotX1" :y1="chart.warnY" :y2="chart.warnY" />
       <line v-if="chart.criticalY !== undefined" class="chart__critical" :x1="plotX0" :x2="plotX1" :y1="chart.criticalY" :y2="chart.criticalY" />
       <text x="23" :y="y(100)" dy="4" text-anchor="end">100</text>
       <text x="23" :y="y(50)" dy="4" text-anchor="end">50</text>
       <text x="23" :y="y(0)" text-anchor="end">0</text>
-      <line v-if="chart.reserve > 0" class="chart__budget" :x1="plotX0" :x2="plotX1" :y1="chart.keepY" :y2="chart.keepY" />
+      <polyline v-if="chart.keepLine" class="chart__budget" :points="chart.keepLine" />
       <line v-if="chart.stop > 0" class="chart__budget" :x1="plotX0" :x2="plotX1" :y1="chart.stopY" :y2="chart.stopY" />
       <line v-if="chart.schedule" class="chart__schedule" :x1="chart.schedule.x1" :y1="chart.schedule.y1" :x2="chart.schedule.x2" :y2="chart.schedule.y2" />
       <template v-for="tick in chart.ticks ?? []" :key="tick.x">
@@ -39,7 +40,7 @@ const severity = computed(() => (props.chart.class !== '' ? `chart--${props.char
       </template>
       <polyline v-for="(points, index) in chart.lines ?? []" :key="index" class="chart__line" :points="points" />
       <circle class="chart__end" :cx="chart.endX" :cy="chart.endY" r="3" />
-      <text v-if="chart.reserve > 0" class="chart__keep" x="32" :y="chart.keepLabelY">keep {{ percent(chart.reserve) }}</text>
+      <text v-if="chart.keepLine" class="chart__keep" x="32" :y="chart.keepLabelY">keep {{ percent(chart.reserve) }}<template v-if="chart.runsDown"> → {{ percent(chart.runsDownTo) }}</template></text>
       <text v-if="chart.stop > 0" class="chart__keep" x="309" :y="chart.stopLabelY" text-anchor="end">pool stops at {{ percent(chart.stop) }}</text>
     </svg>
   </figure>
@@ -57,7 +58,7 @@ svg text { fill: var(--ui-muted); }
 .chart__warn { stroke: var(--ui-warning); stroke-dasharray: 2 3; }
 .chart__critical { stroke: var(--ui-danger); stroke-dasharray: 2 3; }
 .chart__kept { fill: var(--ui-sunk); }
-.chart__budget { stroke: var(--ui-ink-2); }
+.chart__budget { fill: none; stroke: var(--ui-ink-2); }
 .chart__schedule { stroke: var(--ui-muted); stroke-dasharray: 4 3; }
 .chart__line { fill: none; stroke: var(--ui-accent); stroke-width: 1.5; }
 .chart--warning .chart__line { stroke: var(--ui-warning); }

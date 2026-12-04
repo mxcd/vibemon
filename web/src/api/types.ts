@@ -20,6 +20,7 @@ export interface AccountItem {
   benchedUntil?: string
   benchReason?: string
   reserve: number
+  reserveMin: number
   rank: number
   usage?: UsageItem
   liveRuns: number
@@ -68,9 +69,12 @@ export interface ChartItem {
   endY: number
   ticks: ChartTickItem[] | null
   reserve: number
+  runsDown: boolean
+  runsDownTo: number
   keepY: number
   keepLabelY: number
-  keptHeight: number
+  keepLine: string
+  keptArea: string
   stop: number
   stopY: number
   stopLabelY: number
@@ -138,6 +142,7 @@ export interface GaugeItem {
   severity: string
   resetsAt?: string
   windowSeconds?: number
+  keep: number
 }
 
 /** github.com/mxcd/vibemon/internal/api.KeyItem */
@@ -216,7 +221,7 @@ export interface PoolChartItem {
   title: string
   available: number
   budget: number
-  budgetY: number
+  budgetLine: string
   nowX: number
   bands: PoolBandItem[] | null
   ticks: ChartTickItem[] | null
@@ -248,6 +253,7 @@ export interface PoolResetItem {
 /** github.com/mxcd/vibemon/internal/api.ReserveRequest */
 export interface ReserveRequest {
   percent: number
+  min?: number
 }
 
 /** github.com/mxcd/vibemon/internal/api.RoleRequest */
