@@ -34,21 +34,6 @@ groups:
         for: 5m
         labels: {harness: codex}
 
-      # Ended runs' tokens stay valid while this grows.
-      - alert: VibemonHoloGrantsStale
-        expr: vibemon_holo_grants_age_seconds > 120
-
-      # A wrong holo.endpointId or keyFile. Before holo's release 2b, usage 404s count here too.
-      - alert: VibemonHoloConfigError
-        expr: increase(vibemon_holo_calls_total{outcome="refused"}[15m]) > 0
-
-      # Totals are waiting and holo answered no usage call for an hour. A refused call counts as an
-      # answer here: before holo's release 2b the usage 404 is refused and acknowledged, and a
-      # configuration error has VibemonHoloConfigError. What is left is holo unreachable.
-      - alert: VibemonUsageUnreported
-        expr: vibemon_usage_unreported_runs > 0 unless on() increase(vibemon_holo_calls_total{call="usage",outcome=~"ok|refused"}[1h]) > 0
-        for: 15m
-
       # A model the price table lacks: its costs are upper bounds. Update pricesFile. Fires for an
       # hour after the tokens last grew, or after the series appeared (the first unpriced answer
       # after a restart).

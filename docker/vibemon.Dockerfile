@@ -32,9 +32,9 @@ FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c
 COPY --from=build /out/vibemon /usr/local/bin/vibemon
 COPY --from=build --chown=65532:65532 /out/data /data
 # The state directory holds the vault (vault.json, 0600), prefs, fleet, runs and history; the
-# Codex homes hold the pooled ChatGPT logins. Both live on the volume. server.json (holo's run token
-# endpoints) is read from /config, a mount; with an IdP it is optional. The loopback dashboard of the
-# desktop is off: a server's dashboard is the Vue app on the public listener.
+# Codex homes hold the pooled ChatGPT logins. Both live on the volume. server.json (the proxy's
+# bounds) is read from /config, a mount, when there is one. The loopback dashboard of the desktop is
+# off: a server's dashboard is the Vue app on the public listener.
 ENV HOME=/data/home VIBEMON_STATE=/data/state VIBEMON_CODEX_HOMES=/data/codex VIBEMON_WEB=off \
     VIBEMON_LISTEN=:6661 VIBEMON_OPS_LISTEN=:6663 VIBEMON_CONFIG=/config/server.json
 VOLUME /data

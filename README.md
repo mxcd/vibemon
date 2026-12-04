@@ -492,30 +492,29 @@ leftover `"preferred"` in `prefs.json` is ignored).
 
 ## Server mode (`vibemon serve`)
 
-`vibemon serve` runs vibemon's accounts as a hosted server. Two kinds of client send through it:
+`vibemon serve` runs vibemon's accounts as a hosted server. People sign in to its dashboard with
+your IdP (OIDC), add their accounts, share them with each other and issue API keys. Two kinds of
+client send through it, both with a credential of a user, on the accounts that user may use:
 
-- **An agent factory** ([govengers/holo](https://github.com/govengers/holo)). Its sessions run in
-  containers that hold no login, only the server's URL and a run token holo issued for that one run.
-- **People.** They sign in to the server's dashboard with your IdP (OIDC), add their accounts, share
-  them with each other and issue API keys. Claude Code and codex send through the server with such a
-  key, on the accounts their user may use.
+- **Claude Code and codex with an API key** of the scope `inference`.
+- **A client that runs units of work** (an agent factory) with a [lease token](#lease-tokens) per
+  unit: it mints the token with a key of the scope `lease`, extends it while the work lives, revokes
+  it at the end and reads its usage. Its sessions hold no login, only the server's URL and the token.
 
 What the server does for both:
 
-- **Admission without a call to holo.** A request goes through with a valid run token
-  (`vmr1.<keyId>.<workerId>.<expiry>.<mac>`, an HMAC with a secret the server shares with holo) or
-  an API key with the `inference` scope (`vmk_...`, read on every request, so a revoked key stops at
-  once). Neither goes upstream.
+- **Admission.** A request goes through with an API key with the `inference` scope (`vmk_...`) or a
+  lease token whose lease runs (`vmt_...`); both are read on every request, so a revoked one stops at
+  once. Neither goes upstream.
 - **One account per run.** Each run keeps one of the server's accounts for its whole life, at most
   `runsPerAccount` live runs per subscription account. A key's run is one Claude Code session, so
-  each session keeps its account. When a usage limit refuses the request, the run moves to the next
-  account before the session sees the limit.
+  each session keeps its account; a lease token is one run. When a usage limit refuses the request,
+  the run moves to the next account before the session sees the limit.
 - **Three kinds of account in one ranking.** Subscription logins, setup-tokens and API keys, ranked,
   rotated and refreshed as described above. The server is the only process that refreshes the logins
   it holds.
 - **Tokens and cost per run.** Counted per run, model and billing, priced from an embedded table
-  (`prices.json`). A holo run's totals are reported to holo every 60 s, and every 10 s the server
-  reads from holo which runs have ended and refuses their tokens. A key's runs are not reported.
+  (`prices.json`). A lease token's usage is kept in the database and read by its label.
 - **Endpoints and ports.** One public listener (`:6661`) carries both harnesses (Claude Code's
   paths at the root, codex's under `/backend-api/codex`), the dashboard and its API. Health and
   metrics are on `:6663`. TLS belongs to the ingress or a reverse proxy in front.
@@ -534,9 +533,10 @@ The menu bar app, a bare `vibemon` on Linux and `vibemon proxy` are not changed 
 > backup holds. Setup-tokens and API keys survive a restore; logins are logged in again. A server
 > that is down for four weeks loses its Claude logins.
 >
-> **Whoever holds a valid run token or inference key spends the accounts it opens.** The server
-> checks the token or key, the path and nothing else about a client. Keep the token secrets, the keys
-> and the volume as you keep the logins.
+> **Whoever holds a live lease token or an inference key spends the accounts it opens.** The server
+> checks the token or key, the path and nothing else about a client. Keep the keys, the tokens and
+> the volume as you keep the logins. A lease key's tokens are bounded by their lease: an hour at most
+> without an extension.
 >
 > **A subscription is yours.** Anthropic's terms allow the real Claude Code on your own
 > subscription and name API keys as the way for work on behalf of others. A factory that works
@@ -549,58 +549,49 @@ The image is `ghcr.io/mxcd/vibemon:<version>` (linux/amd64 and linux/arm64, dist
 no shell), built from `docker/vibemon.Dockerfile` with the dashboard in it; a tag `v*` publishes it
 (`.github/workflows/release.yml`), `just image` builds it locally. [Docker](#docker) and
 [Kubernetes](#kubernetes) below show a deployment. The server is configured by environment, and
-holo's run token endpoints by [`server.json`](#configuration-serverjson):
+the proxy's bounds by [`server.json`](#configuration-serverjson):
 
 | Variable | Default | |
 |---|---|---|
 | `VIBEMON_PUBLIC_URL` | `http://127.0.0.1:6661` | the dashboard's origin as browsers reach it, `https://vibemon.example.com` |
-| `VIBEMON_OIDC_ISSUER`, `VIBEMON_OIDC_CLIENT_ID`, `VIBEMON_OIDC_CLIENT_SECRET` | none | the IdP; without an issuer there is no dashboard and no API, only run tokens |
+| `VIBEMON_OIDC_ISSUER`, `VIBEMON_OIDC_CLIENT_ID`, `VIBEMON_OIDC_CLIENT_SECRET` | none | the IdP, required: keys are made in the dashboard, and keys and lease tokens are the only credentials |
 | `VIBEMON_SESSION_KEY` | none | 32 bytes, `openssl rand -base64 32`; changing it signs everyone out |
 | `VIBEMON_ADMIN_EMAILS` | none | the admins, by the email the IdP verified |
 | `DATABASE_URL` | SQLite at `$VIBEMON_STATE/vibemon.db` | PostgreSQL, `postgres://user:password@host:5432/vibemon` |
 | `VIBEMON_STATE` | `/data/state` in the image | the vault (`vault.json`), prefs, fleet, runs |
 | `VIBEMON_CODEX_HOMES` | `/data/codex` in the image | the pooled ChatGPT logins |
-| `VIBEMON_CONFIG` | `/config/server.json` in the image | `server.json`, holo's run token endpoints; `--config` replaces it |
+| `VIBEMON_CONFIG` | `/config/server.json` in the image | `server.json`, the proxy's bounds (optional); `--config` replaces it |
 | `VIBEMON_LISTEN`, `VIBEMON_OPS_LISTEN` | `:6661`, `:6663` | the public listener (proxy, dashboard, API) and the ops listener (`/healthz`, `/readyz`, `/metrics`, never behind the ingress) |
 | `VIBEMON_INSECURE_COOKIE` | `false` | plain http off loopback, for a local trial only |
 | `VIBEMON_WEB` | `off` in the image | the desktop's loopback dashboard; `127.0.0.1:6660` turns it on for a port forward, any other address than loopback or `off` is refused |
 
 At the IdP, make a confidential client with the redirect URI `<VIBEMON_PUBLIC_URL>/auth/oidc/sso/callback`
 (Keycloak: client authentication on, standard flow, that redirect URI, the web origin). Without an
-issuer the server takes run tokens only, and `server.json` must name at least one endpoint; with one
-the file is optional.
+issuer `serve` refuses to start.
 
 ### Configuration: `server.json`
 
-holo's run token endpoints and the proxy's bounds. Read once at start from `--config`, else
-`VIBEMON_CONFIG` (the image sets `/config/server.json`), else `$VIBEMON_STATE/server.json`; with an
-IdP a missing file means no endpoints and the defaults below. It holds no secret, only paths to them,
-so it can be a ConfigMap. [`deploy/server.example.json`](deploy/server.example.json) is a full
-example. `serve` exits with a message that names the field when anything in it is wrong.
+The proxy's bounds. Read once at start from `--config`, else `VIBEMON_CONFIG` (the image sets
+`/config/server.json`), else `$VIBEMON_STATE/server.json`; a missing file means the defaults below.
+It holds no secret, so it can be a ConfigMap. [`deploy/server.example.json`](deploy/server.example.json)
+is a full example. `serve` exits with a message that names the field when anything in it is wrong,
+and a file that still names `endpoints` or `usageKeepDays` (the HMAC run tokens of v0.5 and their
+reports) is refused with what replaced them.
 
 | Field | Default | Meaning |
 |-------|---------|---------|
 | `listen` | `:6661` | the public listener: both harnesses, the dashboard and its API; `VIBEMON_LISTEN` replaces it (the image sets it) |
 | `ops` | `:6663` | `/healthz`, `/readyz`, `/metrics`; never behind the ingress; `VIBEMON_OPS_LISTEN` replaces it (the image sets it) |
 | `runsPerAccount` | 3 | live runs per subscription account before the next one is used; 0 means no bound; a key account has none |
-| `runInflight` | 16 | requests of one run in flight at once; above it 429 with `Retry-After: 1` |
+| `runInflight` | 16 | requests of one run (a key's session, a lease token) in flight at once; above it 429 with `Retry-After: 1` |
+| `userInflight` | 16 | requests of one user's keys in flight together (not its lease tokens'); above it 429 |
 | `maxInflight` | 64 | requests in flight on the listener; above it 503. Times the largest body (32 MiB) it bounds memory |
 | `drainSeconds` | 100 | how long SIGTERM waits for streams before it closes them |
-| `usageKeepDays` | 30 | how long a run's totals holo never acknowledged are kept and sent again |
+| `bodySeconds` | 60 | how long a request's body may take to arrive after its headers; then 408 |
 | `pricesFile` | empty | replaces the embedded `prices.json` |
-| `endpoints[].keyId` | required | the token secret's key id; two entries share one `holo` block during a rotation |
-| `endpoints[].harness` | required | `claude` or `codex`: which paths its tokens open |
-| `endpoints[].secretFile` | required | the token secret, at least 32 bytes; a file readable by others is refused |
-| `endpoints[].holo` | absent | `url`, `endpointId`, `keyFile`, all three required; without it no grants are read and no usage is pushed |
-| `endpoints[].holo.url` | required | holo's base URL **without a path** (`https://holo.example.org`, not `.../api/v1`): vibemon appends `/api/v1/vibemon-endpoints/{endpointId}/grants` and `/api/v1/vibemon/usage` itself |
-| `endpoints[].holo.keyFile` | required | the API key of the endpoint's machine user in holo; trimmed, never readable by others |
 
-holo's "Add endpoint" dialog prints the entry of `endpoints[]` with the paths left to you.
-
-The proxy's bounds sit in the same file, and their defaults need none: `maxInflight` (64) requests in
-flight on the server, `userInflight` (16) of one user's keys together, `runInflight` (16) of one
-session; a key keeps at most 32 sessions. Above the server's bound a request gets 503, above the
-others 429, and the client retries. A request's body has `bodySeconds` (60) from its headers to
+Their defaults need no file: a key keeps at most 32 sessions, a user at most 256 live lease tokens.
+Above the server's bound a request gets 503, above the others 429, and the client retries. A request's body has `bodySeconds` (60) from its headers to
 arrive, or the request ends with 408; the answer then streams for as long as it takes.
 
 ### Users, accounts and keys
@@ -619,7 +610,39 @@ arrive, or the request ends with 408; the answer then streams for as long as it 
   `VIBEMON_PUBLIC_URL` to the vite origin.
 - API keys (`vmk_...`) act as their user, capped by their scopes: `read` (usage, runs, history,
   accounts), `write` (accounts, reserves, shares; includes read), `inference` (send model requests
-  through the pool). A key never manages keys. Every change is in the audit log.
+  through the pool), `lease` (the [lease tokens](#lease-tokens)' four routes and nothing else). A key
+  never manages keys. Every change is in the audit log.
+
+### Lease tokens
+
+A client that runs units of work (an agent factory) holds an API key of a user with the scope
+`lease` and asks for a token per unit, with a label it chooses (opaque to vibemon, typically its own
+id of the unit). The token is the unit's credential on the proxy (`ANTHROPIC_AUTH_TOKEN`,
+`ANTHROPIC_API_KEY` or codex's `CODEX_API_KEY`); the key itself never sends model requests. All
+routes are under `/api/v1` with `Authorization: Bearer <key>`:
+
+| Route | Answers |
+|-------|---------|
+| `POST /tokens` `{label, leaseSeconds}` | 201 `{id, token, label, leaseUntil}`: the token's text once. `label` 1 to 200 of `A-Za-z0-9._:-`; `leaseSeconds` 60 to 3600, 900 when absent. 409 when the user holds 256 tokens whose lease runs and that are not revoked |
+| `POST /tokens/{id}/extend` `{leaseSeconds}` | 200 `{id, leaseUntil}`: the lease from now, also for a token whose lease ran out (it is revived, outside the bound of 256). 409 for a revoked token, 404 for an unknown one or another user's. The body is required (`{}` takes the default) |
+| `DELETE /tokens/{id}` | 204, also for a token revoked or lapsed before: the proxy refuses it from its next request on; requests in flight end with their client and are counted. 404 for an unknown one or another user's |
+| `GET /usage?label=<label>` | `{label, final, unmetered, entries: [{model, kind, billing, tokens, costMicroUsd, unpriced}]}`: the totals of every token of the user with that label, whatever account answered |
+
+- **A token is its user's, not its key's:** any `lease` key of the user manages it, and revoking the
+  minting key ends no token. A deactivated user's tokens are refused at once.
+- **Its form** is `vmt_`, the id as 32 lowercase hex digits, a dot and 43 base64url characters.
+- **On the proxy** a token is one run (its id is the run's), bound by `runInflight` and `maxInflight`,
+  not by `userInflight`. A revoked or unknown token, or a deactivated user's, gets 401; a token whose
+  lease ran out and that is not revoked gets a retryable 503 (`overloaded_error`, `Retry-After: 30`),
+  so a harness waits while its client revives it.
+- **Usage:** `kind` is `input`, `output`, `cache-read` or `cache-write`; `billing` is `list` (a
+  subscription answered) or `billed` (an API key did); `unpriced` marks a model without a price (its
+  cost is an upper bound). `final` is true while every token of the label is revoked or lapsed and
+  none has a request in flight. `unmetered` counts requests whose usage is not complete (an answer
+  cut before its usage event); the totals are complete only when it is 0. An unknown label answers no
+  entries, `final` true. The usage is written to the database at least every 30 s and read together
+  with what the server holds unwritten, so every request that completed before the read is in it.
+- **Kept** 90 days after the lease ran out (a revocation ends it), then deleted with their usage.
 
 ### Getting accounts in without a desktop
 
@@ -644,8 +667,7 @@ log you out.
 Then `<prefix> vibemon order auto <name of a key>` (the order; an order without a Claude account
 reads as `auto`, and a key the order does not name goes after every subscription account) and
 `<prefix> vibemon list`. A login whose capture could not be filed after its refresh is kept, and
-`<prefix> vibemon capture --pending` files it. `vibemon run-token --key <keyId> --worker <uuid>`
-prints a token for a smoke test.
+`<prefix> vibemon capture --pending` files it.
 
 ### Docker
 
@@ -653,7 +675,7 @@ prints a token for a smoke test.
 docker volume create vibemon-data
 docker run -d --name vibemon --restart unless-stopped \
   -p 127.0.0.1:6661:6661 -p 127.0.0.1:6663:6663 --env-file /etc/vibemon/env \
-  -v vibemon-data:/data -v /etc/vibemon/config:/config:ro -v /etc/vibemon/secrets:/secrets:ro \
+  -v vibemon-data:/data \
   --read-only --cap-drop ALL \
   ghcr.io/mxcd/vibemon:v0.5.0
 docker exec -i vibemon vibemon add-token you@example.com < token.txt
@@ -662,9 +684,8 @@ docker exec vibemon vibemon list
 
 A reverse proxy on the host terminates TLS and forwards to `127.0.0.1:6661`, the host of
 `VIBEMON_PUBLIC_URL`. `/etc/vibemon/env` holds the environment of [Run it](#run-it) as `NAME=value`
-lines, `/etc/vibemon/config` holds `server.json`, and `/etc/vibemon/secrets` the files it names,
-owned by uid 65532 with mode 0400. Without holo, leave out the two mounts; without an IdP, the env
-file. `just image` builds the image locally (Apple's `container` on a Mac, else docker).
+lines. To change a bound of `server.json`, mount a directory holding it at `/config`. `just image`
+builds the image locally (Apple's `container` on a Mac, else docker).
 
 ### Kubernetes
 
@@ -674,10 +695,9 @@ at them at a tag.
 - **Deployment:** one replica, `strategy: Recreate` (the old pod stops before the new one starts:
   one refresher), non-root, a read-only root, no service account token.
 - **Configuration:** the environment from a Secret named `vibemon-env` (the IdP, the session key,
-  the admins, `DATABASE_URL`), `/config` (the ConfigMap with `server.json`) and `/secrets` (a
-  Secret named `vibemon-secrets` with the files `server.json` names). Both Secrets are shaped as
-  `secret.example.yaml` shows and put in place by your own means; they are not in the
-  kustomization. Without holo, drop the ConfigMap, its two mounts and `vibemon-secrets`.
+  the admins, `DATABASE_URL`), shaped as `secret.example.yaml` shows and put in place by your own
+  means; it is not in the kustomization. `server.json` is optional: mount a ConfigMap at `/config`
+  to change a bound.
 - **Mounts:** `/data` (the claim: the vault, the run table and, without `DATABASE_URL`, SQLite).
 - **Claim:** ArgoCD never prunes or deletes it (`Prune=false,Delete=false`), because it holds every
   login.
@@ -698,18 +718,15 @@ Adjust before the first deploy:
 An upgrade is a new image tag. With `Recreate`, the old pod closes its public listener at SIGTERM
 and drains the streams in flight for up to `drainSeconds` (100 s), then the next pod starts (10 to
 20 s). So new requests get no answer for up to about two minutes. Claude Code retries for about
-three; lower `drainSeconds` for a shorter gap at the cost of cutting long streams. A rotation of a token secret takes three steps:
-1. Add the new key id and secret to the Secret and to `server.json`, and let the pod restart.
-2. Activate the new secret in holo.
-3. Remove the old pair once the longest `maxRunSeconds` of the endpoint's roles plus one hour has
-   passed (at most 25 h).
+three; lower `drainSeconds` for a shorter gap at the cost of cutting long streams. A lease token's
+usage not yet written to the database is kept in `runs.json` across the restart.
 
 **Recovery.** There is no shell in the image, so every way in is a verb of the binary on stdin
 (above).
 - **`runs.json` that does not parse** (a crash while it was written): `serve` moves it to
   `runs.json.corrupt-<unix time>`, logs the path and the key accounts whose month's spend restarts
   at 0, counts `vibemon_state_reset_total{file="runs.json"}`, and starts with an empty run table.
-  Before it admits the first request it reads the ended runs from holo, for at most 10 s.
+  The lease usage it held unwritten (at most 30 s of it) is lost.
 - **`vault.json` that does not parse** refuses the start, because it holds every login. The pod
   crash-loops and the message names the file. Mending it needs a shell, so mount the claim
   elsewhere:
@@ -741,7 +758,7 @@ three; lower `drainSeconds` for a shorter gap at the cost of cutting long stream
 | Metric | Type | What it says |
 |--------|------|--------------|
 | `vibemon_build_info{version}` | gauge | the running build |
-| `vibemon_proxy_requests_total{harness,code}`, `vibemon_proxy_refused_total{harness,reason}` | counters | requests, and admission's refusals by reason (`missing`, `mac`, `expired`, `ended`, `path`, `run-busy`, `no-account`, ...) |
+| `vibemon_proxy_requests_total{harness,code}`, `vibemon_proxy_refused_total{harness,reason}` | counters | requests, and admission's refusals by reason (`missing`, `malformed`, `key`, `token`, `lapsed`, `path`, `run-busy`, `no-account`, ...) |
 | `vibemon_proxy_inflight{harness}` | gauge | requests in flight |
 | `vibemon_runs{harness,account}` | gauge | live runs per account |
 | `vibemon_account_usable{harness,account}` | gauge | 1 when the account can take a new run now **for some model** (an account full on one model's window still serves the others) |
@@ -751,10 +768,6 @@ three; lower `drainSeconds` for a shorter gap at the cost of cutting long stream
 | `vibemon_refresh_total{harness,outcome}` | counter | the server's login refreshes |
 | `vibemon_usage_tokens_total`, `vibemon_usage_cost_usd_total` | counters | metered tokens and cost |
 | `vibemon_usage_unpriced_tokens_total{harness}`, `vibemon_usage_unreadable_total{harness}` | counters | tokens of a model without a price (counted at the vendor's highest price), answers the meter could not read |
-| `vibemon_usage_unreported_runs` | gauge | runs whose totals holo has not acknowledged |
-| `vibemon_usage_dropped_runs_total` | counter | run records deleted after `usageKeepDays` without holo's acknowledgement |
-| `vibemon_holo_calls_total{call,outcome}` | counter | grants and usage calls: `ok`, `failed` (holo unreachable), `refused` (401/403/404/400: a configuration error) |
-| `vibemon_holo_grants_age_seconds` | gauge | age of the oldest endpoint's last answered grants read (from the start until the first) |
 | `vibemon_state_reset_total{file}` | counter | state files set aside at start because they did not parse |
 | `vibemon_http_requests_total{route,method,status}`, `vibemon_http_request_duration_seconds{route,method}`, `vibemon_http_requests_in_flight` | counter, histogram, gauge | with an IdP: the dashboard's and the API's requests by route template |
 
@@ -766,21 +779,15 @@ Alert rules: [`deploy/prometheus/rules.yml`](deploy/prometheus/rules.yml), teste
 - **`VibemonNoUsableAccount`:** no account of a harness usable for any model for 5 minutes.
 - **`VibemonNoAccount`:** a harness without accounts at all. There is one rule per harness; delete
   the codex one on a server without a codex endpoint. It fires too while the target is down.
-- **`VibemonHoloGrantsStale`:** the grants age is above 120 s.
-- **`VibemonHoloConfigError`:** `refused` calls (before holo's release 2b the usage 404s count here
-  too).
-- **`VibemonUsageUnreported`:** totals are waiting and holo answered no usage call (`ok` or
-  `refused`) for an hour, for 15 minutes: holo unreachable.
 - **`VibemonUnpricedModel`:** the unpriced tokens grew in the last hour, or their series appeared.
 - **`VibemonStateReset`:** `vibemon_state_reset_total > 0`, until the next restart.
 
 The server's counters start again at every restart, and a counter whose first sample is already
 above 0 shows no `increase()`. The rules on rare counters are written for that.
 
-**Logs** go to stderr. A request gets one line when it is admitted, or refused after its token
-checked out (rows 9 to 14 of plan 8.1: harness, websocket, path, body, run-busy, no-account): method,
-the escaped path cut at 200 bytes, status, worker id, account, and a refusal's reason. An ended
-run's refusal is counted only. A token, an `Authorization` or
+**Logs** go to stderr. A request gets one line when it is admitted, or refused after its key or token
+checked out (websocket, path, body, run-busy, user-busy, key-runs, no-account): method, the escaped
+path cut at 200 bytes, status, run id, account, and a refusal's reason. A token, an `Authorization` or
 `x-api-key` value, a body or a query string never appears in the log. Requests refused before their
 token or key checked out are counted, not logged. With an IdP, every request to the dashboard and the
 API is one wide event, a JSON line.
@@ -968,24 +975,23 @@ ON CONFLICT (account_key, at) DO NOTHING;
 
 ### What has been checked, what is open
 
-Everything below `serve`'s admission ran against local stand-ins and an `httptest` holo at holo's
-exact paths; the dashboard, its API and the keys against an in-test IdP, on SQLite and PostgreSQL.
-The image of the run tokens alone (a root `Dockerfile`, replaced by `docker/vibemon.Dockerfile` when
-the dashboard came in) was built for amd64 and arm64 and run as above, read-only with every
-capability dropped. It answered `/healthz`, refused a request without a token, admitted one from
-`vibemon run-token`, and took a key over `docker exec -i`. An image built from the tree of a954ecb
+Everything below `serve`'s admission ran against local stand-ins; the dashboard, its API, the keys
+and the lease tokens against an in-test IdP, on SQLite and PostgreSQL. An earlier image (the HMAC
+run tokens of v0.5, a root `Dockerfile`) was built for amd64 and arm64 and run as above, read-only
+with every capability dropped: it answered `/healthz`, refused a request without a token, admitted
+one, and took a key over `docker exec -i`. An image built from the tree of a954ecb
 also started on a volume holding a torn `runs.json` and logged the set-aside
 (`TestCorruptRunsAreSetAside` and `TestOpenServeStartsFromItsState` cover it in the tests). None of
 the checks that need a real upstream, a real session, a real IdP or a cluster has run yet:
 
 | Check | Open: what settles it |
 |-------|-----------------------|
-| C1 a setup-token answers a login-free Claude Code | `add-token`, a `run-token`, one `claude -p` against `serve`; if refused, once more with `anthropic-beta: oauth-2025-04-20` appended (one line in `serveproxy.go`) |
+| C1 a setup-token answers a login-free Claude Code | `add-token`, a lease token, one `claude -p` against `serve`; if refused, once more with `anthropic-beta: oauth-2025-04-20` appended (one line in `serveproxy.go`) |
 | C2 a login from `claude auth login` in a throwaway dir is filed and refreshed by the server | the procedure above, then a request after the token's `expiresAt`: `vibemon_refresh_total{outcome="ok"}` grows and the request is answered |
 | C3 chatgpt.com answers a login-free codex through a pooled login, with `response.usage` | `codex add --auth-stdin`, one codex session against `serve`; its run's totals in `runs.json` have no `unpriced` |
 | C4 the move on a real usage limit | the first real limit on the server: `vibemon_account_moves_total{reason="limit"}` grows and no session saw the 429 |
-| C5 extra usage is paid from the plan | an account's usage page before and after holo's first factory run |
-| C6 OpenCode | holo's phase 2; on a subscription expected to fail, on a key one session against `serve` |
+| C5 extra usage is paid from the plan | an account's usage page before and after a factory's first run |
+| C6 OpenCode | on a subscription expected to fail, on a key one session against `serve` |
 | C7 API keys answer both harnesses; whether a codex run may move between accounts | one Anthropic and one OpenAI key: a Claude Code session, a codex session with a compaction and its model list; then one codex run moved by hand login to key and login to login |
 | C8 a long session needs no path beyond the allow list | one real session per harness (tools, subagent, compaction, a wait for a person): `vibemon_proxy_refused_total{reason="path"}` stays 0, or the log names the paths to add |
 | C9 Traefik passes a ten-minute stream and a 30 MiB body; the dashboard through the Ingress | the `deploy/kubernetes` manifests on a cluster |

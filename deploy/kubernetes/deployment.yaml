@@ -2,10 +2,10 @@
 # exactly one refresher (plan 9.3). Never scale it; a second server on the same logins ends them.
 #
 # The configuration (README "Server mode"): the environment from the Secret vibemon-env (the IdP, the
-# session key, the admins, PostgreSQL), and server.json from the ConfigMap at /config (holo's run
-# token endpoints) with their secrets from the Secret vibemon-secrets at /secrets. Without holo, drop
-# the ConfigMap, both of its mounts and vibemon-secrets: with an IdP server.json is optional. Without
-# an IdP, leave the OIDC keys out of vibemon-env: then there is no dashboard and no API.
+# session key, the admins, PostgreSQL). serve needs the IdP: its users' API keys and lease tokens are
+# the only credentials it admits. server.json (the proxy's bounds) is optional; to change a bound,
+# mount one at /config (VIBEMON_CONFIG). A server.json that still names `endpoints` (the HMAC run
+# tokens of v0.5) refuses the start: drop the field, the vibemon-secrets Secret and its mount.
 #
 # Accounts go in through the dashboard or the API, or through the binary on stdin, since there is
 # no shell in the image (plan 13.1):
@@ -19,8 +19,7 @@
 # in the image; VIBEMON_WEB=127.0.0.1:6660 in vibemon-env turns it on for kubectl port-forward.
 #
 # A runs.json that does not parse is set aside by serve itself (runs.json.corrupt-<time>, logged,
-# vibemon_state_reset_total) and the server starts with an empty run table; the ended runs are read
-# from holo before the first request. A vault.json that does not parse refuses the start, since it
+# vibemon_state_reset_total) and the server starts with an empty run table. A vault.json that does not parse refuses the start, since it
 # holds every login: the pod crash-loops and the message names the file. Mending or removing it needs
 # a shell the image does not have: scale to 0, then mount the claim in a throwaway pod:
 #   kubectl -n vibemon scale deploy/vibemon --replicas 0
@@ -59,8 +58,8 @@ spec:
         - name: vibemon
           image: ghcr.io/mxcd/vibemon:v0.5.0
           args: [serve]
-          # The image sets VIBEMON_STATE, VIBEMON_CODEX_HOMES, VIBEMON_CONFIG (/config/server.json),
-          # VIBEMON_LISTEN (:6661) and VIBEMON_OPS_LISTEN (:6663).
+          # The image sets VIBEMON_STATE, VIBEMON_CODEX_HOMES, VIBEMON_CONFIG (/config/server.json,
+          # optional), VIBEMON_LISTEN (:6661) and VIBEMON_OPS_LISTEN (:6663).
           envFrom:
             - secretRef:
                 name: vibemon-env
@@ -87,16 +86,7 @@ spec:
               memory: 1Gi
           volumeMounts:
             - {name: data, mountPath: /data}
-            - {name: config, mountPath: /config, readOnly: true}
-            - {name: secrets, mountPath: /secrets, readOnly: true}
       volumes:
         - name: data
           persistentVolumeClaim:
             claimName: vibemon-data
-        - name: config
-          configMap:
-            name: vibemon-config
-        - name: secrets
-          secret:
-            secretName: vibemon-secrets
-            defaultMode: 0440
