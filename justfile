@@ -212,3 +212,8 @@ no-autostart:
 reset-vault:
     if [ -d "{{state}}" ]; then flock "{{state}}/vault.lock" rm -f "{{state}}/vault.json"; fi
     @echo 'vault cleared: run vibemon capture to re-add accounts'
+
+# PROTOTYPE (branch prototype/global-capacity only): the pool capacity variants on fixture data,
+# http://127.0.0.1:5199/prototype/global-capacity/?variant=A (B, C; arrow keys switch).
+prototype-capacity:
+    cd web && bun install --frozen-lockfile && bunx vite --host 127.0.0.1 --port 5199 --strictPort --open /prototype/global-capacity/
