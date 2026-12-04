@@ -422,13 +422,20 @@ func TestLeaseTokens(t *testing.T) {
 		line := model.LeaseUsageLine{Model: "claude-opus-5-5", Kind: "input", Billing: "list", Tokens: 10, CostMicroUSD: 50}
 		unpriced := line
 		unpriced.Unpriced = true
-		for _, u := range [][]model.LeaseUsage{
-			{{TokenID: one.ID, Lines: []model.LeaseUsageLine{line}, Unmetered: 1}},
-			{{TokenID: one.ID, Lines: []model.LeaseUsageLine{unpriced}}, {TokenID: two.ID, Lines: []model.LeaseUsageLine{line}, Unmetered: 2}},
-		} {
-			if err := leases.AddUsage(ctx, u); err != nil {
+		first := model.LeaseBatch{ID: "b0000000000000000000000000000001", Usage: []model.LeaseUsage{{TokenID: one.ID, Lines: []model.LeaseUsageLine{line}, Unmetered: 1}}}
+		second := model.LeaseBatch{ID: "b0000000000000000000000000000002", Usage: []model.LeaseUsage{
+			{TokenID: one.ID, Lines: []model.LeaseUsageLine{unpriced}}, {TokenID: two.ID, Lines: []model.LeaseUsageLine{line}, Unmetered: 2}}}
+		// The second batch twice: a replay after a crash between the commit and the acknowledgement.
+		for _, batch := range []model.LeaseBatch{first, second, second} {
+			if err := leases.ApplyBatch(ctx, batch, at); err != nil {
 				t.Fatal(err)
 			}
+		}
+		if applied, err := leases.BatchApplied(ctx, second.ID); err != nil || !applied {
+			t.Fatalf("BatchApplied = %v, %v", applied, err)
+		}
+		if applied, _ := leases.BatchApplied(ctx, "b0000000000000000000000000000003"); applied {
+			t.Fatal("an unknown batch is applied")
 		}
 		tokens, lines, err := leases.OfLabel(ctx, ada.ID, "w-1")
 		if err != nil || len(tokens) != 2 || tokens[0].Unmetered != 1 || tokens[1].Unmetered != 2 {
@@ -437,11 +444,18 @@ func TestLeaseTokens(t *testing.T) {
 		if l := lines[one.ID]; len(l) != 1 || l[0].Tokens != 20 || l[0].CostMicroUSD != 100 || !l[0].Unpriced {
 			t.Fatalf("one's usage adds up: %+v", l)
 		}
-		if bad := (model.LeaseUsage{TokenID: one.ID, Lines: []model.LeaseUsageLine{{Model: "m", Kind: "thinking", Billing: "list"}}}); !errors.Is(leases.AddUsage(ctx, []model.LeaseUsage{bad}), model.ErrInvalid) {
+		bad := model.LeaseBatch{ID: "b0000000000000000000000000000004", Usage: []model.LeaseUsage{{TokenID: one.ID, Lines: []model.LeaseUsageLine{{Model: "m", Kind: "thinking", Billing: "list"}}}}}
+		if !errors.Is(leases.ApplyBatch(ctx, bad, at), model.ErrInvalid) {
 			t.Fatal("a kind outside the four must be refused")
+		}
+		if applied, _ := leases.BatchApplied(ctx, bad.ID); applied {
+			t.Fatal("a refused batch is recorded")
 		}
 		if n, err := leases.DeleteBefore(ctx, at.Add(30*time.Second)); err != nil || n != 2 { // two (lapsed) and the w-2 token
 			t.Fatalf("DeleteBefore = %d, %v", n, err)
+		}
+		if applied, _ := leases.BatchApplied(ctx, first.ID); applied {
+			t.Fatal("a batch record older than the cut is deleted")
 		}
 		if _, lines, _ := leases.OfLabel(ctx, ada.ID, "w-1"); len(lines[two.ID]) != 0 || len(lines[one.ID]) != 1 {
 			t.Fatalf("after the deletion: %+v", lines)

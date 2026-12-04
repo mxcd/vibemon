@@ -19,6 +19,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/mxcd/vibemon/internal/model"
 )
 
 // vibemon serve: the hosted service sessions reach with a user's API key or a lease token instead of
@@ -152,17 +154,18 @@ var refusals = map[string]struct {
 	"token":     {http.StatusUnauthorized, "authentication_error", "lease token refused", 0},
 	// A lapsed lease is not a dead login: a harness waits on a 503 where a 401 would make it ask for
 	// one, and the client may revive the token meanwhile (an extension).
-	"lapsed":     {http.StatusServiceUnavailable, "overloaded_error", "the token's lease ran out: its client may extend it", 30},
-	"websocket":  {http.StatusUpgradeRequired, "invalid_request_error", "use HTTP", 0},
-	"path":       {http.StatusNotFound, "not_found_error", "path not served", 0},
-	"body":       {http.StatusRequestEntityTooLarge, "request_too_large", "request body above 32 MiB", 0},
-	"body-late":  {http.StatusRequestTimeout, "invalid_request_error", "request body not received in time", 0},
-	"run-busy":   {http.StatusTooManyRequests, "rate_limit_error", "too many requests of this run at once", 1},
-	"user-busy":  {http.StatusTooManyRequests, "rate_limit_error", "too many requests of this user at once", 1},
-	"key-runs":   {http.StatusTooManyRequests, "rate_limit_error", "too many sessions of this API key", 1},
-	"no-account": {http.StatusServiceUnavailable, "overloaded_error", "no account can answer", 60},
-	"key":        {http.StatusUnauthorized, "authentication_error", "API key refused", 0},
-	"key-scope":  {http.StatusForbidden, "permission_error", "the API key may not send model requests (scope inference)", 0},
+	"lapsed":       {http.StatusServiceUnavailable, "overloaded_error", "the token's lease ran out: its client may extend it", 30},
+	"lease-unread": {http.StatusServiceUnavailable, "overloaded_error", "the lease token could not be checked", 1},
+	"websocket":    {http.StatusUpgradeRequired, "invalid_request_error", "use HTTP", 0},
+	"path":         {http.StatusNotFound, "not_found_error", "path not served", 0},
+	"body":         {http.StatusRequestEntityTooLarge, "request_too_large", "request body above 32 MiB", 0},
+	"body-late":    {http.StatusRequestTimeout, "invalid_request_error", "request body not received in time", 0},
+	"run-busy":     {http.StatusTooManyRequests, "rate_limit_error", "too many requests of this run at once", 1},
+	"user-busy":    {http.StatusTooManyRequests, "rate_limit_error", "too many requests of this user at once", 1},
+	"key-runs":     {http.StatusTooManyRequests, "rate_limit_error", "too many sessions of this API key", 1},
+	"no-account":   {http.StatusServiceUnavailable, "overloaded_error", "no account can answer", 60},
+	"key":          {http.StatusUnauthorized, "authentication_error", "API key refused", 0},
+	"key-scope":    {http.StatusForbidden, "permission_error", "the API key may not send model requests (scope inference)", 0},
 }
 
 type server struct {
@@ -180,12 +183,15 @@ type server struct {
 
 	// mu guards what follows. A leaf: nothing else is taken while it is held, and no file or network
 	// call happens under it.
-	mu          sync.Mutex
-	runs        map[string]*run      // by run id: a lease token's id, or a key's session (keyWorker)
-	dirty       bool                 // runs.json is behind
-	stopped     bool                 // runs.json was written at the exit: TakeLeaseUsage takes nothing more
-	rankings    map[string]rankView  // by harness
-	benchedHere map[string]time.Time // by vault key: benched by this process
+	mu      sync.Mutex
+	runs    map[string]*run // by run id: a lease token's id, or a key's session (keyWorker)
+	dirty   bool            // runs.json is behind
+	stopped bool            // runs.json was written at the exit: TakeLeaseBatch takes nothing more
+	// leaseBatches: lease usage taken for the database, not yet acknowledged (in runs.json).
+	leaseBatches []model.LeaseBatch
+	saveMu       sync.Mutex           // one saveRuns at a time
+	rankings     map[string]rankView  // by harness
+	benchedHere  map[string]time.Time // by vault key: benched by this process
 	// refreshBackoff: accounts whose last refresh failed (not rejected), asked again after it.
 	refreshBackoff backoffs
 	spend          map[string]monthSpend    // by vault key of a key account
@@ -457,7 +463,7 @@ func (s *server) run(ctx, cut context.Context, public, ops net.Listener) error {
 		heldAtExit = append(heldAtExit, unlock)
 	}
 	s.mu.Lock()
-	s.stopped = true // what a take would move into the database now is in the last runs.json already
+	s.stopped = true // the last runs.json holds the pending usage and every unacknowledged batch
 	s.mu.Unlock()
 	if serr := s.saveRuns(); serr != nil {
 		log.Printf("vibemon serve: %s not written: %v", runsPath(), serr)

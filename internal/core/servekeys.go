@@ -110,25 +110,43 @@ func (s *server) serveKey(w http.ResponseWriter, r *http.Request, harness, text 
 	s.serveRun(w, r, harness, tok, func() string { return s.enterAs(tok, userID, keyID) })
 }
 
-// serveLease admits a request that came with a lease token, then sends it on as the token's run. A
-// lapsed lease is a retryable 503, a revoked or unknown token a 401, both before anything goes
-// upstream.
-func (s *server) serveLease(w http.ResponseWriter, r *http.Request, harness, text string) {
-	userID, tokenID, leaseUntil, err := s.keys.ResolveLease(r.Context(), text)
+// leaseRefusal is the refusal of what ResolveLease answered: a lapsed lease is a retryable 503, a
+// revoked or unknown token a 401, a token that could not be read a 503 to send again.
+func leaseRefusal(err error) string {
 	switch {
 	case errors.Is(err, ErrLeaseLapsed):
-		s.refuse(w, r, harness, "lapsed", nil)
-		return
+		return "lapsed"
 	case errors.Is(err, ErrKeyRefused):
-		s.refuse(w, r, harness, "token", nil)
-		return
-	case err != nil:
-		log.Printf("vibemon serve: %s %s: the lease token could not be read: %v", r.Method, logPath(r), err)
-		w.WriteHeader(http.StatusInternalServerError)
+		return "token"
+	}
+	return "lease-unread"
+}
+
+// serveLease admits a request that came with a lease token, then sends it on as the token's run,
+// refusing it before anything goes upstream when the token does not check out. The token is checked
+// again once the request counts as in flight: a usage read takes the tokens from the database first
+// and what is in flight second, so a request admitted before a revocation is either in flight for
+// that read (not final) or sees the revocation here and sends nothing.
+func (s *server) serveLease(w http.ResponseWriter, r *http.Request, harness, text string) {
+	userID, tokenID, leaseUntil, err := s.keys.ResolveLease(r.Context(), text)
+	if err != nil {
+		if refusal := leaseRefusal(err); refusal == "lease-unread" {
+			log.Printf("vibemon serve: %s %s: the lease token could not be read: %v", r.Method, logPath(r), err)
+		}
+		s.refuse(w, r, harness, leaseRefusal(err), nil)
 		return
 	}
 	tok := runToken{Worker: tokenID, Expires: leaseUntil}
-	s.serveRun(w, r, harness, tok, func() string { return s.enterLease(tok, userID) })
+	s.serveRun(w, r, harness, tok, func() string {
+		if refusal := s.enterLease(tok, userID); refusal != "" {
+			return refusal
+		}
+		if _, _, _, err := s.keys.ResolveLease(r.Context(), text); err != nil {
+			s.leave(tok.Worker)
+			return leaseRefusal(err)
+		}
+		return ""
+	})
 }
 
 // serveRun is the admission both credentials share once they checked out: the path, the body's
@@ -233,13 +251,14 @@ func (s *server) enterLease(tok runToken, userID string) string {
 	defer s.mu.Unlock()
 	r := s.runs[tok.Worker]
 	if r == nil {
-		r = &run{UserID: userID, Lease: true, FirstAt: now}
+		r = &run{FirstAt: now}
 		s.runs[tok.Worker] = r
 	}
 	if r.inflight >= s.cfg.RunInflight {
 		return "run-busy"
 	}
 	r.inflight++
+	r.UserID, r.Lease = userID, true // also on a record left without them
 	r.Expires, r.LastAt, s.dirty = tok.Expires.Unix(), now, true
 	defer tellChangeHooks()
 	return ""

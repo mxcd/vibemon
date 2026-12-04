@@ -1,10 +1,13 @@
 package core
 
 import (
+	"bufio"
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -77,11 +80,11 @@ func TestServeRefusesLapsedAndRevokedTokensBeforeUpstream(t *testing.T) {
 	if n := len(stub.requests()); n != 0 || len(s.runs) != 0 {
 		t.Fatalf("%d requests upstream, %d runs", n, len(s.runs))
 	}
-	// A lookup that fails is no refusal of the token: a 500, nothing upstream.
+	// A lookup that fails is no refusal of the token: a 503 to send again, nothing upstream.
 	s.keys.ResolveLease = func(context.Context, string) (string, string, time.Time, error) {
 		return "", "", time.Time{}, io.ErrUnexpectedEOF
 	}
-	if w := call(s, "POST", "/v1/messages", "vmt_one", nil); w.Code != 500 || len(stub.requests()) != 0 {
+	if w := call(s, "POST", "/v1/messages", "vmt_one", nil); w.Code != 503 || w.Header().Get("Retry-After") != "1" || len(stub.requests()) != 0 {
 		t.Fatalf("an unreadable token: %d", w.Code)
 	}
 }
@@ -136,36 +139,158 @@ func TestServeCountsUnmeteredAnswers(t *testing.T) {
 	}
 }
 
-// The usage of lease runs leaves for the database by take, comes back on a failed write, and what
-// the process holds is read beside it with the requests in flight.
-func TestLeaseUsageTakeReturnAndHeld(t *testing.T) {
+// The usage of lease runs leaves for the database as a batch: it is in runs.json before it is
+// answered, answered again until acknowledged, read beside the pending usage until then, and kept by
+// a restart.
+func TestLeaseBatchTakeAckAndHeld(t *testing.T) {
 	s, _ := proxyServe(t, claudeLogins("a@x.io"), prefs{}, map[string]http.HandlerFunc{"tok-a@x.io": sse(anthropicStream)})
 	engine := &Serve{server: s}
 	call(s, "POST", "/v1/messages", "vmt_one", nil)
-	held := engine.HeldLeaseUsage([]string{"one", "unknown"})
-	if len(held) != 1 || len(held["one"].Lines) != 4 || held["one"].InFlight != 0 {
-		t.Fatalf("held %+v", held)
+	held, batches := engine.HeldLeaseUsage([]string{"one", "unknown"})
+	if len(held) != 1 || len(held["one"].Lines) != 4 || held["one"].InFlight != 0 || len(batches) != 0 {
+		t.Fatalf("held %+v %+v", held, batches)
 	}
-	taken := engine.TakeLeaseUsage()
-	if len(taken) != 1 || taken[0].TokenID != "one" || len(taken[0].Lines) != 4 {
-		t.Fatalf("taken %+v", taken)
+	batch, err := engine.TakeLeaseBatch()
+	if err != nil || len(batch.ID) != 32 || len(batch.Usage) != 1 || batch.Usage[0].TokenID != "one" || len(batch.Usage[0].Lines) != 4 {
+		t.Fatalf("taken %+v %v", batch, err)
 	}
-	if again := engine.TakeLeaseUsage(); len(again) != 0 || len(engine.HeldLeaseUsage([]string{"one"})["one"].Lines) != 0 {
-		t.Fatalf("taken twice: %+v", again)
+	if raw, _ := os.ReadFile(runsPath()); !strings.Contains(string(raw), batch.ID) {
+		t.Fatal("a batch is answered before it is in runs.json")
 	}
-	delete(s.runs, "one") // retain let it go meanwhile
-	engine.ReturnLeaseUsage(taken)
-	back := engine.HeldLeaseUsage([]string{"one"})["one"]
-	if len(back.Lines) != 4 {
-		t.Fatalf("returned %+v", back)
+	call(s, "POST", "/v1/messages", "vmt_one", nil) // pending again beside the batch
+	again, _ := engine.TakeLeaseBatch()
+	if again.ID != batch.ID || len(again.Usage[0].Lines) != 4 || again.Usage[0].Lines[2].Tokens != batch.Usage[0].Lines[2].Tokens {
+		t.Fatalf("an unacknowledged batch is answered again, as it was: %+v", again)
 	}
-	for _, l := range back.Lines {
-		if l.Kind == "output" && (l.Tokens != 8 || l.Billing != "list" || l.Model != "claude-haiku-5-5" || l.CostMicroUSD == 0) {
-			t.Errorf("output line %+v", l)
+	held, batches = engine.HeldLeaseUsage([]string{"one"})
+	if len(batches) != 1 || len(held["one"].Lines) != 4 {
+		t.Fatalf("held beside the batch: %+v %+v", held, batches)
+	}
+
+	// A restart keeps the batch under its id; after the acknowledgement the next take is the pending.
+	if err := s.saveRuns(); err != nil {
+		t.Fatal(err)
+	}
+	restarted := newServer(s.cfg)
+	if err := restarted.loadRuns(); err != nil {
+		t.Fatal(err)
+	}
+	if replay, _ := (&Serve{server: restarted}).TakeLeaseBatch(); replay.ID != batch.ID {
+		t.Fatalf("after a restart: %+v", replay)
+	}
+	engine.AckLeaseBatch(batch.ID)
+	next, _ := engine.TakeLeaseBatch()
+	if next.ID == "" || next.ID == batch.ID || next.Usage[0].Lines[3].Tokens != 8 {
+		t.Fatalf("the pending after the acknowledgement: %+v", next)
+	}
+	engine.AckLeaseBatch(next.ID)
+	if empty, err := engine.TakeLeaseBatch(); empty.ID != "" || err != nil {
+		t.Fatalf("nothing to move: %+v %v", empty, err)
+	}
+}
+
+// Review round 1, major 3: a flush whose batch was taken when the drain began loses nothing. The exit
+// writes runs.json with the batch still unacknowledged (whether the database committed it or not),
+// takes nothing after that, and the next start answers the batch again under its id.
+func TestShutdownKeepsATakenBatch(t *testing.T) {
+	s, _ := proxyServe(t, claudeLogins("a@x.io"), prefs{}, map[string]http.HandlerFunc{"tok-a@x.io": sse(anthropicStream)})
+	s.mon = newServerMonitor()
+	engine := &Serve{server: s}
+	call(s, "POST", "/v1/messages", "vmt_one", nil)
+	batch, err := engine.TakeLeaseBatch() // the writer's flush, in its transaction when the signal comes
+	if err != nil || batch.ID == "" {
+		t.Fatal(err)
+	}
+	call(s, "POST", "/v1/messages", "vmt_one", nil) // a request the drain lets finish
+	public, _ := net.Listen("tcp", "127.0.0.1:0")
+	ops, _ := net.Listen("tcp", "127.0.0.1:0")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := s.run(ctx, context.Background(), public, ops); err != nil {
+		t.Fatal(err)
+	}
+	if late, _ := engine.TakeLeaseBatch(); late.ID != "" {
+		t.Fatalf("after the exit nothing is taken: %+v", late)
+	}
+	restarted := newServer(s.cfg)
+	if err := restarted.loadRuns(); err != nil {
+		t.Fatal(err)
+	}
+	replay, _ := (&Serve{server: restarted}).TakeLeaseBatch()
+	if replay.ID != batch.ID || restarted.runs["one"].Pending[0].Tokens["output"] != 8 {
+		t.Fatalf("the next start: batch %+v, run %+v", replay, restarted.runs["one"])
+	}
+}
+
+// Review round 1, major 4: a request checks its token again once it counts as in flight. A token
+// revoked between the first check and the registration is refused there and sends nothing, so a
+// usage read that saw no request in flight after the revocation stays true.
+func TestServeLeaseChecksAgainOnceInFlight(t *testing.T) {
+	s, stub := proxyServe(t, claudeLogins("a@x.io"), prefs{}, nil)
+	resolve := s.keys.ResolveLease
+	var calls int
+	s.keys.ResolveLease = func(ctx context.Context, text string) (string, string, time.Time, error) {
+		calls++
+		if calls == 2 { // revoked after the first check
+			return "", "", time.Time{}, ErrKeyRefused
+		}
+		return resolve(ctx, text)
+	}
+	if w := call(s, "POST", "/v1/messages", "vmt_one", nil); w.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked while admitted: %d %s", w.Code, w.Body)
+	}
+	if n := len(stub.requests()); n != 0 || s.inflightOfRun("one") != 0 {
+		t.Fatalf("%d requests upstream, %d in flight", n, s.inflightOfRun("one"))
+	}
+	calls = 10
+	if w := call(s, "POST", "/v1/messages", "vmt_one", nil); w.Code != 200 || len(stub.requests()) != 1 {
+		t.Fatalf("a live token: %d", w.Code)
+	}
+	if s.runs["one"].UserID != "user-lease" {
+		t.Fatalf("the run's user: %+v", s.runs["one"])
+	}
+}
+
+// A client that goes away before the answer's usage event: the real meter counts the request as
+// unmetered with its first counts, and the request is no longer in flight (review round 1, minor a).
+func TestServeClientGoneBeforeTheUsageEvent(t *testing.T) {
+	start := anthropicStream[:strings.Index(anthropicStream, "event: content_block_delta")]
+	stalled := make(chan struct{})
+	t.Cleanup(func() { close(stalled) })
+	answer := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, start)
+		http.NewResponseController(w).Flush()
+		select { // the rest, with message_delta, never comes before the client is gone
+		case <-stalled:
+		case <-r.Context().Done():
 		}
 	}
-	s.retain()
-	if s.runs["one"] == nil {
-		t.Fatal("retain let unwritten usage go")
+	s, _ := proxyServe(t, claudeLogins("a@x.io"), prefs{}, map[string]http.HandlerFunc{"tok-a@x.io": answer})
+	srv := httptest.NewServer(s)
+	t.Cleanup(srv.Close)
+	ctx, hangUp := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(ctx, "POST", srv.URL+"/v1/messages", strings.NewReader(`{"model":"claude-x"}`))
+	req.Header.Set("Authorization", "Bearer vmt_one")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line, _ := bufio.NewReader(resp.Body).ReadString('\n')
+	if !strings.Contains(line, "message_start") {
+		t.Fatalf("first line %q", line)
+	}
+	hangUp()
+	resp.Body.Close()
+	engine := &Serve{server: s}
+	waitFor(t, func() bool {
+		held, _ := engine.HeldLeaseUsage([]string{"one"})
+		return held["one"].Unmetered == 1 && held["one"].InFlight == 0
+	})
+	held, _ := engine.HeldLeaseUsage([]string{"one"})
+	for _, l := range held["one"].Lines {
+		if l.Kind == "input" && l.Tokens != 3 || l.Kind == "output" && l.Tokens != 0 {
+			t.Errorf("the first counts are kept: %+v", l)
+		}
 	}
 }

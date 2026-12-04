@@ -340,7 +340,7 @@ func newServices(c *configuration, db *database.Database, repositories *reposito
 		UserRepository: repositories.users, UnitOfWork: db})
 	set.audit, failures[3] = service.NewAuditService(&service.AuditServiceOptions{AuditRepository: repositories.audit, UserRepository: repositories.users})
 	set.leases, failures[4] = service.NewLeaseService(&service.LeaseServiceOptions{LeaseRepository: repositories.leases,
-		UserRepository: repositories.users, Meter: options.Leases, UnitOfWork: db})
+		UserRepository: repositories.users, Meter: options.Leases})
 	return &set, errors.Join(failures[:]...)
 }
 

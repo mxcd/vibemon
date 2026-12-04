@@ -32,7 +32,7 @@ type usage struct {
 const (
 	meterLineMax = 1 << 20  // an SSE line of Anthropic's above it is skipped; OpenAI's: meterJSONMax
 	meterJSONMax = 16 << 20 // a JSON answer above it is not read
-	modelNameMax = 200      // holo's VibemonUsageEntry.model: required, max=200
+	modelNameMax = 200      // a model name above it is no usage line
 )
 
 // meter wraps an answer's body. done runs once, with ok false when nothing could be read.

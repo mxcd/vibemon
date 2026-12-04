@@ -41,6 +41,13 @@ type LeaseUsage struct {
 	InFlight  int
 }
 
+// LeaseBatch is usage the proxy moves into the database in one step: its id makes a replay of it
+// (after a crash between the database's commit and the proxy's acknowledgement) add nothing.
+type LeaseBatch struct {
+	ID    string
+	Usage []LeaseUsage
+}
+
 // LabelUsage is the usage of every token of a user with one label.
 type LabelUsage struct {
 	Label     string

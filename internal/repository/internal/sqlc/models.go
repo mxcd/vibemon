@@ -48,6 +48,11 @@ type AuditLog struct {
 	Summary    string
 }
 
+type LeaseBatch struct {
+	ID        string
+	AppliedAt time.Time
+}
+
 type LeaseToken struct {
 	ID         string
 	UserID     string

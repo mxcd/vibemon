@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -16,11 +17,15 @@ import (
 	"github.com/mxcd/vibemon/internal/testdatabase"
 )
 
-// fakeMeter stands in for the usage core's proxy holds of the lease tokens: what a test puts in by
-// token id, taken by a flush.
+// fakeMeter stands in for the usage core's proxy holds of the lease tokens, with core's batch rules:
+// a batch stays until acknowledged and is answered again until then. failAcks drops that many
+// acknowledgements, as a crash between the commit and the acknowledgement would.
 type fakeMeter struct {
-	mutex sync.Mutex
-	held  map[string]model.LeaseUsage
+	mutex    sync.Mutex
+	held     map[string]model.LeaseUsage
+	batches  []model.LeaseBatch
+	next     int
+	failAcks int
 }
 
 func newFakeMeter() *fakeMeter { return &fakeMeter{held: map[string]model.LeaseUsage{}} }
@@ -31,30 +36,39 @@ func (m *fakeMeter) put(u model.LeaseUsage) {
 	m.held[u.TokenID] = u
 }
 
-func (m *fakeMeter) TakeLeaseUsage() []model.LeaseUsage {
+func (m *fakeMeter) TakeLeaseBatch() (model.LeaseBatch, error) {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
-	var taken []model.LeaseUsage
+	if len(m.batches) > 0 {
+		return m.batches[0], nil
+	}
+	var batch model.LeaseBatch
 	for id, u := range m.held {
 		if len(u.Lines) > 0 || u.Unmetered > 0 {
-			taken = append(taken, model.LeaseUsage{TokenID: id, Lines: u.Lines, Unmetered: u.Unmetered})
+			batch.Usage = append(batch.Usage, model.LeaseUsage{TokenID: id, Lines: u.Lines, Unmetered: u.Unmetered})
 			m.held[id] = model.LeaseUsage{TokenID: id, InFlight: u.InFlight}
 		}
 	}
-	return taken
+	if len(batch.Usage) == 0 {
+		return model.LeaseBatch{}, nil
+	}
+	m.next++
+	batch.ID = fmt.Sprintf("%032x", m.next)
+	m.batches = append(m.batches, batch)
+	return batch, nil
 }
 
-func (m *fakeMeter) ReturnLeaseUsage(taken []model.LeaseUsage) {
+func (m *fakeMeter) AckLeaseBatch(id string) {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
-	for _, u := range taken {
-		h := m.held[u.TokenID]
-		h.TokenID, h.Lines, h.Unmetered = u.TokenID, append(h.Lines, u.Lines...), h.Unmetered+u.Unmetered
-		m.held[u.TokenID] = h
+	if m.failAcks > 0 {
+		m.failAcks--
+		return
 	}
+	m.batches = slices.DeleteFunc(m.batches, func(b model.LeaseBatch) bool { return b.ID == id })
 }
 
-func (m *fakeMeter) HeldLeaseUsage(ids []string) map[string]model.LeaseUsage {
+func (m *fakeMeter) HeldLeaseUsage(ids []string) (map[string]model.LeaseUsage, []model.LeaseBatch) {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 	held := map[string]model.LeaseUsage{}
@@ -63,7 +77,7 @@ func (m *fakeMeter) HeldLeaseUsage(ids []string) map[string]model.LeaseUsage {
 			held[id] = u
 		}
 	}
-	return held
+	return held, slices.Clone(m.batches)
 }
 
 // forEachDatabase runs test on SQLite and on PostgreSQL, each on an application of its own.
@@ -394,8 +408,8 @@ func TestLeaseUsageByLabel(t *testing.T) {
 		if err := app.services.leases.Flush(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		if held := app.meter.HeldLeaseUsage([]string{one.ID, two.ID}); len(held[one.ID].Lines) != 0 || held[two.ID].InFlight != 1 {
-			t.Fatalf("a flush takes the usage, not what is in flight: %+v", held)
+		if held, batches := app.meter.HeldLeaseUsage([]string{one.ID, two.ID}); len(held[one.ID].Lines) != 0 || held[two.ID].InFlight != 1 || len(batches) != 0 {
+			t.Fatalf("a flush takes the usage, not what is in flight: %+v %+v", held, batches)
 		}
 		if u := key.usage("worker-1"); u.Final || u.Unmetered != 1 || u.entries() != want {
 			t.Fatalf("after a flush: %+v\n%s", u, u.entries())
@@ -464,6 +478,46 @@ func TestLeaseHousekeeping(t *testing.T) {
 		}
 		if got, _ := key.do(http.MethodDelete, "/api/v1/tokens/"+old.ID, nil); got != http.StatusNotFound {
 			t.Fatalf("a deleted token: %d", got)
+		}
+	})
+}
+
+// Review round 1, major 2: a batch is applied once. A crash after the commit loses the
+// acknowledgement: the batch is read once (the database holds it), and its replay adds nothing. A
+// batch the database refuses stays the proxy's, read from there, and is answered again.
+func TestLeaseBatchesAreAppliedOnce(t *testing.T) {
+	forEachDatabase(t, func(t *testing.T, app *testApplication) {
+		key := app.signIn(t, "bob").withKey("lease")
+		token := key.mint("worker-1", 0)
+		ctx := context.Background()
+		app.meter.put(model.LeaseUsage{TokenID: token.ID, Unmetered: 1, Lines: []model.LeaseUsageLine{modelLine("m", "input", "list", 3, 30, false)}})
+		app.meter.failAcks = 1
+		if err := app.services.leases.Flush(ctx); err != nil {
+			t.Fatal(err)
+		}
+		want := "m/input/list=3:30"
+		if u := key.usage("worker-1"); u.entries() != want || u.Unmetered != 1 {
+			t.Fatalf("committed, not acknowledged: %+v", u)
+		}
+		if err := app.services.leases.Flush(ctx); err != nil { // the replay
+			t.Fatal(err)
+		}
+		if _, batches := app.meter.HeldLeaseUsage(nil); len(batches) != 0 {
+			t.Fatalf("the replay is acknowledged: %+v", batches)
+		}
+		if u := key.usage("worker-1"); u.entries() != want || u.Unmetered != 1 {
+			t.Fatalf("after the replay: %+v", u)
+		}
+
+		app.meter.put(model.LeaseUsage{TokenID: token.ID, Lines: []model.LeaseUsageLine{modelLine("m", "thinking", "list", 5, 5, false)}})
+		if err := app.services.leases.Flush(ctx); err == nil {
+			t.Fatal("a batch the database refuses")
+		}
+		if _, batches := app.meter.HeldLeaseUsage(nil); len(batches) != 1 {
+			t.Fatalf("a refused batch stays the proxy's: %+v", batches)
+		}
+		if u := key.usage("worker-1"); !strings.Contains(u.entries(), "m/thinking/list=5:5") || !strings.Contains(u.entries(), want) {
+			t.Fatalf("a refused batch is read from the proxy: %+v", u.entries())
 		}
 	})
 }

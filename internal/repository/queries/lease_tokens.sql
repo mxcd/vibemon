@@ -43,3 +43,17 @@ DELETE FROM lease_tokens WHERE lease_until < sqlc.arg(before);
 
 -- name: DeleteOrphanLeaseUsage :execrows
 DELETE FROM lease_usage WHERE token_id NOT IN (SELECT id FROM lease_tokens);
+
+-- name: LockLeaseOwner :exec
+-- Locks the user's row until the transaction ends (PostgreSQL; SQLite's write lock serializes
+-- already), so a count and an insert of the user's tokens are one step.
+UPDATE users SET id = id WHERE id = sqlc.arg(id);
+
+-- name: InsertLeaseBatch :execrows
+INSERT INTO lease_batches (id, applied_at) VALUES (sqlc.arg(id), sqlc.arg(applied_at)) ON CONFLICT (id) DO NOTHING;
+
+-- name: CountLeaseBatch :one
+SELECT count(*) FROM lease_batches WHERE id = sqlc.arg(id);
+
+-- name: DeleteLeaseBatchesBefore :execrows
+DELETE FROM lease_batches WHERE applied_at < sqlc.arg(before);

@@ -110,12 +110,24 @@ func (r *LeaseRepository) OfLabel(ctx context.Context, userID, label string) ([]
 	return tokens, lines, nil
 }
 
-// AddUsage adds the proxy's usage to what is written, in one transaction: the lines to their
-// token's, model's, kind's and billing's totals, the unmetered requests to their token's.
-func (r *LeaseRepository) AddUsage(ctx context.Context, usage []model.LeaseUsage) error {
+// LockOwner locks the user's row until the transaction in ctx ends: mints of one user count and
+// insert one at a time.
+func (r *LeaseRepository) LockOwner(ctx context.Context, userID string) error {
+	return mapError(r.queries(ctx).LockLeaseOwner(ctx, userID))
+}
+
+// ApplyBatch adds a batch of the proxy's usage to what is written, in one transaction, once: the
+// batch's id is recorded with it, and a batch whose id is recorded already adds nothing (a replay
+// after a crash between the commit and the proxy's acknowledgement). The lines go to their token's,
+// model's, kind's and billing's totals, the unmetered requests to their token's.
+func (r *LeaseRepository) ApplyBatch(ctx context.Context, batch model.LeaseBatch, at time.Time) error {
 	return r.database.InTransaction(ctx, func(ctx context.Context) error {
 		queries := r.queries(ctx)
-		for _, u := range usage {
+		fresh, err := queries.InsertLeaseBatch(ctx, sqlc.InsertLeaseBatchParams{ID: batch.ID, AppliedAt: utc(at)})
+		if err != nil || fresh == 0 {
+			return mapError(err)
+		}
+		for _, u := range batch.Usage {
 			for _, l := range u.Lines {
 				if err := queries.AddLeaseUsage(ctx, sqlc.AddLeaseUsageParams{TokenID: u.TokenID, Model: l.Model, Kind: l.Kind,
 					Billing: l.Billing, Tokens: l.Tokens, CostMicroUsd: l.CostMicroUSD, Unpriced: l.Unpriced}); err != nil {
@@ -132,8 +144,14 @@ func (r *LeaseRepository) AddUsage(ctx context.Context, usage []model.LeaseUsage
 	})
 }
 
-// DeleteBefore deletes the tokens whose lease ran out before before, with their usage, and answers
-// how many tokens.
+// BatchApplied reports whether the batch with the id is written.
+func (r *LeaseRepository) BatchApplied(ctx context.Context, id string) (bool, error) {
+	n, err := r.queries(ctx).CountLeaseBatch(ctx, id)
+	return n > 0, mapError(err)
+}
+
+// DeleteBefore deletes the tokens whose lease ran out before before, with their usage, and the
+// batch records older than it; it answers how many tokens.
 func (r *LeaseRepository) DeleteBefore(ctx context.Context, before time.Time) (int, error) {
 	var deleted int64
 	err := r.database.InTransaction(ctx, func(ctx context.Context) error {
@@ -142,7 +160,10 @@ func (r *LeaseRepository) DeleteBefore(ctx context.Context, before time.Time) (i
 		if deleted, err = queries.DeleteLeaseTokensBefore(ctx, utc(before)); err != nil {
 			return mapError(err)
 		}
-		_, err = queries.DeleteOrphanLeaseUsage(ctx)
+		if _, err = queries.DeleteOrphanLeaseUsage(ctx); err != nil {
+			return mapError(err)
+		}
+		_, err = queries.DeleteLeaseBatchesBefore(ctx, utc(before))
 		return mapError(err)
 	})
 	if err == nil && deleted > 0 {

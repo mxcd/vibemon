@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"slices"
 	"time"
+
+	"github.com/mxcd/vibemon/internal/model"
 )
 
 // The run table: which account answers each run (a lease token, or a session of an API key), and
@@ -34,8 +36,8 @@ type run struct {
 	Lease     bool         `json:"lease,omitempty"` // a lease token's run: its id is the token's
 	Usage     []usageTotal `json:"usage,omitempty"`
 	Unmetered int64        `json:"unmetered,omitempty"` // answers whose usage is not complete (recordUsage)
-	// A lease run's usage not yet written to the database (TakeLeaseUsage): increments, kept in
-	// runs.json until they are.
+	// A lease run's usage not yet taken into a batch for the database (TakeLeaseBatch): increments,
+	// kept in runs.json until they are.
 	Pending          []usageTotal `json:"pending,omitempty"`
 	PendingUnmetered int64        `json:"pendingUnmetered,omitempty"`
 	inflight         int
@@ -65,6 +67,8 @@ type monthSpend struct {
 type runsFile struct {
 	Runs  map[string]*run       `json:"runs"`
 	Spend map[string]monthSpend `json:"spend,omitempty"` // by vault key of a key account
+	// Batches of lease usage taken for the database and not yet acknowledged (TakeLeaseBatch).
+	Batches []model.LeaseBatch `json:"batches,omitempty"`
 }
 
 func runsPath() string { return filepath.Join(stateDir(), "runs.json") }
@@ -238,13 +242,14 @@ func (s *server) loadRuns() error {
 	for k, sp := range f.Spend {
 		s.spend[k] = sp
 	}
+	s.leaseBatches = f.Batches
 	return nil
 }
 
 // resetRuns sets a runs.json that does not parse aside and starts with an empty table, so a crash
 // that left it torn does not keep serve from starting (and kubectl exec from reaching it). What is
 // lost: assignments (picked again by the same rule), the lease usage not yet written to the database
-// (at most 30 seconds of it) and this month's spend of every key account, whose budget then counts
+// (at most 30 seconds of it, and a batch whose write was not acknowledged) and this month's spend of every key account, whose budget then counts
 // from 0.
 func (s *server) resetRuns(cause error) error {
 	aside := fmt.Sprintf("%s.corrupt-%d", runsPath(), s.now().Unix())
@@ -266,14 +271,18 @@ func (s *server) resetRuns(cause error) error {
 	return nil
 }
 
-// saveRuns writes runs.json when the table changed: copied under the lock, written outside it.
+// saveRuns writes runs.json when the table changed: copied under the lock, written outside it. One
+// save at a time (saveMu), so the file is always the newest copy: TakeLeaseBatch relies on its own
+// save not being overwritten by an older one.
 func (s *server) saveRuns() error {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
 	s.mu.Lock()
 	if !s.dirty {
 		s.mu.Unlock()
 		return nil
 	}
-	f := runsFile{Runs: map[string]*run{}, Spend: maps.Clone(s.spend)}
+	f := runsFile{Runs: map[string]*run{}, Spend: maps.Clone(s.spend), Batches: slices.Clone(s.leaseBatches)}
 	for w, r := range s.runs {
 		c := *r
 		c.Usage, c.Pending = cloneTotals(r.Usage), cloneTotals(r.Pending)

@@ -3,6 +3,8 @@ package core
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -171,46 +173,58 @@ func (s *Serve) Runs() []model.PoolRun {
 	return runs
 }
 
-// TakeLeaseUsage takes the usage every lease run holds that is not yet written to the database (its
-// increments since the last take) and clears it; a write that fails gives it back (ReturnLeaseUsage).
-// What was taken is no longer in HeldLeaseUsage: the caller keeps a usage read out while it writes.
-// Once the exit wrote runs.json it takes nothing: that holds the usage for the next start.
-func (s *Serve) TakeLeaseUsage() []model.LeaseUsage {
+// TakeLeaseBatch answers the lease usage to move into the database as one batch: the oldest batch
+// not yet acknowledged (a write that failed, or one made before a restart), else a new one of every
+// lease run's pending usage, which leaves the runs. A new batch is in runs.json before it is
+// answered, so a crash after the database's commit replays it under its id, which the database
+// skips; an empty batch (no ID) when there is nothing to move, or once the exit wrote runs.json.
+func (s *Serve) TakeLeaseBatch() (model.LeaseBatch, error) {
 	s.server.mu.Lock()
-	defer s.server.mu.Unlock()
-	var taken []model.LeaseUsage
+	if s.server.stopped {
+		s.server.mu.Unlock()
+		return model.LeaseBatch{}, nil
+	}
+	if len(s.server.leaseBatches) > 0 {
+		batch := s.server.leaseBatches[0]
+		s.server.mu.Unlock()
+		return batch, nil
+	}
+	var batch model.LeaseBatch
 	for id, r := range s.server.runs {
-		if s.server.stopped || !r.Lease || len(r.Pending) == 0 && r.PendingUnmetered == 0 {
+		if !r.Lease || len(r.Pending) == 0 && r.PendingUnmetered == 0 {
 			continue
 		}
-		taken = append(taken, model.LeaseUsage{TokenID: id, Lines: usageLines(r.Pending), Unmetered: r.PendingUnmetered})
-		r.Pending, r.PendingUnmetered, s.server.dirty = nil, 0, true
+		batch.Usage = append(batch.Usage, model.LeaseUsage{TokenID: id, Lines: usageLines(r.Pending), Unmetered: r.PendingUnmetered})
+		r.Pending, r.PendingUnmetered = nil, 0
 	}
-	return taken
+	if len(batch.Usage) == 0 {
+		s.server.mu.Unlock()
+		return model.LeaseBatch{}, nil
+	}
+	id := make([]byte, 16)
+	rand.Read(id)
+	batch.ID = hex.EncodeToString(id)
+	s.server.leaseBatches = append(s.server.leaseBatches, batch)
+	s.server.dirty = true
+	s.server.mu.Unlock()
+	if err := s.server.saveRuns(); err != nil {
+		return model.LeaseBatch{}, fmt.Errorf("the batch of lease usage is not in %s yet: %w", runsPath(), err)
+	}
+	return batch, nil
 }
 
-// ReturnLeaseUsage puts back what TakeLeaseUsage took when it could not be written.
-func (s *Serve) ReturnLeaseUsage(taken []model.LeaseUsage) {
-	now := s.server.now()
+// AckLeaseBatch forgets a batch the database committed.
+func (s *Serve) AckLeaseBatch(id string) {
 	s.server.mu.Lock()
 	defer s.server.mu.Unlock()
-	for _, u := range taken {
-		r := s.server.runs[u.TokenID]
-		if r == nil { // retain may have let it go meanwhile: a record that holds only what is unwritten
-			r = &run{Lease: true, Expires: now.Unix(), FirstAt: now, LastAt: now}
-			s.server.runs[u.TokenID] = r
-		}
-		for _, l := range u.Lines {
-			r.Pending = addUsage(r.Pending, l.Model, l.Billing, map[string]int64{l.Kind: l.Tokens}, map[string]int64{l.Kind: l.CostMicroUSD}, l.Unpriced)
-		}
-		r.PendingUnmetered += u.Unmetered
-		s.server.dirty = true
-	}
+	s.server.leaseBatches = slices.DeleteFunc(s.server.leaseBatches, func(b model.LeaseBatch) bool { return b.ID == id })
+	s.server.dirty = true
 }
 
-// HeldLeaseUsage is what the process holds of the lease tokens with the ids: the usage not yet
-// written to the database and the requests in flight. A token the process holds nothing of is absent.
-func (s *Serve) HeldLeaseUsage(ids []string) map[string]model.LeaseUsage {
+// HeldLeaseUsage is what the process holds of the lease tokens with the ids: the pending usage and
+// the requests in flight (a token it holds nothing of is absent), and every batch not yet
+// acknowledged, whole: the caller asks the database which of them it holds already.
+func (s *Serve) HeldLeaseUsage(ids []string) (map[string]model.LeaseUsage, []model.LeaseBatch) {
 	s.server.mu.Lock()
 	defer s.server.mu.Unlock()
 	held := map[string]model.LeaseUsage{}
@@ -219,7 +233,7 @@ func (s *Serve) HeldLeaseUsage(ids []string) map[string]model.LeaseUsage {
 			held[id] = model.LeaseUsage{TokenID: id, Lines: usageLines(r.Pending), Unmetered: r.PendingUnmetered, InFlight: r.inflight}
 		}
 	}
-	return held
+	return held, slices.Clone(s.server.leaseBatches)
 }
 
 // usageLines is totals as one line per model, billing and kind, in a fixed order.

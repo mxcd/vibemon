@@ -57,6 +57,17 @@ func (q *Queries) AddLeaseUsage(ctx context.Context, arg AddLeaseUsageParams) er
 	return err
 }
 
+const countLeaseBatch = `-- name: CountLeaseBatch :one
+SELECT count(*) FROM lease_batches WHERE id = ?1
+`
+
+func (q *Queries) CountLeaseBatch(ctx context.Context, id string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countLeaseBatch, id)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const countLiveLeaseTokensOfUser = `-- name: CountLiveLeaseTokensOfUser :one
 SELECT count(*) FROM lease_tokens
 WHERE user_id = ?1 AND revoked_at IS NULL AND lease_until > ?2
@@ -72,6 +83,18 @@ func (q *Queries) CountLiveLeaseTokensOfUser(ctx context.Context, arg CountLiveL
 	var count int64
 	err := row.Scan(&count)
 	return count, err
+}
+
+const deleteLeaseBatchesBefore = `-- name: DeleteLeaseBatchesBefore :execrows
+DELETE FROM lease_batches WHERE applied_at < ?1
+`
+
+func (q *Queries) DeleteLeaseBatchesBefore(ctx context.Context, before time.Time) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteLeaseBatchesBefore, before)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const deleteLeaseTokensBefore = `-- name: DeleteLeaseTokensBefore :execrows
@@ -135,6 +158,23 @@ func (q *Queries) GetLeaseToken(ctx context.Context, id string) (LeaseToken, err
 		&i.Unmetered,
 	)
 	return i, err
+}
+
+const insertLeaseBatch = `-- name: InsertLeaseBatch :execrows
+INSERT INTO lease_batches (id, applied_at) VALUES (?1, ?2) ON CONFLICT (id) DO NOTHING
+`
+
+type InsertLeaseBatchParams struct {
+	ID        string
+	AppliedAt time.Time
+}
+
+func (q *Queries) InsertLeaseBatch(ctx context.Context, arg InsertLeaseBatchParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, insertLeaseBatch, arg.ID, arg.AppliedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const insertLeaseToken = `-- name: InsertLeaseToken :exec
@@ -244,6 +284,17 @@ func (q *Queries) ListLeaseUsageOfLabel(ctx context.Context, arg ListLeaseUsageO
 		return nil, err
 	}
 	return items, nil
+}
+
+const lockLeaseOwner = `-- name: LockLeaseOwner :exec
+UPDATE users SET id = id WHERE id = ?1
+`
+
+// Locks the user's row until the transaction ends (PostgreSQL; SQLite's write lock serializes
+// already), so a count and an insert of the user's tokens are one step.
+func (q *Queries) LockLeaseOwner(ctx context.Context, id string) error {
+	_, err := q.db.ExecContext(ctx, lockLeaseOwner, id)
+	return err
 }
 
 const revokeLeaseToken = `-- name: RevokeLeaseToken :execrows

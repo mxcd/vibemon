@@ -41,19 +41,24 @@ var labelPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,200}$`)
 var ErrLeaseLapsed = errors.New("the lease token's lease ran out")
 
 // LeaseMeter is what the proxy holds of the lease tokens' usage before it is written: *core.Serve is
-// the one main passes.
+// the one main passes. A batch it answers stays its own until acknowledged, and it answers the same
+// batch again until then (core.Serve.TakeLeaseBatch).
 type LeaseMeter interface {
-	TakeLeaseUsage() []model.LeaseUsage
-	ReturnLeaseUsage(taken []model.LeaseUsage)
-	HeldLeaseUsage(ids []string) map[string]model.LeaseUsage
+	TakeLeaseBatch() (model.LeaseBatch, error)
+	AckLeaseBatch(id string)
+	HeldLeaseUsage(ids []string) (map[string]model.LeaseUsage, []model.LeaseBatch)
 }
+
+// usageReadWait bounds how long a usage read waits for a flush: a read on PostgreSQL holds its
+// transaction's connection meanwhile, and the flush needs one of the same pool, so a read that would
+// wait longer gives its connection back with model.ErrBusy and the client asks again.
+var usageReadWait = 5 * time.Second
 
 // LeaseServiceOptions configures the LeaseService; every field but Clock is required.
 type LeaseServiceOptions struct {
 	LeaseRepository *repository.LeaseRepository
 	UserRepository  *repository.UserRepository
 	Meter           LeaseMeter
-	UnitOfWork      UnitOfWork
 	Clock           Clock
 }
 
@@ -62,23 +67,24 @@ type LeaseServiceOptions struct {
 // belongs to the user of the key that minted it, not to the key: any key of the scope lease of that
 // user manages it, and revoking the minting key ends no token.
 type LeaseService struct {
-	tokens     *repository.LeaseRepository
-	users      *repository.UserRepository
-	meter      LeaseMeter
-	unitOfWork UnitOfWork
-	now        Clock
-	// flushing is held for writing while the meter's usage moves into the database, from the take to
-	// the commit, and for reading by a usage read: a read never sees it in neither place.
+	tokens *repository.LeaseRepository
+	users  *repository.UserRepository
+	meter  LeaseMeter
+	now    Clock
+	// flushing is held for writing by a flush, from the take to the acknowledgement, and for reading
+	// by a usage read: a read sees each batch in exactly one place. A flush takes it before it takes a
+	// connection (a read on SQLite holds none while it waits; one on PostgreSQL waits usageReadWait at
+	// most), so neither waits for the other in a circle.
 	flushing sync.RWMutex
 }
 
 // NewLeaseService builds the service.
 func NewLeaseService(options *LeaseServiceOptions) (*LeaseService, error) {
-	if options == nil || options.LeaseRepository == nil || options.UserRepository == nil || options.Meter == nil || options.UnitOfWork == nil {
-		return nil, errors.New("service: LeaseServiceOptions needs the LeaseRepository, the UserRepository, the Meter and the UnitOfWork")
+	if options == nil || options.LeaseRepository == nil || options.UserRepository == nil || options.Meter == nil {
+		return nil, errors.New("service: LeaseServiceOptions needs the LeaseRepository, the UserRepository and the Meter")
 	}
 	return &LeaseService{tokens: options.LeaseRepository, users: options.UserRepository, meter: options.Meter,
-		unitOfWork: options.UnitOfWork, now: clockOr(options.Clock)}, nil
+		now: clockOr(options.Clock)}, nil
 }
 
 // MintedLeaseToken is a minted token and its text, which exists nowhere else and is answered once.
@@ -113,8 +119,11 @@ func (s *LeaseService) Mint(ctx context.Context, label string, leaseSeconds *int
 	if err != nil {
 		return nil, err
 	}
-	// ponytail: count, then insert: two mints at once on PostgreSQL can pass the bound by one each.
-	// It bounds what a leaked key can hold, not money; a lock on the user's row if it ever matters.
+	// The user's row is locked until the mutation commits: two mints of one user count and insert one
+	// after the other (SQLite's write lock serializes them anyway).
+	if err := s.tokens.LockOwner(ctx, who.UserID); err != nil {
+		return nil, err
+	}
 	live, err := s.tokens.CountLive(ctx, who.UserID, s.now())
 	if err != nil {
 		return nil, err
@@ -203,8 +212,12 @@ func (s *LeaseService) Usage(ctx context.Context, label string) (*model.LabelUsa
 	if !labelPattern.MatchString(label) {
 		return nil, model.Invalid("a label is 1 to 200 characters of A-Z a-z 0-9 . _ : -")
 	}
-	s.flushing.RLock()
+	if !s.readLock() {
+		return nil, model.ErrBusy
+	}
 	defer s.flushing.RUnlock()
+	// The database first, what is in flight second: a request checks its token again once it counts as
+	// in flight (core's serveLease), so final never misses one admitted before a revocation.
 	tokens, written, err := s.tokens.OfLabel(ctx, who.UserID, label)
 	if err != nil {
 		return nil, err
@@ -213,7 +226,7 @@ func (s *LeaseService) Usage(ctx context.Context, label string) (*model.LabelUsa
 	for _, token := range tokens {
 		ids = append(ids, token.ID)
 	}
-	held := s.meter.HeldLeaseUsage(ids)
+	held, batches := s.meter.HeldLeaseUsage(ids)
 	now := s.now()
 	result := &model.LabelUsage{Label: label, Final: true}
 	type line struct{ model, kind, billing string }
@@ -231,12 +244,28 @@ func (s *LeaseService) Usage(ctx context.Context, label string) (*model.LabelUsa
 			total.Unpriced = total.Unpriced || l.Unpriced
 		}
 	}
+	ofLabel := map[string]bool{}
+	for _, id := range ids {
+		ofLabel[id] = true
+	}
+	// A batch not yet acknowledged is the database's already when a crash came between its commit and
+	// the acknowledgement: then it counts from there.
+	for _, batch := range batches {
+		applied, err := s.tokens.BatchApplied(ctx, batch.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, u := range batch.Usage {
+			if !applied && ofLabel[u.TokenID] {
+				add(u.Lines)
+				result.Unmetered += u.Unmetered
+			}
+		}
+	}
 	for _, token := range tokens {
 		add(written[token.ID])
 		add(held[token.ID].Lines)
 		result.Unmetered += token.Unmetered + held[token.ID].Unmetered
-		// ponytail: a request admitted just before a revocation enters its run a moment after it;
-		// a read in that moment says final once. The bound is the admission's few milliseconds.
 		if !token.Over(now) || held[token.ID].InFlight > 0 {
 			result.Final = false
 		}
@@ -250,25 +279,34 @@ func (s *LeaseService) Usage(ctx context.Context, label string) (*model.LabelUsa
 	return result, nil
 }
 
-// Flush writes the usage the proxy holds into the database. The take and the write are one step for
-// a usage read (flushing): the lock is taken once the write's transaction holds its connection and
-// given back after the commit, so a read waiting for it never keeps the write from a connection. A
-// write that fails gives the usage back to the proxy.
+// Flush moves the proxy's lease usage into the database, one batch per call: the batch is applied
+// under its id in one transaction (a batch applied before adds nothing) and acknowledged after the
+// commit. A batch whose write fails stays the proxy's, and the next call answers it again.
 func (s *LeaseService) Flush(ctx context.Context) error {
-	var taken []model.LeaseUsage
-	return s.unitOfWork.InTransaction(ctx, func(ctx context.Context) error {
-		s.flushing.Lock() // given back by the commit or the rollback, whichever ends the transaction
-		s.unitOfWork.AfterCommit(ctx, s.flushing.Unlock)
-		s.unitOfWork.OnRollback(ctx, func() {
-			s.meter.ReturnLeaseUsage(taken)
-			s.flushing.Unlock()
-		})
-		taken = s.meter.TakeLeaseUsage()
-		if len(taken) == 0 {
-			return nil
+	s.flushing.Lock()
+	defer s.flushing.Unlock()
+	batch, err := s.meter.TakeLeaseBatch()
+	if err != nil || batch.ID == "" {
+		return err
+	}
+	if err := s.tokens.ApplyBatch(ctx, batch, s.now()); err != nil {
+		return err
+	}
+	s.meter.AckLeaseBatch(batch.ID)
+	return nil
+}
+
+// readLock takes flushing for a usage read, waiting usageReadWait at most.
+func (s *LeaseService) readLock() bool {
+	for deadline := time.Now().Add(usageReadWait); ; {
+		if s.flushing.TryRLock() {
+			return true
 		}
-		return s.tokens.AddUsage(ctx, taken)
-	})
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond) // ponytail: a poll; a flush holds the lock for one transaction
+	}
 }
 
 // DeleteExpired deletes the tokens whose lease ran out leaseKeep ago, with their usage.
