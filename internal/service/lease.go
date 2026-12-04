@@ -216,6 +216,10 @@ func (s *LeaseService) Usage(ctx context.Context, label string) (*model.LabelUsa
 		return nil, model.ErrBusy
 	}
 	defer s.flushing.RUnlock()
+	// The lapse is judged as of now, before what is in flight is read: a request that enters later
+	// checks its token again at a later time (core's serveLease), so a lease that has run out at now
+	// has run out for it too and it sends nothing.
+	now := s.now()
 	// The database first, what is in flight second: a request checks its token again once it counts as
 	// in flight (core's serveLease), so final never misses one admitted before a revocation.
 	tokens, written, err := s.tokens.OfLabel(ctx, who.UserID, label)
@@ -227,7 +231,6 @@ func (s *LeaseService) Usage(ctx context.Context, label string) (*model.LabelUsa
 		ids = append(ids, token.ID)
 	}
 	held, batches := s.meter.HeldLeaseUsage(ids)
-	now := s.now()
 	result := &model.LabelUsage{Label: label, Final: true}
 	type line struct{ model, kind, billing string }
 	totals := map[line]*model.LeaseUsageLine{}

@@ -2505,7 +2505,7 @@
     },
     "/api/v1/usage": {
       "get": {
-        "description": "The usage of the caller's user's lease tokens with a label, by model, kind and billing; final once they are quiet.",
+        "description": "The usage of the caller's user's lease tokens with a label, by model, kind and billing; final once they are quiet. 409 while a write of usage holds it longer than 5 s: ask again.",
         "operationId": "getUsage",
         "parameters": [
           {

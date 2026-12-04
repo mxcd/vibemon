@@ -175,7 +175,7 @@ func (s *Serve) Runs() []model.PoolRun {
 
 // TakeLeaseBatch answers the lease usage to move into the database as one batch: the oldest batch
 // not yet acknowledged (a write that failed, or one made before a restart), else a new one of every
-// lease run's pending usage, which leaves the runs. A new batch is in runs.json before it is
+// lease run's pending usage, which leaves the runs. A batch, new or old, is in runs.json before it is
 // answered, so a crash after the database's commit replays it under its id, which the database
 // skips; an empty batch (no ID) when there is nothing to move, or once the exit wrote runs.json.
 func (s *Serve) TakeLeaseBatch() (model.LeaseBatch, error) {
@@ -185,8 +185,13 @@ func (s *Serve) TakeLeaseBatch() (model.LeaseBatch, error) {
 		return model.LeaseBatch{}, nil
 	}
 	if len(s.server.leaseBatches) > 0 {
+		// It is in runs.json only if a save since it was made succeeded: saveRuns writes when the
+		// table is behind (a failed save leaves it so) and is a no-op when the last save has it.
 		batch := s.server.leaseBatches[0]
 		s.server.mu.Unlock()
+		if err := s.server.saveRuns(); err != nil {
+			return model.LeaseBatch{}, fmt.Errorf("the batch of lease usage is not in %s yet: %w", runsPath(), err)
+		}
 		return batch, nil
 	}
 	var batch model.LeaseBatch

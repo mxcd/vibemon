@@ -294,3 +294,34 @@ func TestServeClientGoneBeforeTheUsageEvent(t *testing.T) {
 		}
 	}
 }
+
+// Review round 2: a batch is answered only once it is in runs.json, also when it is answered again
+// after a save failed; else a commit and a crash would bring its usage back as pending, applied a
+// second time under a new id.
+func TestLeaseBatchIsAnsweredOnlyOnceSaved(t *testing.T) {
+	s, _ := proxyServe(t, claudeLogins("a@x.io"), prefs{}, map[string]http.HandlerFunc{"tok-a@x.io": sse(anthropicStream)})
+	engine := &Serve{server: s}
+	call(s, "POST", "/v1/messages", "vmt_one", nil)
+	if err := s.saveRuns(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(stateDir(), 0o500); err != nil { // runs.json cannot be replaced
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(stateDir(), 0o700) })
+	for attempt := range 2 {
+		if batch, err := engine.TakeLeaseBatch(); err == nil || batch.ID != "" {
+			t.Fatalf("attempt %d with runs.json unwritable: %+v %v", attempt, batch, err)
+		}
+	}
+	if err := os.Chmod(stateDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := engine.TakeLeaseBatch()
+	if err != nil || batch.ID == "" {
+		t.Fatalf("once runs.json is writable: %+v %v", batch, err)
+	}
+	if raw, _ := os.ReadFile(runsPath()); !strings.Contains(string(raw), batch.ID) {
+		t.Fatal("answered before it was saved")
+	}
+}

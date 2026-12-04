@@ -79,3 +79,63 @@ func TestLeaseMintBoundUnderConcurrentTransactions(t *testing.T) {
 		}
 	})
 }
+
+// steppingMeter holds nothing and moves the clock on while what is in flight is read, as time passes
+// during a read.
+type steppingMeter struct {
+	noMeter
+	clock *time.Time
+	step  time.Duration
+}
+
+func (m steppingMeter) HeldLeaseUsage([]string) (map[string]model.LeaseUsage, []model.LeaseBatch) {
+	*m.clock = m.clock.Add(m.step)
+	return nil, nil
+}
+
+// Review round 2: the lapse is judged as of a time before what is in flight is read. A lease that
+// runs out while the read takes its snapshot of the requests in flight is still live for that read
+// (a request entering meanwhile checks its token before the lease ran out and may run), so the
+// label is not final.
+func TestLeaseUsageJudgesTheLapseBeforeTheInFlight(t *testing.T) {
+	testdatabase.ForEachDialect(t, func(t *testing.T, db *database.Database) {
+		f := newFixture(t, db)
+		ctx, _ := f.login(t, "bob-sub", "bob@example.com", true)
+		tokens, _ := repository.NewLeaseRepository(&repository.Options{Database: db})
+		minted := time.Now().UTC().Truncate(time.Microsecond)
+		clock := minted
+		leases, err := NewLeaseService(&LeaseServiceOptions{LeaseRepository: tokens, UserRepository: f.userRepo,
+			Meter: steppingMeter{clock: &clock, step: 2 * time.Minute}, Clock: func() time.Time { return clock }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sixty := 60
+		if _, err := leases.Mint(ctx, "w-1", &sixty); err != nil {
+			t.Fatal(err)
+		}
+		clock = minted.Add(59 * time.Second)
+		if u, err := leases.Usage(ctx, "w-1"); err != nil || u.Final {
+			t.Fatalf("a lease that lapses during the read: %+v %v", u, err)
+		}
+		if u, _ := leases.Usage(ctx, "w-1"); !u.Final { // the clock is past the lease now
+			t.Fatalf("a lapsed lease: %+v", u)
+		}
+	})
+}
+
+// A usage read waits for a flush usageReadWait at most, then answers model.ErrBusy.
+func TestLeaseUsageReadWaitIsBounded(t *testing.T) {
+	db := testdatabase.SQLite(t)
+	f := newFixture(t, db)
+	ctx, _ := f.login(t, "bob-sub", "bob@example.com", true)
+	tokens, _ := repository.NewLeaseRepository(&repository.Options{Database: db})
+	leases, _ := NewLeaseService(&LeaseServiceOptions{LeaseRepository: tokens, UserRepository: f.userRepo, Meter: noMeter{}})
+	defer func(wait time.Duration) { usageReadWait = wait }(usageReadWait)
+	usageReadWait = 50 * time.Millisecond
+	leases.flushing.Lock()
+	_, err := leases.Usage(ctx, "w-1")
+	leases.flushing.Unlock()
+	if !errors.Is(err, model.ErrBusy) {
+		t.Fatalf("a read behind a flush: %v", err)
+	}
+}
