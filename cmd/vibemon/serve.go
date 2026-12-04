@@ -36,8 +36,8 @@ import (
 	"github.com/mxcd/vibemon/internal/web"
 )
 
-// configuration is serve's environment (plan, section Configuration); server.json keeps the run
-// token endpoints as before.
+// configuration is serve's environment (plan, section Configuration); server.json keeps the proxy's
+// bounds.
 type configuration struct {
 	DatabaseURL      string
 	PublicURL        string
@@ -82,9 +82,10 @@ func loadConfiguration() (*configuration, error) {
 	return c, nil
 }
 
-// runServe is vibemon serve: configuration, the engine (core: run tokens, accounts, the proxy), and
-// with an IdP the dashboard and its API on the same public listener: database, repositories,
-// services, authentication, the livewire engine and the router, in that order (LAY-002).
+// runServe is vibemon serve: configuration, the engine (core: accounts, the proxy), and the dashboard
+// and its API on the same public listener: database, repositories, services, authentication, the
+// livewire engine and the router, in that order (LAY-002). It needs an IdP: its users' API keys and
+// lease tokens are the only credentials the proxy admits, and keys are made in a browser session.
 func runServe(args []string) error {
 	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
 	configPath := flags.String("config", "", "server configuration (default: VIBEMON_CONFIG, else $VIBEMON_STATE/server.json)")
@@ -99,8 +100,11 @@ func runServe(args []string) error {
 		return err
 	}
 	config.Print()
-	engine, err := core.OpenServe(&core.ServeOptions{ConfigPath: *configPath, WithKeys: configuration.dashboard(),
-		Listen: configuration.Listen, Ops: configuration.OpsListen})
+	if !configuration.dashboard() {
+		return errors.New("vibemon serve needs VIBEMON_OIDC_ISSUER: the proxy admits only its users' API keys and lease tokens, " +
+			"and keys are made in the dashboard (the HMAC run tokens of server.json's endpoints are gone)")
+	}
+	engine, err := core.OpenServe(&core.ServeOptions{ConfigPath: *configPath, Listen: configuration.Listen, Ops: configuration.OpsListen})
 	if err != nil {
 		return err
 	}
@@ -108,34 +112,34 @@ func runServe(args []string) error {
 	defer stop()
 	cut, cutNow := context.WithCancel(context.Background())
 	defer cutNow()
-	if configuration.dashboard() {
-		app, err := newApplication(ctx, &applicationOptions{Configuration: configuration, Pool: engine,
-			SQLitePath: filepath.Join(core.StateDir(), "vibemon.db")})
-		if err != nil {
-			engine.Close()
-			return err
-		}
-		defer app.close()
-		engine.MountApp(app.router)
-		engine.AdmitKeys(keyAdmission(app.services))
-		followAccessChanges(ctx, app, engine.ForgetUsable)
-		engine.AddReadiness(app.database.Ping)
-		// The writer has a context of its own: it ends after the engine stopped polling, and the
-		// database closes only once it stored the last samples (review round 2, H).
-		historyContext, stopHistory := context.WithCancel(context.Background())
-		history := startDatabaseHistory(historyContext, app.database, app.repositories.history)
-		app.beforeClose = func() {
-			stopHistory()
-			history.Wait()
-		}
-		if err := engine.UseHistory(history); err != nil {
-			engine.Close()
-			return err
-		}
-		engine.AddMetrics(func(writer io.Writer) error { return writeMetrics(writer, app.metrics) })
-		pumpPoolChanges(ctx, app.database)
-		log.Printf("vibemon serve: dashboard at %s (database: %s)", configuration.PublicURL, app.database.Dialect())
+	app, err := newApplication(ctx, &applicationOptions{Configuration: configuration, Pool: engine, Leases: engine,
+		SQLitePath: filepath.Join(core.StateDir(), "vibemon.db")})
+	if err != nil {
+		engine.Close()
+		return err
 	}
+	defer app.close()
+	engine.MountApp(app.router)
+	engine.AdmitKeys(keyAdmission(app.services))
+	followAccessChanges(ctx, app, engine.ForgetUsable)
+	engine.AddReadiness(app.database.Ping)
+	// The writers have a context of their own: they end after the engine stopped serving, and the
+	// database closes only once they stored the last samples and usage (review round 2, H).
+	writers, stopWriters := context.WithCancel(context.Background())
+	history := startDatabaseHistory(writers, app.database, app.repositories.history)
+	leases := startLeaseKeeping(writers, app.services.leases)
+	app.beforeClose = func() {
+		stopWriters()
+		history.Wait()
+		<-leases
+	}
+	if err := engine.UseHistory(history); err != nil {
+		engine.Close()
+		return err
+	}
+	engine.AddMetrics(func(writer io.Writer) error { return writeMetrics(writer, app.metrics) })
+	pumpPoolChanges(ctx, app.database)
+	log.Printf("vibemon serve: dashboard at %s (database: %s)", configuration.PublicURL, app.database.Dialect())
 	// The first signal drains, a second cuts the drain short; both end in the same exit order, so a
 	// refresh in flight still stores its token.
 	signals := make(chan os.Signal, 2)
@@ -151,10 +155,12 @@ func runServe(args []string) error {
 }
 
 // applicationOptions is what the dashboard and its API are built from: the configuration, the pool
-// they show (core's engine; a stand-in in tests) and where SQLite lives without DATABASE_URL.
+// they show and the lease usage its proxy holds (core's engine; stand-ins in tests) and where SQLite
+// lives without DATABASE_URL.
 type applicationOptions struct {
 	Configuration *configuration
 	Pool          service.Pool
+	Leases        service.LeaseMeter
 	SQLitePath    string
 	// Events is where the wide events go: stderr, the journal, by default.
 	Events io.Writer
@@ -299,30 +305,33 @@ type repositorySet struct {
 	accounts *repository.AccountRepository
 	audit    *repository.AuditRepository
 	history  *repository.HistoryRepository
+	leases   *repository.LeaseRepository
 }
 
 func newRepositories(db *database.Database) (*repositorySet, error) {
 	options := &repository.Options{Database: db}
 	var set repositorySet
-	var failures [5]error
+	var failures [6]error
 	set.users, failures[0] = repository.NewUserRepository(options)
 	set.keys, failures[1] = repository.NewAPIKeyRepository(options)
 	set.accounts, failures[2] = repository.NewAccountRepository(options)
 	set.audit, failures[3] = repository.NewAuditRepository(options)
 	set.history, failures[4] = repository.NewHistoryRepository(options)
+	set.leases, failures[5] = repository.NewLeaseRepository(options)
 	return &set, errors.Join(failures[:]...)
 }
 
 type serviceSet struct {
-	users *service.UserService
-	keys  *service.APIKeyService
-	pool  *service.PoolService
-	audit *service.AuditService
+	users  *service.UserService
+	keys   *service.APIKeyService
+	pool   *service.PoolService
+	audit  *service.AuditService
+	leases *service.LeaseService
 }
 
 func newServices(c *configuration, db *database.Database, repositories *repositorySet, options *applicationOptions) (*serviceSet, error) {
 	var set serviceSet
-	var failures [4]error
+	var failures [5]error
 	set.users, failures[0] = service.NewUserService(&service.UserServiceOptions{UserRepository: repositories.users,
 		AuditRepository: repositories.audit, UnitOfWork: db, AdminEmails: c.AdminEmails})
 	set.keys, failures[1] = service.NewAPIKeyService(&service.APIKeyServiceOptions{APIKeyRepository: repositories.keys,
@@ -330,12 +339,14 @@ func newServices(c *configuration, db *database.Database, repositories *reposito
 	set.pool, failures[2] = service.NewPoolService(&service.PoolServiceOptions{Pool: options.Pool, AccountRepository: repositories.accounts,
 		UserRepository: repositories.users, UnitOfWork: db})
 	set.audit, failures[3] = service.NewAuditService(&service.AuditServiceOptions{AuditRepository: repositories.audit, UserRepository: repositories.users})
+	set.leases, failures[4] = service.NewLeaseService(&service.LeaseServiceOptions{LeaseRepository: repositories.leases,
+		UserRepository: repositories.users, Meter: options.Leases})
 	return &set, errors.Join(failures[:]...)
 }
 
 func newEngine(db *database.Database, repositories *repositorySet, services *serviceSet, identities *authentication.Authentication, origin string) (*livewire.Engine, error) {
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{UserService: services.users, APIKeyService: services.keys,
-		PoolService: services.pool, AuditService: services.audit,
+		PoolService: services.pool, AuditService: services.audit, LeaseService: services.leases,
 		// a socket frame's mutation gets a place for its audit sentence, as a REST request does
 		StartUnit: func(ctx context.Context, _ livewire.Unit) (context.Context, func()) { return auditnote.With(ctx), nil }})
 	if err != nil {
@@ -349,8 +360,8 @@ func newEngine(db *database.Database, repositories *repositorySet, services *ser
 		Transactor: db, AuditStore: audit, AllowedOrigins: []string{origin}})
 }
 
-// keyAdmission lets users' keys with the inference scope through serve's proxy, on the accounts
-// their users may use (plan D9).
+// keyAdmission lets users' keys with the inference scope and their lease tokens through serve's
+// proxy, on the accounts their users may use (plan D9).
 func keyAdmission(services *serviceSet) *core.KeyAdmission {
 	return &core.KeyAdmission{
 		LooksLikeKey: service.LooksLikeAPIKey,
@@ -364,8 +375,54 @@ func keyAdmission(services *serviceSet) *core.KeyAdmission {
 			}
 			return userID, keyID, err
 		},
+		LooksLikeLease: service.LooksLikeLeaseToken,
+		ResolveLease: func(ctx context.Context, text string) (string, string, time.Time, error) {
+			userID, tokenID, until, err := services.leases.ResolveForProxy(ctx, text)
+			switch {
+			case errors.Is(err, auth.ErrUnauthenticated):
+				return "", "", time.Time{}, core.ErrKeyRefused
+			case errors.Is(err, service.ErrLeaseLapsed):
+				return "", "", time.Time{}, core.ErrLeaseLapsed
+			}
+			return userID, tokenID, until, err
+		},
 		Usable: services.pool.UsableAccounts,
 	}
+}
+
+// The lease usage the proxy holds goes into the database at least this often; tokens and usage past
+// their keep are deleted once an hour.
+const (
+	leaseFlushEvery = 30 * time.Second
+	leaseSweepEvery = time.Hour
+)
+
+// startLeaseKeeping writes the proxy's lease usage every leaseFlushEvery and sweeps the tokens past
+// their keep every leaseSweepEvery until ctx ends; the channel closes when it stopped. What the proxy
+// holds at the end stays in runs.json for the next start (core takes nothing once that is written).
+func startLeaseKeeping(ctx context.Context, leases *service.LeaseService) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		flush, sweep := time.NewTicker(leaseFlushEvery), time.NewTicker(leaseSweepEvery)
+		defer flush.Stop()
+		defer sweep.Stop()
+		for {
+			select {
+			case <-flush.C:
+				if err := leases.Flush(ctx); err != nil {
+					log.Printf("vibemon serve: lease usage not written (kept for the next pass): %v", err)
+				}
+			case <-sweep.C:
+				if _, err := leases.DeleteExpired(ctx); err != nil {
+					log.Printf("vibemon serve: old lease tokens not deleted: %v", err)
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return done
 }
 
 // databaseHistory is core's history store on the database: serve's polls and a history loaded into

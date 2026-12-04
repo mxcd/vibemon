@@ -24,12 +24,15 @@ type usage struct {
 	Model                                                string
 	Input, Output, CacheRead, CacheWrite5m, CacheWrite1h int64
 	CacheWrite30m, CacheWrite12h                         int64
+	// partial: read without its terminal usage event (a stream cut after message_start), so the
+	// counts are its first ones and the answer counts as unmetered too.
+	partial bool
 }
 
 const (
 	meterLineMax = 1 << 20  // an SSE line of Anthropic's above it is skipped; OpenAI's: meterJSONMax
 	meterJSONMax = 16 << 20 // a JSON answer above it is not read
-	modelNameMax = 200      // holo's VibemonUsageEntry.model: required, max=200
+	modelNameMax = 200      // a model name above it is no usage line
 )
 
 // meter wraps an answer's body. done runs once, with ok false when nothing could be read.
@@ -221,13 +224,13 @@ func (m *meter) result() (usage, bool) {
 	if m.start == nil {
 		return usage{}, false
 	}
-	d := m.delta
-	if d == nil {
+	d, partial := m.delta, m.delta == nil
+	if partial {
 		d = &anthropicUsage{} // cut after message_start: its counts, an output of 0
 		zero := int64(0)
 		d.OutputTokens = &zero
 	}
-	u := usage{Model: m.model, Input: either(d.InputTokens, m.start.InputTokens), Output: either(d.OutputTokens, m.start.OutputTokens),
+	u := usage{Model: m.model, partial: partial, Input: either(d.InputTokens, m.start.InputTokens), Output: either(d.OutputTokens, m.start.OutputTokens),
 		CacheRead: either(d.CacheReadInputTokens, m.start.CacheReadInputTokens)}
 	write := either(d.CacheCreationInputTokens, m.start.CacheCreationInputTokens)
 	// The 5 minute and 1 hour split is in message_start only: the 1 hour part of it (at most the

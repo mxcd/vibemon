@@ -73,8 +73,6 @@ func Main() {
 		err = cmdAddKey(os.Args[2:])
 	case "remote":
 		err = cmdRemote(os.Args[2:])
-	case "run-token":
-		err = cmdRunToken(os.Args[2:])
 	case "order":
 		err = cmdOrder(os.Args[2:])
 	case "reserve":
@@ -145,11 +143,9 @@ func usageText() {
                            codex -c openai_base_url=http://127.0.0.1:6662/backend-api/codex
                            runs on the pooled ChatGPT accounts, moving on when a limit hits
   vibemon serve [--config <file>]
-                           the hosted service: sessions reach it with a run token instead of a
-                           login (configuration: --config, else VIBEMON_CONFIG, else
-                           $VIBEMON_STATE/server.json)
-  vibemon run-token --key <keyId> --worker <uuid> [--ttl 1h] [--config <file>]
-                           print a run token made with a configured secret, for checks
+                           the hosted service: sessions reach it with an API key or a lease
+                           token instead of a login (configuration: --config, else
+                           VIBEMON_CONFIG, else $VIBEMON_STATE/server.json)
   vibemon remote status | env
                            a vibemon serve as seen from here (VIBEMON_SERVER, VIBEMON_SERVER_KEY):
                            its accounts you may use, or the exports that send Claude Code and

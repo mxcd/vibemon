@@ -80,7 +80,7 @@ func TestMeterAnthropicJSON(t *testing.T) {
 func TestMeterStreamCutAfterStart(t *testing.T) {
 	cut := anthropicStream[:strings.Index(anthropicStream, "event: content_block_delta")]
 	_, u, ok, _ := meterRead(t, kindClaude, "text/event-stream", cut)
-	if want := (usage{Model: "claude-haiku-5-5", Input: 3, Output: 0, CacheRead: 34856, CacheWrite5m: 500, CacheWrite1h: 1500}); !ok || u != want {
+	if want := (usage{Model: "claude-haiku-5-5", Input: 3, Output: 0, CacheRead: 34856, CacheWrite5m: 500, CacheWrite1h: 1500, partial: true}); !ok || u != want {
 		t.Fatalf("a stream cut after message_start records its counts with an output of 0: %+v %v", u, ok)
 	}
 }

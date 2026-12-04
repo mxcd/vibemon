@@ -3,18 +3,20 @@ package core
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/mxcd/vibemon/internal/model"
 )
@@ -25,11 +27,9 @@ import (
 // returns a credential.
 
 // ServeOptions says where serve's configuration is: --config, else VIBEMON_CONFIG, else
-// $VIBEMON_STATE/server.json. WithKeys (the dashboard's users bring API keys) makes the file and its
-// run token endpoints optional; Listen and Ops, when set, replace the file's listeners.
+// $VIBEMON_STATE/server.json (optional); Listen and Ops, when set, replace the file's listeners.
 type ServeOptions struct {
 	ConfigPath string
-	WithKeys   bool
 	Listen     string
 	Ops        string
 }
@@ -50,7 +50,7 @@ func OpenServe(options *ServeOptions) (*Serve, error) {
 	if options == nil {
 		options = &ServeOptions{}
 	}
-	cfg, err := loadServerConfigFor(serverConfigPath(options.ConfigPath), options.WithKeys)
+	cfg, err := loadServerConfig(serverConfigPath(options.ConfigPath))
 	if err != nil {
 		return nil, err
 	}
@@ -98,19 +98,16 @@ func (s *Serve) AddReadiness(check func(context.Context) error) { s.server.ready
 // AddMetrics appends more metrics to the ops listener's /metrics, after serve's own.
 func (s *Serve) AddMetrics(write func(io.Writer) error) { s.server.moreMetrics = write }
 
-// Run starts the poll and the loopback dashboard (unless VIBEMON_WEB is off), reads every holo
-// endpoint's ended runs once before the public listener admits (firstGrants, at most 10 s), starts
-// holo's exchange, and serves until ctx ends (the first SIGTERM), then drains until the streams
-// finish, drainSeconds pass or cut ends (a second signal), as cmdServe did.
+// Run starts the poll and the loopback dashboard (unless VIBEMON_WEB is off) and serves until ctx
+// ends (the first SIGTERM), then drains until the streams finish, drainSeconds pass or cut ends (a
+// second signal), as cmdServe did.
 func (s *Serve) Run(ctx, cut context.Context) error {
 	defer s.release()
 	go s.server.mon.loop()
 	if os.Getenv("VIBEMON_WEB") != "off" {
 		go s.server.mon.serveWeb()
 	}
-	log.Printf("vibemon serve %s: public listener %s, ops %s, %d endpoint(s)", version, s.PublicAddress, s.OpsAddress, len(s.server.cfg.Endpoints))
-	s.server.firstGrants(10 * time.Second) // the public listener queues connections meanwhile, admitting none
-	go s.server.holoLoops(ctx)
+	log.Printf("vibemon serve %s: public listener %s, ops %s", version, s.PublicAddress, s.OpsAddress)
 	err := s.server.run(ctx, cut, s.public, s.ops)
 	log.Printf("vibemon serve: stopped")
 	return err
@@ -164,8 +161,8 @@ func (s *Serve) Runs() []model.PoolRun {
 	defer s.server.mu.Unlock()
 	runs := make([]model.PoolRun, 0, len(s.server.runs))
 	for id, r := range s.server.runs {
-		run := model.PoolRun{ID: id, Account: r.Account, EndpointID: r.EndpointID, UserID: r.UserID, APIKeyID: r.APIKeyID,
-			FirstAt: r.FirstAt, LastAt: r.LastAt, InFlight: r.inflight, Live: s.server.liveLocked(id, r, now)}
+		run := model.PoolRun{ID: id, Account: r.Account, UserID: r.UserID, APIKeyID: r.APIKeyID,
+			FirstAt: r.FirstAt, LastAt: r.LastAt, InFlight: r.inflight, Live: s.server.liveLocked(r, now)}
 		for _, u := range r.Usage {
 			c := u.clone()
 			run.Usage = append(run.Usage, model.RunUsage{Model: c.Model, Billing: c.Billing, Unpriced: c.Unpriced, Tokens: c.Tokens, CostMicroUSD: c.CostMicroUSD})
@@ -174,6 +171,86 @@ func (s *Serve) Runs() []model.PoolRun {
 	}
 	slices.SortFunc(runs, func(a, b model.PoolRun) int { return b.LastAt.Compare(a.LastAt) })
 	return runs
+}
+
+// TakeLeaseBatch answers the lease usage to move into the database as one batch: the oldest batch
+// not yet acknowledged (a write that failed, or one made before a restart), else a new one of every
+// lease run's pending usage, which leaves the runs. A batch, new or old, is in runs.json before it is
+// answered, so a crash after the database's commit replays it under its id, which the database
+// skips; an empty batch (no ID) when there is nothing to move, or once the exit wrote runs.json.
+func (s *Serve) TakeLeaseBatch() (model.LeaseBatch, error) {
+	s.server.mu.Lock()
+	if s.server.stopped {
+		s.server.mu.Unlock()
+		return model.LeaseBatch{}, nil
+	}
+	if len(s.server.leaseBatches) > 0 {
+		// It is in runs.json only if a save since it was made succeeded: saveRuns writes when the
+		// table is behind (a failed save leaves it so) and is a no-op when the last save has it.
+		batch := s.server.leaseBatches[0]
+		s.server.mu.Unlock()
+		if err := s.server.saveRuns(); err != nil {
+			return model.LeaseBatch{}, fmt.Errorf("the batch of lease usage is not in %s yet: %w", runsPath(), err)
+		}
+		return batch, nil
+	}
+	var batch model.LeaseBatch
+	for id, r := range s.server.runs {
+		if !r.Lease || len(r.Pending) == 0 && r.PendingUnmetered == 0 {
+			continue
+		}
+		batch.Usage = append(batch.Usage, model.LeaseUsage{TokenID: id, Lines: usageLines(r.Pending), Unmetered: r.PendingUnmetered})
+		r.Pending, r.PendingUnmetered = nil, 0
+	}
+	if len(batch.Usage) == 0 {
+		s.server.mu.Unlock()
+		return model.LeaseBatch{}, nil
+	}
+	id := make([]byte, 16)
+	rand.Read(id)
+	batch.ID = hex.EncodeToString(id)
+	s.server.leaseBatches = append(s.server.leaseBatches, batch)
+	s.server.dirty = true
+	s.server.mu.Unlock()
+	if err := s.server.saveRuns(); err != nil {
+		return model.LeaseBatch{}, fmt.Errorf("the batch of lease usage is not in %s yet: %w", runsPath(), err)
+	}
+	return batch, nil
+}
+
+// AckLeaseBatch forgets a batch the database committed.
+func (s *Serve) AckLeaseBatch(id string) {
+	s.server.mu.Lock()
+	defer s.server.mu.Unlock()
+	s.server.leaseBatches = slices.DeleteFunc(s.server.leaseBatches, func(b model.LeaseBatch) bool { return b.ID == id })
+	s.server.dirty = true
+}
+
+// HeldLeaseUsage is what the process holds of the lease tokens with the ids: the pending usage and
+// the requests in flight (a token it holds nothing of is absent), and every batch not yet
+// acknowledged, whole: the caller asks the database which of them it holds already.
+func (s *Serve) HeldLeaseUsage(ids []string) (map[string]model.LeaseUsage, []model.LeaseBatch) {
+	s.server.mu.Lock()
+	defer s.server.mu.Unlock()
+	held := map[string]model.LeaseUsage{}
+	for _, id := range ids {
+		if r := s.server.runs[id]; r != nil && r.Lease {
+			held[id] = model.LeaseUsage{TokenID: id, Lines: usageLines(r.Pending), Unmetered: r.PendingUnmetered, InFlight: r.inflight}
+		}
+	}
+	return held, slices.Clone(s.server.leaseBatches)
+}
+
+// usageLines is totals as one line per model, billing and kind, in a fixed order.
+func usageLines(totals []usageTotal) []model.LeaseUsageLine {
+	var lines []model.LeaseUsageLine
+	for _, t := range totals {
+		for _, kind := range slices.Sorted(maps.Keys(t.Tokens)) {
+			lines = append(lines, model.LeaseUsageLine{Model: t.Model, Kind: kind, Billing: t.Billing, Tokens: t.Tokens[kind],
+				CostMicroUSD: t.CostMicroUSD[kind], Unpriced: t.Unpriced})
+		}
+	}
+	return lines
 }
 
 // Refresh polls every account now, in the background.

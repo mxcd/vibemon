@@ -7,7 +7,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"time"
 )
 
 // metrics is the server's registry, written out in the Prometheus text format by hand: counters and
@@ -33,16 +32,12 @@ var metricKinds = map[string][2]string{
 	"vibemon_usage_cost_usd_total":        {"counter", "Cost metered in US dollars at list prices, by harness, account, model and billing."},
 	"vibemon_usage_unpriced_tokens_total": {"counter", "Tokens of models the price table has no price for, by harness."},
 	"vibemon_usage_unreadable_total":      {"counter", "Metered answers whose usage could not be read, by harness."},
-	"vibemon_usage_dropped_runs_total":    {"counter", "Run records deleted with totals holo never acknowledged."},
 	"vibemon_proxy_inflight":              {"gauge", "Requests in flight on the public listener, by harness."},
 	"vibemon_runs":                        {"gauge", "Live runs, by harness and account."},
 	"vibemon_account_usable":              {"gauge", "1 when the account can answer a new run now for some model, by harness and account."},
 	"vibemon_account_needs_login":         {"gauge", "1 when the account's credential must be renewed or replaced, by harness and account."},
 	"vibemon_account_window_percent":      {"gauge", "Utilisation of the account's limit windows, by harness, account and window (session, weekly)."},
-	"vibemon_usage_unreported_runs":       {"gauge", "Runs whose usage totals holo has not acknowledged yet."},
-	"vibemon_holo_grants_age_seconds":     {"gauge", "Seconds since the oldest endpoint's last grants read that answered (since start before the first)."},
 	"vibemon_state_reset_total":           {"counter", "State files that did not parse, set aside at start, by file."},
-	"vibemon_holo_calls_total":            {"counter", "Calls to holo, by call (grants, usage) and outcome (ok, failed, refused)."},
 }
 
 func newMetrics() *metrics {
@@ -158,12 +153,6 @@ func (s *server) collectGauges() {
 	}
 	s.mu.Lock()
 	live := s.liveCountsLocked("", now)
-	unreported := 0
-	for _, r := range s.runs {
-		if r.EndpointID != "" && !r.Refused && r.Seq > r.Acked {
-			unreported++
-		}
-	}
 	type row struct {
 		c      candidate
 		usable bool
@@ -181,14 +170,6 @@ func (s *server) collectGauges() {
 			rows = append(rows, row{c, runnable[a.UUID] && !now.Before(s.benchedHere[a.UUID]) && !s.overBudgetLocked(a, now)})
 		}
 	}
-	age := time.Duration(0)
-	for _, h := range s.cfg.holos {
-		at := s.grantsAt[h.EndpointID]
-		if at.IsZero() {
-			at = s.started
-		}
-		age = max(age, now.Sub(at))
-	}
 	s.mu.Unlock()
 
 	s.metrics.reset(accounts...) // a vault that cannot be read leaves them empty, not stale
@@ -202,10 +183,6 @@ func (s *server) collectGauges() {
 			s.metrics.set("vibemon_account_window_percent", u.Session.Percent, append(l, "window", "session")...)
 			s.metrics.set("vibemon_account_window_percent", u.Weekly.Percent, append(l, "window", "weekly")...)
 		}
-	}
-	s.metrics.set("vibemon_usage_unreported_runs", float64(unreported))
-	if len(s.cfg.holos) > 0 {
-		s.metrics.set("vibemon_holo_grants_age_seconds", age.Seconds())
 	}
 }
 

@@ -179,12 +179,11 @@ splitting it would rewrite the credential rules above). `cmd/vibemon/main.go` is
 | `proxy.go` | the auth proxy on `127.0.0.1:6661`: a request with a Claude Code session id leaves with its session's account (`sessions.go`), any other with the active account's token (read-only, 5 s cache, dropped on a 401); a usage-limit 429 (`anthropic-ratelimit-unified-status: rejected`) benches the account and, when it is the active login, switches to the first usable one in the order (`moveOffLimit`, one switch per burst, never back to an account the same request was refused on, at most as many passes as accounts) and sends the request again, until an account answers; inside the proxy an account is its token, never its uuid; the replay pieces both proxies share. A switch writes the keychain first and `~/.claude.json` second, and the proxy takes no lock, so a read can tear: `activeCreds` re-reads the identity around the token, which only rules out an old token with a new identity; a new token with the old identity passes, and `moveOffLimit` catches it by deciding under vault.lock, by the refused token, which account was refused. That token decision is load-bearing: do not drop it as redundant with the uuid |
 | `sessions.go` | session affinity on the auth proxy: `sessionBook` (session id to account, `sessions.json`, written when an assignment changes and at most every 10 minutes per session otherwise, 30 days without the session forget it, capped at `sessionBookCap`; a session keeps its account for as long as it can run, however long it was silent), `assignSession` (named accounts in list order; among the auto slot's, the fewest sessions seen within `sessionLoadWindow` within `switchMargin` of the first), `parkedCreds` and `refreshForSession` (rule 6, refreshes backed off by `backoffs`), `renewRejected` (a 401 on a parked token gets one refresh, or the same token when none comes of it, and a resend on the same account before the session moves), `activeKey` (a read a switch may have torn is read again), `loginCreds` (the hard reserve: 429 from the proxy), `loginServes` (the login as the place of last resort, recorded like any move), `sessionUnavailableError` (503 instead of an unrecorded change of account when the vault or keychain cannot be read); requests are judged by their model (`requestModel`, `modelFamily`, `poolView.forModel`) |
 | `codexproxy.go` | the Codex auth proxy on `127.0.0.1:6662`: codex's model traffic leaves with a pooled ChatGPT account (exec's Codex order, sticky while requests keep coming; only after `codexIdleRepick` with nothing in flight does the next request pick by pace, so a conversation is never moved for balance), a limit benches and sends the request again on the next account, a reserve is never the last resort, WebSockets get 426 |
-| `serve.go` | `vibemon serve`: `server.json` (`loadServerConfig`, `serverConfigPath`), the admission of a request in the order of plan 8.1, the two listeners, `serve.lock`, the drain on SIGTERM, `loadState` (a vault that does not parse refuses the start) |
-| `runtoken.go` | the run token `vmr1.<keyId>.<workerId>.<expiry>.<mac>`: `signRunToken`, `parseRunToken` (form, key id, MAC, expiry, in that order), `vibemon run-token` |
-| `runs.go` | the run table under `server.mu` (a leaf lock): `pick` (an account per run, `runsPerAccount`, a codex run keeps its sort), the ranking cache, totals and spend, `runs.json` (a torn one is set aside: `resetRuns`) |
+| `serve.go` | `vibemon serve`: `server.json` (`loadServerConfig`, `serverConfigPath`; `removedFields` refuses the run token endpoints of v0.5), the admission of a request (an API key or a lease token, else 401), the two listeners, `serve.lock`, the drain on SIGTERM, `loadState` (a vault that does not parse refuses the start) |
+| `servekeys.go` | the proxy's two credentials, both a user's: `KeyAdmission` (cmd/vibemon wires it to the database), `serveKey` (a key's session is a run; `userInflight`, `keyRunsMaximum`), `serveLease` (a lease token is one run whose id is the token's; only `runInflight`; a lapsed lease 503, a revoked or unknown token 401), `runToken` (the run an admitted request carries in its context), `placeable` |
+| `runs.go` | the run table under `server.mu` (a leaf lock): `pick` (an account per run, `runsPerAccount`, a codex run keeps its sort), the ranking cache, totals and spend, a lease run's usage not yet in the database (`Pending`), the unmetered answers, `retain` (lets the runs that are over go, once a minute), `runs.json` (a torn one is set aside: `resetRuns`) |
 | `serveproxy.go` | the server's `RoundTripper`: the credential per account kind, `freshOAuth`, URL and `Host` per attempt, limit and 401 handling, the answer's header strip, standing from headers |
 | `meter.go` | the usage parsers (Anthropic and OpenAI, stream and JSON), `priceOf`, `costMicroUSD`, the embedded `prices.json` |
-| `holo.go` | the calls to holo: ended runs (`readGrants`, `firstGrants` before the first request), usage (`reportUsage`), retention of run records (`retain`) |
 | `metrics.go` | the hand-written Prometheus registry, its counters, and the gauges set at each scrape (`collectGauges`) |
 | `limits.go` | limit message classifier and reset-time parser |
 | `icon.go` | macOS only: the CRT tray glyph, drawn in code |
@@ -215,12 +214,13 @@ characters, never more, and no token is ever in the state it renders.
 ## Server mode
 
 `vibemon serve` (README "Server mode"; plans `docs/plan/impl/server-mode.md` on branch
-`plan/server-mode` and `docs/plan/impl/server-api-oidc.md`) serves two kinds of client: the
-sessions of holo's factory with run tokens, and the dashboard's users with their API keys. Its rules
-on top of the six above:
+`plan/server-mode`, `docs/plan/impl/server-api-oidc.md` and `docs/plan/impl/lease-tokens.md`)
+serves the dashboard's users' credentials: API keys (`vmk_`) and the lease tokens (`vmt_`) a client
+mints with a key of the scope `lease` per unit of work. It knows nothing of any client beyond a
+token's opaque label and never calls one. Its rules on top of the six above:
 
-- **The client's credential never goes upstream.** `Authorization` and `x-api-key` (a run token or
-  a `vmk_` key) are removed and the account's credential set per attempt; with no account nothing is
+- **The client's credential never goes upstream.** `Authorization` and `x-api-key` (a `vmk_` key or
+  a `vmt_` token) are removed and the account's credential set per attempt; with no account nothing is
   sent. Nothing of a request refused before its token or key checked out is logged.
 - **One server per state directory** (`serve.lock`), one replica, `Recreate`: each login has
   exactly one refresher. The server never calls `switchTo`, `takeOver`, `moveOffLimit`,
@@ -230,13 +230,17 @@ on top of the six above:
   `.vibemon-refresh.lock` alone or under `vault.lock`, never with `vault.lock` taken after it.
   `server.mu` is a leaf but for `metrics.mu`, itself a leaf, taken under it to count: nothing
   else is taken while it is held, and no file or network call happens under it.
-- **holo's contract** (plan section 6, holo's phase 2 C7.6 and C8): grants at
-  `GET /api/v1/vibemon-endpoints/{endpointId}/grants`, usage at `POST /api/v1/vibemon/usage`, both
-  with the endpoint's key; `holo.url` carries no path. Totals, never increments. A key's runs are
-  never reported to holo.
+- **Lease usage moves once:** the proxy adds a lease run's usage to `Pending` (kept in `runs.json`);
+  `LeaseService.Flush` (every 30 s) takes a batch (`TakeLeaseBatch`: in `runs.json` before it is
+  answered, answered again until `AckLeaseBatch`), applies it under its id in `lease_batches` (an id
+  seen before adds nothing) and acknowledges it after the commit. A usage read shares a lock with the
+  flush, which the flush takes before its connection (a read waits 5 s at most). The read takes the
+  database first and what is in flight second, and a lease request checks its token again once it is
+  in flight, so `final` never misses it. Once the exit wrote `runs.json` for the last time, nothing
+  more is taken.
 - **The start:** `OpenServe` loads the state (`loadState`: a vault that does not parse refuses the
-  start, a torn `runs.json` is set aside), and `Serve.Run` reads every endpoint's ended runs
-  (`firstGrants`, at most 10 s) before the public listener admits the first request.
+  start, a torn `runs.json` is set aside). `serve` without an IdP refuses to start: keys and lease
+  tokens are the only credentials.
 
 ## The server's layers (`vibemon serve`)
 
@@ -250,11 +254,11 @@ Everything new for the multi-user server follows govengers/standards around the 
 | `internal/model` | domain types and errors: users, keys, scopes, owners, shares, audit, pool views, usage samples |
 | `internal/database` | SQLite (default, `$VIBEMON_STATE/vibemon.db`) or PostgreSQL (`DATABASE_URL`), goose migrations per dialect, `?` to `$n` rebinding, livewire's transactor and in-process change feed; on PostgreSQL `Exclusive` (claims) and `Aside` (history reads) run on side pools of their own (two connections each, bounded wait, lock and statement timeouts): nothing that runs while a livewire transaction holds a connection may take a second one of the main pool (the audit in the plan, "Connections beside a transaction") |
 | `internal/repository` | one repository per object; queries in `queries/*.sql`, generated by sqlc (`just generate`) against the SQLite schema and run on both dialects |
-| `internal/service` | users (provisioned at the OIDC login), API keys (the secret as SHA-256, compared in constant time, the row read on every request), the pool (who sees, owns, shares which account; core behind the `Pool` interface), the audit log |
+| `internal/service` | users (provisioned at the OIDC login), API keys (the secret as SHA-256, compared in constant time, the row read on every request), the pool (who sees, owns, shares which account; core behind the `Pool` interface), the audit log, the lease tokens (mint, extend, revoke, usage by label, the proxy's admission, the flush of its usage; core behind the `LeaseMeter` interface) |
 | `internal/authentication`, `internal/authorization`, `internal/actor` | govengers/auth wiring (OIDC, sessions, keys, the socket's identity source), the scope checks (`All`, `Any`, `Not`), the acting user |
 | `internal/controller`, `internal/server`, `internal/api` | the livewire registry, the gin router, the wire types |
 | `internal/web` | the embedded dashboard |
-| `internal/core/serveapi.go`, `servekeys.go`, `remote.go` | what core shows the server: the pool as views, account operations through the CLI's own functions, users' keys on the proxy, `vibemon remote` |
+| `internal/core/serveapi.go`, `servekeys.go`, `remote.go` | what core shows the server: the pool as views, account operations through the CLI's own functions, the lease usage it holds (`TakeLeaseUsage`, `ReturnLeaseUsage`, `HeldLeaseUsage`), users' keys and lease tokens on the proxy, `vibemon remote` |
 
 The credential rules above hold unchanged: the server's account operations call the functions the
 CLI verbs call (`captureFrom`, `addHeadlessToken`, `addKey`, `adoptCodexAuth`, `forget`). Moving an
@@ -384,7 +388,6 @@ Linux has only run in a `golang` container (tests, and an offline smoke of the C
 headless start): unverified are a real `claude auth login` plus `capture` on a Linux box, the systemd
 unit under linger, and when a session off the proxy notices a switched `.credentials.json` (the
 bundle drops its cached token on an mtime change, but when a running session checks is not known,
-so the restart advice stands). `vibemon serve` has run against local stand-ins, an `httptest` holo
-and in its image (both platforms, read-only, every capability dropped) only; its checks C1 to C15
+so the restart advice stands). `vibemon serve` has run against local stand-ins and in its image (both platforms, read-only, every capability dropped) only; its checks C1 to C15
 are open, each with what settles it, in the README's "What has been checked, what is open", and a
 line leaves that table when its check holds.

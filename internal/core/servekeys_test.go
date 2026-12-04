@@ -17,9 +17,10 @@ import (
 )
 
 // keyAdmission admits the keys of users: "vmk_ada" (an admin, every account), "vmk_bob" (b@x.io
-// only), "vmk_read" (no inference) and "vmk_dead" (refused); usableReads counts the lookups.
+// only), "vmk_read" (no inference) and "vmk_dead" (refused), beside the tests' lease tokens
+// (withLeases); usableReads counts the lookups.
 func keyAdmission(usableReads *atomic.Int32, bobAccounts map[string]bool) *KeyAdmission {
-	return &KeyAdmission{
+	return withLeases(&KeyAdmission{
 		LooksLikeKey: func(text string) bool { return strings.HasPrefix(text, "vmk_") },
 		Resolve: func(_ context.Context, text string) (string, string, error) {
 			switch text {
@@ -34,12 +35,12 @@ func keyAdmission(usableReads *atomic.Int32, bobAccounts map[string]bool) *KeyAd
 		},
 		Usable: func(_ context.Context, userID string) (map[string]bool, error) {
 			usableReads.Add(1)
-			if userID == "user-ada" {
+			if userID == "user-ada" || userID == "user-lease" {
 				return nil, nil
 			}
 			return bobAccounts, nil
 		},
-	}
+	}, time.Now)
 }
 
 func sendWithKey(s *server, key, session string) *httptest.ResponseRecorder {
@@ -133,6 +134,7 @@ func TestServeKeyRefusals(t *testing.T) {
 			t.Errorf("%s: %d %s", key, w.Code, w.Body)
 		}
 	}
+	usable := s.keys.Usable
 	s.keys.Usable = func(context.Context, string) (map[string]bool, error) { return nil, errors.New("database down") }
 	if w := sendWithKey(s, "vmk_bob", "s9"); w.Code < 500 {
 		t.Errorf("an unreadable share list: %d %s", w.Code, w.Body)
@@ -140,9 +142,10 @@ func TestServeKeyRefusals(t *testing.T) {
 	if n := len(stub.requests()); n != 0 {
 		t.Fatalf("%d requests went upstream", n)
 	}
-	// A run token still passes beside the keys.
+	// A lease token passes beside the keys.
+	s.keys.Usable = usable
 	if w := send(s, kindClaude, 1); w.Code != 200 {
-		t.Fatalf("a run token with keys admitted: %d %s", w.Code, w.Body)
+		t.Fatalf("a lease token with keys admitted: %d %s", w.Code, w.Body)
 	}
 }
 

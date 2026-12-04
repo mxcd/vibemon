@@ -16,6 +16,7 @@ const scopes = computed(() => [
   { value: 'read', label: t('app.keys.read'), description: t('app.keys.readHint') },
   { value: 'write', label: t('app.keys.write'), description: t('app.keys.writeHint') },
   { value: 'inference', label: t('app.keys.inference'), description: t('app.keys.inferenceHint') },
+  { value: 'lease', label: t('app.keys.lease'), description: t('app.keys.leaseHint') },
 ])
 // The generated types carry slices as `T[] | null`; the block reads them as lists, which they always are.
 const target = live.apiKeys as unknown as LiveTarget<never, ListResponse<ApiKeyRow>>

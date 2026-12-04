@@ -58,15 +58,17 @@ type User struct {
 // Scope is what an API key may do (plan D7).
 type Scope string
 
-// The scopes: read the pool's state, change settings and accounts, send model requests.
+// The scopes: read the pool's state, change settings and accounts, send model requests, and mint,
+// extend and revoke lease tokens and read their usage (and nothing else).
 const (
 	ScopeRead      Scope = "read"
 	ScopeWrite     Scope = "write"
 	ScopeInference Scope = "inference"
+	ScopeLease     Scope = "lease"
 )
 
 // AllScopes is every scope in its fixed order.
-var AllScopes = []Scope{ScopeRead, ScopeWrite, ScopeInference}
+var AllScopes = []Scope{ScopeRead, ScopeWrite, ScopeInference, ScopeLease}
 
 // NormalizeScopes returns the scopes in their fixed order without duplicates; an unknown or no
 // scope is ErrInvalid.

@@ -1,11 +1,9 @@
 package core
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -416,7 +414,7 @@ func TestOpenServeStartsFromItsState(t *testing.T) {
 	sandbox(t)
 	captureLog(t)
 	open := func() (*Serve, error) {
-		return OpenServe(&ServeOptions{WithKeys: true, Listen: "127.0.0.1:0", Ops: "127.0.0.1:0"})
+		return OpenServe(&ServeOptions{Listen: "127.0.0.1:0", Ops: "127.0.0.1:0"})
 	}
 	if err := os.MkdirAll(stateDir(), 0o700); err != nil {
 		t.Fatal(err)
@@ -447,45 +445,4 @@ func TestOpenServeStartsFromItsState(t *testing.T) {
 		t.Fatalf("a refused start gives serve.lock back: %v", err)
 	}
 	engine.Close()
-}
-
-// Run reads every endpoint's ended runs before the public listener admits: the first request of a
-// run holo ended is refused although runs.json never held it.
-func TestServeRunReadsGrantsBeforeAdmitting(t *testing.T) {
-	stub := &holoStub{grants: map[string]func() (int, string){holoEndpointX: grantsOf(200, testWorker), holoEndpointY: grantsOf(200)}}
-	path := holoServeConfig(t, stub)
-	t.Setenv("VIBEMON_WEB", "off")
-	engine, err := OpenServe(&ServeOptions{ConfigPath: path, Listen: "127.0.0.1:0", Ops: "127.0.0.1:0"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, stop := context.WithCancel(context.Background())
-	cut, cutNow := context.WithCancel(context.Background())
-	defer cutNow()
-	done := make(chan error, 1)
-	go func() { done <- engine.Run(ctx, cut) }()
-
-	token := signRunToken([]byte(claudeSecret), claudeKeyID, testWorker, time.Now().Add(time.Hour))
-	request, _ := http.NewRequest("POST", "http://"+engine.PublicAddress+"/v1/messages", strings.NewReader(`{}`))
-	request.Header.Set("Authorization", "Bearer "+token)
-	response, err := (&http.Client{Timeout: 20 * time.Second}).Do(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := io.ReadAll(response.Body)
-	response.Body.Close()
-	if response.StatusCode != 401 || !strings.Contains(string(body), "ended") {
-		t.Fatalf("the first request of an ended run: %d %s", response.StatusCode, body)
-	}
-
-	stop()
-	cutNow()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(20 * time.Second):
-		t.Fatal("serve did not stop")
-	}
 }

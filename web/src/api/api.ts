@@ -49,6 +49,15 @@ export function getAuditLog(client: runtime.Client, options?: runtime.RequestOpt
   return client.read(reads.auditLog, {}, options)
 }
 
+export interface UsageParameters {
+  label?: string
+}
+
+/** GET /api/v1/usage (socket target 'usage'). */
+export function getUsage(client: runtime.Client, parameters: UsageParameters = {}, options?: runtime.RequestOptions): Promise<types.LabelUsageItem> {
+  return client.read(reads.usage, parameters, options)
+}
+
 /** Every read: its socket target (D46), REST route and kind. */
 export const reads = {
   me: runtime.liveRead<MeParameters, types.MeItem>({ target: 'me', path: '/me', pathParameters: [], list: false }),
@@ -57,6 +66,7 @@ export const reads = {
   users: runtime.liveRead<UsersParameters, runtime.ListResponse<types.UserItem>>({ target: 'users', path: '/users', pathParameters: [], list: true }),
   apiKeys: runtime.liveRead<ApiKeysParameters, runtime.ListResponse<types.KeyItem>>({ target: 'apiKeys', path: '/keys', pathParameters: [], list: true }),
   auditLog: runtime.liveRead<AuditLogParameters, runtime.ListResponse<types.AuditItem>>({ target: 'auditLog', path: '/audit', pathParameters: [], list: true }),
+  usage: runtime.liveRead<UsageParameters, types.LabelUsageItem>({ target: 'usage', path: '/usage', pathParameters: [], list: false }),
 } as const
 
 /** The reads a socket can subscribe to: useLive(live.name) and LiveConnection.subscribe. */
@@ -67,6 +77,7 @@ export const live = {
   users: reads.users,
   apiKeys: reads.apiKeys,
   auditLog: reads.auditLog,
+  usage: reads.usage,
 } as const
 
 export type AddAccountParameters = runtime.NoParameters
@@ -145,6 +156,31 @@ export function revokeApiKey(client: runtime.Client, parameters: RevokeApiKeyPar
   return client.call(calls.revokeApiKey, parameters, undefined, options)
 }
 
+export type MintTokenParameters = runtime.NoParameters
+
+/** POST /api/v1/tokens, answering 201. */
+export function mintToken(client: runtime.Client, body: types.MintTokenRequest, options?: runtime.CallOptions): Promise<types.MintedTokenItem> {
+  return client.call(calls.mintToken, {}, body, options)
+}
+
+export interface ExtendTokenParameters {
+  id: string
+}
+
+/** POST /api/v1/tokens/{id}/extend, answering 200. */
+export function extendToken(client: runtime.Client, parameters: ExtendTokenParameters, body: types.ExtendTokenRequest, options?: runtime.CallOptions): Promise<types.TokenLeaseItem> {
+  return client.call(calls.extendToken, parameters, body, options)
+}
+
+export interface RevokeTokenParameters {
+  id: string
+}
+
+/** DELETE /api/v1/tokens/{id}, answering 204. */
+export function revokeToken(client: runtime.Client, parameters: RevokeTokenParameters, options?: runtime.CallOptions): Promise<void> {
+  return client.call(calls.revokeToken, parameters, undefined, options)
+}
+
 export interface SetUserRoleParameters {
   id: string
 }
@@ -174,6 +210,9 @@ export const calls = {
   refreshUsage: runtime.mutation<RefreshUsageParameters, undefined, void>({ name: 'refreshUsage', method: 'POST', path: '/refresh', pathParameters: [], body: false, content: false }),
   createApiKey: runtime.mutation<CreateApiKeyParameters, types.CreateKeyRequest, types.CreatedKeyItem>({ name: 'createApiKey', method: 'POST', path: '/keys', pathParameters: [], body: true, content: true }),
   revokeApiKey: runtime.mutation<RevokeApiKeyParameters, undefined, void>({ name: 'revokeApiKey', method: 'DELETE', path: '/keys/{id}', pathParameters: ['id'], body: false, content: false }),
+  mintToken: runtime.mutation<MintTokenParameters, types.MintTokenRequest, types.MintedTokenItem>({ name: 'mintToken', method: 'POST', path: '/tokens', pathParameters: [], body: true, content: true }),
+  extendToken: runtime.mutation<ExtendTokenParameters, types.ExtendTokenRequest, types.TokenLeaseItem>({ name: 'extendToken', method: 'POST', path: '/tokens/{id}/extend', pathParameters: ['id'], body: true, content: true }),
+  revokeToken: runtime.mutation<RevokeTokenParameters, undefined, void>({ name: 'revokeToken', method: 'DELETE', path: '/tokens/{id}', pathParameters: ['id'], body: false, content: false }),
   setUserRole: runtime.mutation<SetUserRoleParameters, types.RoleRequest, types.UserItem>({ name: 'setUserRole', method: 'PUT', path: '/users/{id}/role', pathParameters: ['id'], body: true, content: true }),
   setUserActive: runtime.mutation<SetUserActiveParameters, types.ActiveRequest, types.UserItem>({ name: 'setUserActive', method: 'PUT', path: '/users/{id}/active', pathParameters: ['id'], body: true, content: true }),
 } as const

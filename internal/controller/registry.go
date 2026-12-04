@@ -35,17 +35,19 @@ type RegistryOptions struct {
 	APIKeyService *service.APIKeyService
 	PoolService   *service.PoolService
 	AuditService  *service.AuditService
+	LeaseService  *service.LeaseService
 	Observer      livewire.Observer
 	StartUnit     livewire.UnitStarter
 }
 
 // NewRegistry declares the API.
 func NewRegistry(options *RegistryOptions) (*livewire.Registry, error) {
-	if options == nil || options.UserService == nil || options.APIKeyService == nil || options.PoolService == nil || options.AuditService == nil {
+	if options == nil || options.UserService == nil || options.APIKeyService == nil || options.PoolService == nil || options.AuditService == nil ||
+		options.LeaseService == nil {
 		return nil, errors.New("controller: RegistryOptions needs every service")
 	}
 	return newRegistry(&controllers{users: options.UserService, keys: options.APIKeyService, pool: options.PoolService,
-		audit: options.AuditService}, options.Observer, options.StartUnit)
+		audit: options.AuditService, leases: options.LeaseService}, options.Observer, options.StartUnit)
 }
 
 // Contract is the registry without services, for the generator (cmd/generate): it describes every
@@ -53,10 +55,11 @@ func NewRegistry(options *RegistryOptions) (*livewire.Registry, error) {
 func Contract() (*livewire.Registry, error) { return newRegistry(&controllers{}, nil, nil) }
 
 type controllers struct {
-	users *service.UserService
-	keys  *service.APIKeyService
-	pool  *service.PoolService
-	audit *service.AuditService
+	users  *service.UserService
+	keys   *service.APIKeyService
+	pool   *service.PoolService
+	audit  *service.AuditService
+	leases *service.LeaseService
 }
 
 func newRegistry(c *controllers, observer livewire.Observer, startUnit livewire.UnitStarter) (*livewire.Registry, error) {
@@ -119,12 +122,30 @@ func newRegistry(c *controllers, observer livewire.Observer, startUnit livewire.
 			Check:       authorization.CanWrite(), Handle: c.refresh,
 		}),
 		livewire.NewMutation("createApiKey", http.MethodPost, "/keys", &livewire.MutationOptions[livewire.NoParameters, api.CreateKeyRequest, api.CreatedKeyItem]{
-			Description: "Issues an API key of the caller with the scopes read, write and inference; the answer shows the key once.",
+			Description: "Issues an API key of the caller with the scopes read, write, inference and lease; the answer shows the key once.",
 			Check:       authorization.CanManageKeys(), Status: http.StatusCreated, SecretResponse: true, Handle: c.createKey,
 		}),
 		livewire.NewMutation("revokeApiKey", http.MethodDelete, "/keys/{id}", &livewire.MutationOptions[api.KeyParameters, livewire.NoBody, livewire.NoContent]{
 			Description: "Revokes one of the caller's API keys; its next request is refused.",
 			Check:       authorization.CanManageKeys(), Handle: c.revokeKey,
+		}),
+		// The lease tokens (docs/plan/impl/lease-tokens.md): the scope lease opens these four and nothing
+		// else. Each has one 409, so a plain Conflict needs no reason.
+		livewire.NewMutation("mintToken", http.MethodPost, "/tokens", &livewire.MutationOptions[livewire.NoParameters, api.MintTokenRequest, api.MintedTokenItem]{
+			Description: "Mints a lease token of the caller's user with the client's label; the answer shows the token once. 409 at 256 live tokens.",
+			Check:       authorization.CanLease(), Status: http.StatusCreated, SecretResponse: true, Handle: c.mintToken,
+		}),
+		livewire.NewMutation("extendToken", http.MethodPost, "/tokens/{id}/extend", &livewire.MutationOptions[api.TokenParameters, api.ExtendTokenRequest, api.TokenLeaseItem]{
+			Description: "Sets a lease token's lease to leaseSeconds from now, reviving a lapsed one. 409 for a revoked token.",
+			Check:       authorization.CanLease(), Handle: c.extendToken,
+		}),
+		livewire.NewMutation("revokeToken", http.MethodDelete, "/tokens/{id}", &livewire.MutationOptions[api.TokenParameters, livewire.NoBody, livewire.NoContent]{
+			Description: "Revokes a lease token: the proxy refuses its next request. No error for a token revoked or lapsed before.",
+			Check:       authorization.CanLease(), Handle: c.revokeToken,
+		}),
+		livewire.NewObject("usage", "/usage", &livewire.ObjectOptions[api.LabelUsageItem, api.UsageParameters]{
+			Description: "The usage of the caller's user's lease tokens with a label, by model, kind and billing; final once they are quiet. 400 \"the server is busy\" while a write of usage holds it longer than 5 s: transient, ask again.",
+			Tables:      []string{repository.TableLeaseTokens}, Read: authorization.CanLease(), Load: c.usage,
 		}),
 		livewire.NewMutation("setUserRole", http.MethodPut, "/users/{id}/role", &livewire.MutationOptions[api.UserParameters, api.RoleRequest, api.UserItem]{
 			Description: "Makes a user an admin or a user; never the last admin a user. Admins only.",
@@ -276,6 +297,39 @@ func (c *controllers) setActive(ctx context.Context, parameters *api.UserParamet
 		return nil, responseError(err)
 	}
 	return new(toUserItem(*user)), nil
+}
+
+func (c *controllers) mintToken(ctx context.Context, _ *livewire.NoParameters, body *api.MintTokenRequest) (*api.MintedTokenItem, error) {
+	minted, err := c.leases.Mint(ctx, body.Label, body.LeaseSeconds)
+	if err != nil {
+		return nil, responseError(err)
+	}
+	return &api.MintedTokenItem{ID: minted.Token.ID, Token: minted.Text, Label: minted.Token.Label, LeaseUntil: minted.Token.LeaseUntil}, nil
+}
+
+func (c *controllers) extendToken(ctx context.Context, parameters *api.TokenParameters, body *api.ExtendTokenRequest) (*api.TokenLeaseItem, error) {
+	token, err := c.leases.Extend(ctx, parameters.ID, body.LeaseSeconds)
+	if err != nil {
+		return nil, responseError(err)
+	}
+	return &api.TokenLeaseItem{ID: token.ID, LeaseUntil: token.LeaseUntil}, nil
+}
+
+func (c *controllers) revokeToken(ctx context.Context, parameters *api.TokenParameters, _ *livewire.NoBody) (*livewire.NoContent, error) {
+	return noContent(c.leases.Revoke(ctx, parameters.ID))
+}
+
+func (c *controllers) usage(ctx context.Context, parameters *api.UsageParameters) (*api.LabelUsageItem, error) {
+	usage, err := c.leases.Usage(ctx, parameters.Label)
+	if err != nil {
+		return nil, responseError(err)
+	}
+	item := &api.LabelUsageItem{Label: usage.Label, Final: usage.Final, Unmetered: usage.Unmetered, Entries: []api.UsageEntryItem{}}
+	for _, l := range usage.Lines {
+		item.Entries = append(item.Entries, api.UsageEntryItem{Model: l.Model, Kind: l.Kind, Billing: l.Billing, Tokens: l.Tokens,
+			CostMicroUSD: l.CostMicroUSD, Unpriced: l.Unpriced})
+	}
+	return item, nil
 }
 
 func noContent(err error) (*livewire.NoContent, error) {

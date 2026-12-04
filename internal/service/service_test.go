@@ -79,7 +79,7 @@ func TestLoginProvisionsAndPromotesOnlyVerifiedAdminEmails(t *testing.T) {
 		if original.UserID != uuid.Nil || original.Roles != nil {
 			t.Fatal("Login changed the identity it was given")
 		}
-		if unverified.UserID == uuid.Nil || len(unverified.Roles) != 0 || !unverified.Active || len(unverified.Permissions) != 3 {
+		if unverified.UserID == uuid.Nil || len(unverified.Roles) != 0 || !unverified.Active || len(unverified.Permissions) != 4 {
 			t.Fatalf("an unverified admin email: %+v", unverified)
 		}
 		verified, err := f.users.Login(context.Background(), oidcIdentity("ada-sub", "ada@example.com", true))

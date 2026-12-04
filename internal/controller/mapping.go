@@ -43,7 +43,7 @@ func toAccountItem(account model.PoolAccount) api.AccountItem {
 }
 
 func toRunItem(run model.PoolRun) api.RunItem {
-	return api.RunItem{ID: run.ID, Account: run.Account, EndpointID: run.EndpointID, UserID: run.UserID, APIKeyID: run.APIKeyID,
+	return api.RunItem{ID: run.ID, Account: run.Account, UserID: run.UserID, APIKeyID: run.APIKeyID,
 		FirstAt: run.FirstAt, LastAt: run.LastAt, InFlight: run.InFlight, Live: run.Live,
 		Usage: mapItems(run.Usage, func(usage model.RunUsage) api.RunUsageItem {
 			return api.RunUsageItem{Model: usage.Model, Billing: usage.Billing, Unpriced: usage.Unpriced, Tokens: usage.Tokens,

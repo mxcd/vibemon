@@ -581,6 +581,15 @@
         ],
         "type": "string"
       },
+      "ExtendTokenRequest": {
+        "properties": {
+          "leaseSeconds": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
       "FilterItem": {
         "properties": {
           "context": {
@@ -777,6 +786,34 @@
         ],
         "type": "object"
       },
+      "LabelUsageItem": {
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/UsageEntryItem"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "final": {
+            "type": "boolean"
+          },
+          "label": {
+            "type": "string"
+          },
+          "unmetered": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "label",
+          "final",
+          "unmetered",
+          "entries"
+        ],
+        "type": "object"
+      },
       "MeItem": {
         "properties": {
           "admin": {
@@ -816,6 +853,45 @@
           "role",
           "admin",
           "scopes"
+        ],
+        "type": "object"
+      },
+      "MintTokenRequest": {
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "leaseSeconds": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "label"
+        ],
+        "type": "object"
+      },
+      "MintedTokenItem": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "leaseUntil": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "token",
+          "label",
+          "leaseUntil"
         ],
         "type": "object"
       },
@@ -934,9 +1010,6 @@
           "apiKeyId": {
             "type": "string"
           },
-          "endpointId": {
-            "type": "string"
-          },
           "firstAt": {
             "format": "date-time",
             "type": "string"
@@ -1049,6 +1122,65 @@
         },
         "required": [
           "userId"
+        ],
+        "type": "object"
+      },
+      "TokenLeaseItem": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "leaseUntil": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "leaseUntil"
+        ],
+        "type": "object"
+      },
+      "UsageEntryItem": {
+        "properties": {
+          "billing": {
+            "enum": [
+              "list",
+              "billed"
+            ],
+            "type": "string"
+          },
+          "costMicroUsd": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "input",
+              "output",
+              "cache-read",
+              "cache-write"
+            ],
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "tokens": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "unpriced": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "model",
+          "kind",
+          "billing",
+          "tokens",
+          "costMicroUsd",
+          "unpriced"
         ],
         "type": "object"
       },
@@ -1770,7 +1902,7 @@
         }
       },
       "post": {
-        "description": "Issues an API key of the caller with the scopes read, write and inference; the answer shows the key once.",
+        "description": "Issues an API key of the caller with the scopes read, write, inference and lease; the answer shows the key once.",
         "operationId": "createApiKey",
         "parameters": [
           {
@@ -2171,6 +2303,256 @@
             "subscribe"
           ],
           "target": "rundown"
+        }
+      }
+    },
+    "/api/v1/tokens": {
+      "post": {
+        "description": "Mints a lease token of the caller's user with the client's label; the answer shows the token once. 409 at 256 live tokens.",
+        "operationId": "mintToken",
+        "parameters": [
+          {
+            "description": "Replays the recorded answer of the same key (D16); a UUID v7 by the generated clients.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MintTokenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MintedTokenItem"
+                }
+              }
+            },
+            "description": "The mutation's answer."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "tags": [
+          "mintToken"
+        ],
+        "x-websocket": {
+          "ops": [
+            "call"
+          ],
+          "target": "mintToken"
+        }
+      }
+    },
+    "/api/v1/tokens/{id}": {
+      "delete": {
+        "description": "Revokes a lease token: the proxy refuses its next request. No error for a token revoked or lapsed before.",
+        "operationId": "revokeToken",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Replays the recorded answer of the same key (D16); a UUID v7 by the generated clients.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The mutation's answer."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "tags": [
+          "revokeToken"
+        ],
+        "x-websocket": {
+          "ops": [
+            "call"
+          ],
+          "target": "revokeToken"
+        }
+      }
+    },
+    "/api/v1/tokens/{id}/extend": {
+      "post": {
+        "description": "Sets a lease token's lease to leaseSeconds from now, reviving a lapsed one. 409 for a revoked token.",
+        "operationId": "extendToken",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Replays the recorded answer of the same key (D16); a UUID v7 by the generated clients.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExtendTokenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenLeaseItem"
+                }
+              }
+            },
+            "description": "The mutation's answer."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "tags": [
+          "extendToken"
+        ],
+        "x-websocket": {
+          "ops": [
+            "call"
+          ],
+          "target": "extendToken"
+        }
+      }
+    },
+    "/api/v1/usage": {
+      "get": {
+        "description": "The usage of the caller's user's lease tokens with a label, by model, kind and billing; final once they are quiet. 400 \"the server is busy\" while a write of usage holds it longer than 5 s: transient, ask again.",
+        "operationId": "getUsage",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "label",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LabelUsageItem"
+                }
+              }
+            },
+            "description": "The object."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "tags": [
+          "usage"
+        ],
+        "x-websocket": {
+          "ops": [
+            "query",
+            "subscribe"
+          ],
+          "target": "usage"
         }
       }
     },
