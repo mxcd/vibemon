@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "side-tab",
+        "value": "*",
+        "files": [
+          "web/prototype/global-capacity/VariantC.vue"
+        ],
+        "createdAt": "2026-12-04T09:18:43.972Z",
+        "reason": "agent triage: the border is the reset marker on a time axis (vertical tick at the reset instant), not a card accent; throwaway prototype"
+      }
+    ]
+  }
+}
