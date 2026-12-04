@@ -21,7 +21,7 @@ import (
 	"github.com/mxcd/vibemon/internal/testdatabase"
 )
 
-// engineCharts draws the rundown with core's engine: Serve.Charts, its chart cache under one
+// engineCharts draws the rundown with core's engine: Serve.Rundown, its chart cache under one
 // process-wide lock and the history read on the store serve uses. It counts the draws that finished
 // and keeps the failures.
 type engineCharts struct {
@@ -31,8 +31,8 @@ type engineCharts struct {
 	failures []error
 }
 
-func (e *engineCharts) Charts(ctx context.Context, rangeID string, gauges []string) ([]model.ChartRow, error) {
-	rows, err := e.engine.Charts(ctx, rangeID, gauges)
+func (e *engineCharts) Rundown(ctx context.Context, rangeID string, gauges []string, uses func(key string) bool) (*model.Rundown, error) {
+	rundown, err := e.engine.Rundown(ctx, rangeID, gauges, uses)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if err != nil {
@@ -40,7 +40,7 @@ func (e *engineCharts) Charts(ctx context.Context, rangeID string, gauges []stri
 	} else {
 		e.answered++
 	}
-	return rows, err
+	return rundown, err
 }
 
 func (e *engineCharts) outcomes() (answered int, failures []error) {

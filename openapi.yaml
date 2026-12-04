@@ -323,6 +323,10 @@
             "format": "double",
             "type": "number"
           },
+          "resetsAt": {
+            "format": "date-time",
+            "type": "string"
+          },
           "schedule": {
             "$ref": "#/components/schemas/ChartSegmentItem"
           },
@@ -949,6 +953,202 @@
         ],
         "type": "object"
       },
+      "PoolBandItem": {
+        "properties": {
+          "accountId": {
+            "type": "string"
+          },
+          "available": {
+            "format": "double",
+            "type": "number"
+          },
+          "email": {
+            "type": "string"
+          },
+          "plan": {
+            "type": "string"
+          },
+          "points": {
+            "type": "string"
+          },
+          "weight": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "accountId",
+          "email",
+          "plan",
+          "weight",
+          "available",
+          "points"
+        ],
+        "type": "object"
+      },
+      "PoolChartItem": {
+        "properties": {
+          "asOf": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "available": {
+            "format": "double",
+            "type": "number"
+          },
+          "bands": {
+            "items": {
+              "$ref": "#/components/schemas/PoolBandItem"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "budget": {
+            "format": "double",
+            "type": "number"
+          },
+          "budgetY": {
+            "format": "double",
+            "type": "number"
+          },
+          "columns": {
+            "items": {
+              "$ref": "#/components/schemas/PoolColumnItem"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "claude",
+              "codex"
+            ],
+            "type": "string"
+          },
+          "nowX": {
+            "format": "double",
+            "type": "number"
+          },
+          "resets": {
+            "items": {
+              "$ref": "#/components/schemas/PoolResetItem"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "since": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "ticks": {
+            "items": {
+              "$ref": "#/components/schemas/ChartTickItem"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          },
+          "until": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "window": {
+            "enum": [
+              "weekly",
+              "model",
+              "session"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "window",
+          "title",
+          "available",
+          "budget",
+          "budgetY",
+          "nowX",
+          "bands",
+          "ticks",
+          "resets",
+          "columns",
+          "since",
+          "asOf",
+          "until"
+        ],
+        "type": "object"
+      },
+      "PoolColumnItem": {
+        "properties": {
+          "at": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "values": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "x": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "x",
+          "at",
+          "values"
+        ],
+        "type": "object"
+      },
+      "PoolResetItem": {
+        "properties": {
+          "accountId": {
+            "type": "string"
+          },
+          "ahead": {
+            "type": "boolean"
+          },
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "email": {
+            "type": "string"
+          },
+          "frees": {
+            "format": "double",
+            "type": "number"
+          },
+          "window": {
+            "type": "string"
+          },
+          "x": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "x",
+          "at",
+          "accountId",
+          "email",
+          "window",
+          "ahead",
+          "frees"
+        ],
+        "type": "object"
+      },
       "PresenceItem": {
         "properties": {
           "display": {
@@ -1089,6 +1289,13 @@
       },
       "RundownItem": {
         "properties": {
+          "pools": {
+            "items": {
+              "$ref": "#/components/schemas/PoolChartItem"
+            },
+            "nullable": true,
+            "type": "array"
+          },
           "range": {
             "type": "string"
           },
@@ -1110,7 +1317,8 @@
         "required": [
           "range",
           "ranges",
-          "rows"
+          "rows",
+          "pools"
         ],
         "type": "object"
       },

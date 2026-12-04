@@ -95,6 +95,15 @@
   --ui-warning-soft: light-dark(var(--ui-amber-100), var(--ui-amber-900));
   --ui-on-warning-soft: light-dark(var(--ui-amber-900), var(--ui-amber-100));
 
+  /* ---- semantic: data series (vibemon, not upstream): one colour per account in a stacked chart,
+     told apart by hue, never a state; the order is the order of the series ---- */
+  --ui-series-1: light-dark(#2563eb, #60a5fa);
+  --ui-series-2: light-dark(#0d9488, #2dd4bf);
+  --ui-series-3: light-dark(#c2410c, #fb923c);
+  --ui-series-4: light-dark(#7c3aed, #a78bfa);
+  --ui-series-5: light-dark(#be185d, #f472b6);
+  --ui-series-6: light-dark(#4d7c0f, #a3e635);
+
   /* ---- states of controls ---- */
   --ui-disabled-opacity: 0.55;
 

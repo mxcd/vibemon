@@ -77,6 +77,7 @@ export interface ChartItem {
   schedule?: ChartSegmentItem
   pace: string
   paceWord: string
+  resetsAt?: string
   since: number
   asOf: number
   warnY?: number
@@ -197,6 +198,53 @@ export interface OverviewItem {
   codexOrder: string[] | null
 }
 
+/** github.com/mxcd/vibemon/internal/api.PoolBandItem */
+export interface PoolBandItem {
+  accountId: string
+  email: string
+  plan: string
+  weight: number
+  available: number
+  points: string
+}
+
+/** github.com/mxcd/vibemon/internal/api.PoolChartItem */
+export interface PoolChartItem {
+  id: string
+  kind: 'claude' | 'codex'
+  window: 'weekly' | 'model' | 'session'
+  title: string
+  available: number
+  budget: number
+  budgetY: number
+  nowX: number
+  bands: PoolBandItem[] | null
+  ticks: ChartTickItem[] | null
+  resets: PoolResetItem[] | null
+  columns: PoolColumnItem[] | null
+  since: number
+  asOf: number
+  until: number
+}
+
+/** github.com/mxcd/vibemon/internal/api.PoolColumnItem */
+export interface PoolColumnItem {
+  x: number
+  at: number
+  values: number[] | null
+}
+
+/** github.com/mxcd/vibemon/internal/api.PoolResetItem */
+export interface PoolResetItem {
+  x: number
+  at: string
+  accountId: string
+  email: string
+  window: string
+  ahead: boolean
+  frees: number
+}
+
 /** github.com/mxcd/vibemon/internal/api.ReserveRequest */
 export interface ReserveRequest {
   percent: number
@@ -234,6 +282,7 @@ export interface RundownItem {
   range: string
   ranges: string[] | null
   rows: ChartRowItem[] | null
+  pools: PoolChartItem[] | null
 }
 
 /** github.com/mxcd/vibemon/internal/api.ShareRequest */

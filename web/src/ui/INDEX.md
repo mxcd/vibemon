@@ -18,6 +18,7 @@
 | Menu | primitive | 9fe8ba1 | dropdown menu |
 | Popover | primitive | 9fe8ba1 | anchored panel |
 | RundownChart | primitive | vibemon | a limit window over a range, from the server's chart geometry |
+| PoolChart | primitive | vibemon | a kind's pool in one window: every account's headroom stacked, resets marked |
 | Select | primitive | 9fe8ba1 | select |
 | Sheet | primitive | 9fe8ba1 | side panel |
 | Skeleton | primitive | 9fe8ba1 | loading placeholder |

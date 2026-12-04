@@ -62,8 +62,9 @@ While the menu bar app runs it also serves a dashboard at <http://127.0.0.1:6660
   current number. An account's reserve
   is the line labelled "keep", with the share above it shaded; the dashed line is the current
   window's schedule, from 0 at its start to that budget at its reset, so usage above it runs ahead
-  and below it behind, which is what the pace beside the title says. Point at a chart (or tap it)
-  for the value and time.
+  and below it behind, which is what the pace beside the title says. Under the title, when the
+  window resets ("resets Sa 05.12. 03:00 · in 1 d 7 h"). Point at a chart (or tap it) for the
+  value and time.
 
 The page is server-rendered; the server pushes the parts that changed over Server-Sent Events as
 polls land and requests pass the proxy, and the page swaps only those, so a menu you opened stays
@@ -515,6 +516,15 @@ What the server does for both:
   it holds.
 - **Tokens and cost per run.** Counted per run, model and billing, priced from an embedded table
   (`prices.json`). A lease token's usage is kept in the database and read by its label.
+- **The pool on the dashboard.** Above the per-account charts, a chart per kind (Claude, Codex) and
+  window (weekly, the per-model window, 5h) of what the whole pool has left: every account's
+  headroom stacked, from the chosen range behind the last poll to one window length ahead. Ahead of
+  the poll nothing more is spent, so each reset is a step up; resets seen in the history are hollow
+  marks on top, resets ahead filled ones, and the title names the next one. The unit is a percent
+  of the pool, since the usage APIs report percents, not tokens: accounts count by plan (Ultra 20,
+  Max 5, Pro and every ChatGPT plan 1; the API's tiers are max_20x and max_5x), reserves come off
+  the budget, and the 5h and per-model windows never offer more than the account's week has left.
+  A user sees the pool of the accounts they may use.
 - **Endpoints and ports.** One public listener (`:6661`) carries both harnesses (Claude Code's
   paths at the root, codex's under `/backend-api/codex`), the dashboard and its API. Health and
   metrics are on `:6663`. TLS belongs to the ingress or a reverse proxy in front.

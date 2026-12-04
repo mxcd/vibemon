@@ -29,7 +29,7 @@ type fakePool struct {
 	// charts, when set, draws the rundown instead of the stand-in rows: core's engine, so a test
 	// drives core's chart cache and history read (review round 6, finding 4).
 	charts interface {
-		Charts(ctx context.Context, rangeID string, gauges []string) ([]model.ChartRow, error)
+		Rundown(ctx context.Context, rangeID string, gauges []string, uses func(key string) bool) (*model.Rundown, error)
 	}
 }
 
@@ -74,26 +74,36 @@ func (p *fakePool) Runs() []model.PoolRun {
 	return slices.Clone(p.runs)
 }
 
-func (p *fakePool) Charts(ctx context.Context, rangeID string, gauges []string) ([]model.ChartRow, error) {
+func (p *fakePool) Rundown(ctx context.Context, rangeID string, gauges []string, uses func(key string) bool) (*model.Rundown, error) {
 	if p.charts != nil {
-		return p.charts.Charts(ctx, rangeID, gauges)
+		return p.charts.Rundown(ctx, rangeID, gauges, uses)
 	}
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
-	var rows []model.ChartRow
+	rundown := &model.Rundown{}
 	for _, account := range p.accounts {
-		if account.Usage == nil {
+		if account.Usage == nil || !uses(account.Key) {
 			continue
 		}
 		warn, critical := 34.8, 17.4
-		rows = append(rows, model.ChartRow{AccountKey: account.Key, Email: account.Email, Kind: account.Kind, Charts: []model.Chart{{
+		resets := p.chartsAsOf.Add(3 * time.Hour)
+		rundown.Rows = append(rundown.Rows, model.ChartRow{AccountKey: account.Key, Email: account.Email, Kind: account.Kind, Charts: []model.Chart{{
 			ID: "chart-" + account.Key + "-session", Title: "5h window", Percent: account.Usage.Session.Percent,
 			Lines: []string{"28,86 100,70 200,60 312,51"}, EndX: 312, EndY: 51, Ticks: []model.ChartTick{{X: 100, Label: "12:00"}, {X: 250, Label: "18:00"}},
 			Schedule: &model.ChartSegment{X1: 200, Y1: 86, X2: 312, Y2: 6}, Pace: "1.2", PaceWord: "behind",
-			Since: p.chartsAsOf.Add(-24 * time.Hour).UnixMilli(), AsOf: p.chartsAsOf.UnixMilli(), WarnY: &warn, CriticalY: &critical,
+			ResetsAt: &resets, Since: p.chartsAsOf.Add(-24 * time.Hour).UnixMilli(), AsOf: p.chartsAsOf.UnixMilli(), WarnY: &warn, CriticalY: &critical,
 		}}})
+		// One pool per account here: the stand-in accounts are one of each kind.
+		rundown.Pools = append(rundown.Pools, model.PoolChart{ID: "pool-" + account.Kind + "-weekly", Kind: account.Kind, Window: "weekly",
+			Title: "Weekly", Available: 100 - account.Usage.Weekly.Percent, Budget: 100, BudgetY: 22, NowX: 800,
+			Bands: []model.PoolBand{{AccountKey: account.Key, Email: account.Email, Plan: account.Plan, Weight: 1,
+				Available: 100 - account.Usage.Weekly.Percent, Points: "44,120 944,22 944,248 44,248"}},
+			Ticks:   []model.ChartTick{{X: 300, Label: "12:00"}},
+			Resets:  []model.PoolReset{{X: 900, At: p.chartsAsOf.Add(4 * 24 * time.Hour), AccountKey: account.Key, Email: account.Email, Window: "Weekly", Ahead: true, Frees: account.Usage.Weekly.Percent}},
+			Columns: []model.PoolColumn{{X: 44, At: p.chartsAsOf.Add(-24 * time.Hour).UnixMilli(), Values: []float64{40}}, {X: 944, At: p.chartsAsOf.Add(7 * 24 * time.Hour).UnixMilli(), Values: []float64{100}}},
+			Since:   p.chartsAsOf.Add(-24 * time.Hour).UnixMilli(), AsOf: p.chartsAsOf.UnixMilli(), Until: p.chartsAsOf.Add(7 * 24 * time.Hour).UnixMilli()})
 	}
-	return rows, nil
+	return rundown, nil
 }
 
 func (p *fakePool) Refresh() {

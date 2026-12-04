@@ -7,6 +7,7 @@ import { calls, live, type RundownParameters } from '@/api/api'
 import type { AccountItem, RunItem } from '@/api/types'
 import { useLive, useLiveConnection } from '@/api/vue'
 import GaugeCell from '@/ui/GaugeCell/GaugeCell.vue'
+import PoolChart from '@/ui/PoolChart/PoolChart.vue'
 import RundownChart from '@/ui/RundownChart/RundownChart.vue'
 import { count, dateTime, dollars } from '@/dates'
 import { reasonOf } from '@/errors'
@@ -33,6 +34,16 @@ const canWrite = computed(() => me.data.value?.scopes?.includes('write') === tru
 const accounts = computed(() => overview.data.value?.accounts ?? [])
 const runs = computed(() => overview.data.value?.runs ?? [])
 const emailOf = computed(() => new Map(accounts.value.map((account) => [account.id, account.email])))
+const pools = computed(() => rundown.data.value?.pools ?? [])
+// The pool's window: the week, the per-model window (named after its model) and the 5h window,
+// as far as the accounts have them.
+const poolWindow = ref<string>('weekly')
+const poolWindows = computed(() => {
+  const seen = new Map<string, string>()
+  for (const pool of pools.value) if (!seen.has(pool.window)) seen.set(pool.window, pool.title)
+  return ['weekly', 'model', 'session'].filter((value) => seen.has(value)).map((value) => ({ value, label: seen.get(value)! }))
+})
+const shownPools = computed(() => pools.value.filter((pool) => pool.window === poolWindow.value))
 const ranges = computed(() => (rundown.data.value?.ranges ?? ['1h', '6h', '12h', '24h', '3d', '7d', '14d']).map((value) => ({ value, label: value })))
 
 const accountColumns = computed<TableColumn[]>(() => [
@@ -120,6 +131,16 @@ async function refresh(): Promise<void> {
         <h2 id="overview-rundown" class="overview__heading">{{ t('app.overview.rundown') }}</h2>
         <Tabs v-model="range" :items="ranges" size="sm" :label="t('app.overview.rundown')" />
       </div>
+      <Card v-if="pools.length > 0" :title="t('app.overview.pool')" data-section="pool">
+        <div class="overview__pools">
+          <p class="overview__hint">{{ t('app.overview.poolHint') }}</p>
+          <Tabs v-model="poolWindow" :items="poolWindows" size="sm" :label="t('app.overview.poolWindow')" />
+          <div v-for="pool in shownPools" :key="pool.id" class="overview__pool">
+            <h3 class="overview__chart-title">{{ t(`app.overview.poolOf.${pool.kind}`) }} <Badge size="sm">{{ pool.title }}</Badge></h3>
+            <PoolChart :pool="pool" />
+          </div>
+        </div>
+      </Card>
       <EmptyState v-if="!rundown.loading.value && (rundown.data.value?.rows ?? []).length === 0" :title="t('app.overview.noCharts')"
         :description="t('app.overview.noChartsHint')" icon="clock" />
       <div v-for="row in rundown.data.value?.rows ?? []" :key="row.accountId" class="overview__charts" :data-account="row.accountId">
@@ -161,5 +182,8 @@ async function refresh(): Promise<void> {
 .overview__run { display: inline-flex; gap: var(--ui-space-2); align-items: center; }
 .overview__charts { display: grid; gap: var(--ui-space-2); }
 .overview__chart-title { margin: 0; font-size: var(--ui-text-md); font-weight: var(--ui-weight-medium); }
+.overview__pools { display: grid; gap: var(--ui-space-4); }
+.overview__pool { display: grid; gap: var(--ui-space-2); }
+.overview__hint { margin: 0; color: var(--ui-muted); font-size: var(--ui-text-sm); }
 .overview__chart-grid { display: grid; gap: var(--ui-space-3); grid-template-columns: repeat(auto-fill, minmax(18rem, 1fr)); }
 </style>

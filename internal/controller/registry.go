@@ -203,11 +203,12 @@ func (c *controllers) rundown(ctx context.Context, parameters *api.RundownParame
 	if len(gauges) == 0 {
 		gauges = []string{"session", "weekly", "model"}
 	}
-	rows, err := c.pool.Rundown(ctx, chartRange, gauges)
+	rundown, err := c.pool.Rundown(ctx, chartRange, gauges)
 	if err != nil {
 		return nil, responseError(err)
 	}
-	return &api.RundownItem{Range: chartRange, Ranges: model.ChartRanges, Rows: mapItems(rows, toChartRowItem)}, nil
+	return &api.RundownItem{Range: chartRange, Ranges: model.ChartRanges, Rows: mapItems(rundown.Rows, toChartRowItem),
+		Pools: mapItems(rundown.Pools, toPoolChartItem)}, nil
 }
 
 func (c *controllers) listUsers(ctx context.Context, _ *livewire.NoParameters) ([]api.UserItem, error) {

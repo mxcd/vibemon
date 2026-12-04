@@ -72,6 +72,9 @@ try {
   const weeklyAfter = (await account.locator('.gauge__percent').nth(1).textContent()) ?? ''
   check(weeklyBefore === '61 %' && weeklyAfter === '68 %', `a poll reaches the open page without a reload (${weeklyBefore} to ${weeklyAfter})`)
   check(await page.locator('[data-chart] polyline').count() > 0, 'the rundown draws the charts')
+  check(await page.locator('[data-chart]').first().getByText(/^resets \w{2} \d{2}\.\d{2}\. \d{2}:\d{2} · in /).count() === 1, 'a chart says when its window resets')
+  check(await page.locator('[data-pool] polygon').count() >= 2, 'the pool charts stack the accounts of each kind')
+  check(await page.locator('[data-pool="claude-weekly"]').getByText(/next reset/).count() === 1, 'the pool chart names the next reset')
   await page.click('[role="tab"]:has-text("7d")')
   check(await page.locator('[role="tab"][aria-selected="true"]:has-text("7d")').count() === 1, 'the range switch selects 7d')
   const lastRequest = (await page.locator('[data-page="overview"] section:last-of-type tbody tr').first().textContent()) ?? ''

@@ -16,10 +16,23 @@ export function dateTime(value: string | null | undefined): string {
   return formatDateTime(value, dateLocale, { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
 }
 
+/** Sa 05.12. 03:00: a moment within a few weeks of now, by weekday, day and time. */
+export function weekdayTime(value: string | number | null | undefined): string {
+  if (value === null || value === undefined || value === '') return '-'
+  const weekday = formatDateTime(value, dateLocale, { weekday: 'short' }).replace(/\.$/, '')
+  const day = formatDateTime(value, dateLocale, { day: '2-digit', month: '2-digit' })
+  return `${weekday} ${day} ${clock(value)}`
+}
+
+/** 03:00 */
+export function clock(value: string | number): string {
+  return formatDateTime(value, dateLocale, { hour: '2-digit', minute: '2-digit' })
+}
+
 /** How long until value: "in 2 h 5 min", "in 40 min", "now". */
-export function until(value: string | null | undefined, now: number = Date.now()): string {
+export function until(value: string | number | null | undefined, now: number = Date.now()): string {
   if (value === null || value === undefined) return ''
-  const minutes = Math.round((Date.parse(value) - now) / 60_000)
+  const minutes = Math.round(((typeof value === 'number' ? value : Date.parse(value)) - now) / 60_000)
   if (minutes <= 0) return 'now'
   if (minutes < 60) return `in ${minutes} min`
   const hours = Math.floor(minutes / 60)

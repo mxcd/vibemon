@@ -86,6 +86,13 @@ const (
 
 func localTime(t time.Time, layout string) string { return t.Local().Format(layout) }
 
+var germanWeekdays = [...]string{"So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"}
+
+// weekdayTime is a moment within a few weeks of now as "Sa 05.12. 03:00".
+func weekdayTime(t time.Time) string {
+	return germanWeekdays[t.Local().Weekday()] + " " + localTime(t, layoutDay+" "+layoutClock)
+}
+
 // known keeps only ids from the catalogue, in catalogue order, so prefs.json never carries a typo
 // and the table columns come out in their fixed order whatever the form sent.
 func known(catalogue []column, ids []string) []string {
@@ -164,6 +171,7 @@ var webTmpl = template.Must(template.New("").Funcs(template.FuncMap{
 	"stamp":    func(t time.Time) string { return localTime(t, layoutStamp) },
 	"clock":    func(t time.Time) string { return localTime(t, layoutSeconds) },
 	"ms":       func(t time.Time) int64 { return t.UnixMilli() },
+	"weekday":  weekdayTime,
 	"ago":      ago,
 	"rowOf":    rowOf,
 	"address":  address,

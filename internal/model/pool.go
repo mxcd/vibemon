@@ -103,9 +103,54 @@ type Chart struct {
 	Schedule    *ChartSegment
 	Pace        string
 	PaceWord    string
+	ResetsAt    *time.Time // the window's reset, nil without one after the last poll
 	Since, AsOf int64
 	WarnY       *float64 // the 80 % line, nil inside the kept band
 	CriticalY   *float64 // the 95 % line, nil inside the kept band
+}
+
+// Rundown is what the overview's charts show: a row of charts per account, and the pool chart per
+// account kind and window.
+type Rundown struct {
+	Rows  []ChartRow
+	Pools []PoolChart
+}
+
+// PoolChart is one kind's pool in one window (viewBox 0 0 960 280): every account's headroom stacked
+// as a share of the pool, from the range behind the last poll (AsOf) through one window length ahead
+// (Until), with the resets that raise it. Percents are of the pool: the accounts' plan weights.
+type PoolChart struct {
+	ID, Kind, Window, Title string
+	Available, Budget       float64
+	BudgetY, NowX           float64
+	Bands                   []PoolBand
+	Ticks                   []ChartTick
+	Resets                  []PoolReset
+	Columns                 []PoolColumn
+	Since, AsOf, Until      int64
+}
+
+// PoolBand is one account's headroom in a pool chart.
+type PoolBand struct {
+	AccountKey, Email, Plan string
+	Weight, Available       float64
+	Points                  string
+}
+
+// PoolReset is a moment an account's headroom grows: a reset seen in the history, or one ahead.
+type PoolReset struct {
+	X                         float64
+	At                        time.Time
+	AccountKey, Email, Window string
+	Ahead                     bool
+	Frees                     float64
+}
+
+// PoolColumn is every band's value at one moment, for the pointer.
+type PoolColumn struct {
+	X      float64
+	At     int64
+	Values []float64
 }
 
 // ChartTick is a label on the x axis.

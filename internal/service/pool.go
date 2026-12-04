@@ -19,7 +19,8 @@ import (
 type Pool interface {
 	Accounts() []model.PoolAccount
 	Runs() []model.PoolRun
-	Charts(ctx context.Context, rangeID string, gauges []string) ([]model.ChartRow, error)
+	// Rundown draws the charts and pools of the accounts uses names.
+	Rundown(ctx context.Context, rangeID string, gauges []string, uses func(key string) bool) (*model.Rundown, error)
 	Refresh()
 	AddClaudeLogin(raw []byte, admit Admit) (*model.Filing, error)
 	AddClaudeToken(email, token string, admit Admit) (*model.Filing, error)
@@ -141,23 +142,13 @@ func (s *PoolService) Overview(ctx context.Context) (*model.Overview, error) {
 	return overview, nil
 }
 
-// Rundown is the charts of the accounts the acting user may use.
-func (s *PoolService) Rundown(ctx context.Context, rangeID string, gauges []string) ([]model.ChartRow, error) {
+// Rundown is the charts of the accounts the acting user may use, and the pools of those accounts.
+func (s *PoolService) Rundown(ctx context.Context, rangeID string, gauges []string) (*model.Rundown, error) {
 	a, err := s.access(ctx)
 	if err != nil {
 		return nil, err
 	}
-	charts, err := s.pool.Charts(ctx, rangeID, gauges)
-	if err != nil {
-		return nil, err
-	}
-	var rows []model.ChartRow
-	for _, row := range charts {
-		if a.uses(row.AccountKey) {
-			rows = append(rows, row)
-		}
-	}
-	return rows, nil
+	return s.pool.Rundown(ctx, rangeID, gauges, a.uses)
 }
 
 // UsableAccounts is the keys of the accounts the user may send model requests with: what an API

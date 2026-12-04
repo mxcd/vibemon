@@ -87,6 +87,8 @@ type chart struct {
 	// nil without a reset ahead.
 	Schedule *segment
 	Pace     paceNote
+	// ResetsAt is when the window resets, nil without a reset after the last poll.
+	ResetsAt *time.Time
 	// Since and AsOf bound the x axis, in unix milliseconds.
 	Since, AsOf int64
 }
@@ -164,6 +166,12 @@ func xOf(t, since, until time.Time) float64 {
 // real) and at its first otherwise; a mark not after the one before it is dropped. A sub-day step
 // labels midnight with the date.
 func ticks(since, until time.Time, r chartRange) []tick {
+	return ticksOn(since, until, r.Step, func(t time.Time) float64 { return xOf(t, since, until) })
+}
+
+// ticksOn are ticks every step, placed by x: a chart with an axis of its own (the pool chart's)
+// marks the wall clock the same way.
+func ticksOn(since, until time.Time, step time.Duration, x func(time.Time) float64) []tick {
 	var out []tick
 	var last time.Time
 	add := func(t time.Time, day bool) {
@@ -175,11 +183,11 @@ func ticks(since, until time.Time, r chartRange) []tick {
 		if day {
 			label = localTime(t, layoutDay)
 		}
-		out = append(out, tick{X: xOf(t, since, until), Label: label})
+		out = append(out, tick{X: x(t), Label: label})
 	}
 	y, m, d := since.Local().Date()
-	days := max(1, int(r.Step/(24*time.Hour)))
-	minutes := int(r.Step / time.Minute)
+	days := max(1, int(step/(24*time.Hour)))
+	minutes := int(step / time.Minute)
 	sameClock := func(a, b time.Time) bool {
 		return a.Local().Hour() == b.Local().Hour() && a.Local().Minute() == b.Local().Minute()
 	}
@@ -188,7 +196,7 @@ func ticks(since, until time.Time, r chartRange) []tick {
 		if midnight.After(until) {
 			break
 		}
-		if r.Step >= 24*time.Hour {
+		if step >= 24*time.Hour {
 			add(midnight, true)
 			continue
 		}
@@ -204,7 +212,7 @@ func ticks(since, until time.Time, r chartRange) []tick {
 			} else if l := t.Add(time.Hour); sameClock(l, t) {
 				at = []time.Time{t, l}
 			}
-			if r.Step > time.Hour {
+			if step > time.Hour {
 				at = at[:1]
 			}
 			for _, x := range at {
@@ -366,20 +374,46 @@ func polyline(pts []point, since, asOf time.Time) string {
 	return b.String()
 }
 
+// seriesSet is the history in a chart's range as the charts read it: per account (its vault key)
+// and gauge label, the samples in time order.
+type seriesSet map[string]map[string][]point
+
+// seriesOf sorts the samples taken in [since, asOf] into series. Samples after asOf (a CLI poll
+// since the monitor's) wait for the next poll.
+func seriesOf(samples []sample, since, asOf time.Time) seriesSet {
+	out := seriesSet{}
+	for _, s := range samples {
+		if s.At.Before(since) || s.At.After(asOf) {
+			continue
+		}
+		if out[s.Account] == nil {
+			out[s.Account] = map[string][]point{}
+		}
+		for label, pct := range s.Gauges {
+			out[s.Account][label] = append(out[s.Account][label], point{s.At, pct})
+		}
+	}
+	for _, byLabel := range out {
+		for _, pts := range byLabel {
+			slices.SortStableFunc(pts, func(x, y point) int { return x.at.Compare(y.at) })
+		}
+	}
+	return out
+}
+
 // buildCharts makes one chart per account and charted gauge that has history in the range ending at
-// asOf. Samples after asOf (a CLI poll since the monitor's) wait for the next poll.
+// asOf.
+func buildCharts(state panelState, samples []sample, charted map[string]bool, r chartRange, asOf time.Time, server bool) []chartRow {
+	return drawCharts(state, seriesOf(samples, asOf.Add(-r.Span), asOf), charted, r, asOf, server)
+}
+
+// drawCharts draws the charts of buildCharts from the range's series.
 //
 // server says the monitor is vibemon serve's: a window is judged against the budget of the pool the
 // account is in where the charts are shown (poolPick), so the schedule, the pace and the line where
 // the pool stops are that pool's.
-func buildCharts(state panelState, samples []sample, charted map[string]bool, r chartRange, asOf time.Time, server bool) []chartRow {
+func drawCharts(state panelState, series seriesSet, charted map[string]bool, r chartRange, asOf time.Time, server bool) []chartRow {
 	since := asOf.Add(-r.Span)
-	series := map[string][]sample{}
-	for _, s := range samples {
-		if !s.At.Before(since) && !s.At.After(asOf) {
-			series[s.Account] = append(series[s.Account], s)
-		}
-	}
 	marks := ticks(since, asOf, r)
 	var out []chartRow
 	for _, a := range state.Accounts {
@@ -387,15 +421,8 @@ func buildCharts(state panelState, samples []sample, charted map[string]bool, r 
 			continue
 		}
 		row := chartRow{Email: a.Email, Kind: a.Kind}
-		own := series[a.UUID]
-		slices.SortStableFunc(own, func(x, y sample) int { return x.At.Compare(y.At) })
 		for _, g := range chartedGauges(a.Usage, charted) {
-			var pts []point
-			for _, s := range own {
-				if pct, ok := s.Gauges[g.Label]; ok {
-					pts = append(pts, point{s.At, pct})
-				}
-			}
+			pts := series[a.UUID][g.Label]
 			if len(pts) == 0 {
 				continue
 			}
@@ -403,6 +430,9 @@ func buildCharts(state panelState, samples []sample, charted map[string]bool, r 
 				Ticks: marks, Since: since.UnixMilli(), AsOf: asOf.UnixMilli()}
 			if g.Label == "Session" {
 				c.Title = "5h window"
+			}
+			if g.ResetsAt != nil && g.ResetsAt.After(asOf) {
+				c.ResetsAt = g.ResetsAt
 			}
 			for _, run := range stretches(pts) {
 				c.Lines = append(c.Lines, polyline(downsample(run, since, asOf, chartBuckets), since, asOf))
@@ -450,31 +480,46 @@ func chartTime(state panelState, now time.Time) time.Time {
 }
 
 // The charts read up to 14 days of history; a proxy event re-renders the page several times a
-// second. They are built again only when something they show changed: the poll, the history file,
-// the selection or the accounts' numbers.
+// second. The range's series are read again only when the history or the poll changed, the charts
+// drawn again only when also the selection or the accounts' numbers did.
 var chartCache struct {
 	sync.Mutex
-	key  string
-	rows []chartRow
+	historyKey string
+	series     seriesSet
+	key        string
+	rows       []chartRow
+}
+
+// chartHistory is the cached series of the range ending at the last poll, and that moment; the
+// caller holds chartCache. A read that fails is not cached and answers the error.
+func chartHistory(ctx context.Context, state panelState, r chartRange, now time.Time) (seriesSet, time.Time, string, error) {
+	asOf := chartTime(state, now)
+	key := fmt.Sprintf("%s|%d|%s|%d|", historyPath(), asOf.UnixNano(), r.ID, historyVersion.Load())
+	if info, err := os.Stat(historyPath()); err == nil {
+		key += fmt.Sprintf("%d|%d|", info.Size(), info.ModTime().UnixNano())
+	}
+	if chartCache.historyKey != key {
+		history, err := historySince(ctx, asOf.Add(-r.Span))
+		if err != nil {
+			return nil, asOf, "", err
+		}
+		chartCache.series, chartCache.historyKey = seriesOf(history, asOf.Add(-r.Span), asOf), key
+	}
+	return chartCache.series, asOf, key, nil
 }
 
 // cachedCharts reads the history on ctx; a read that fails is not cached and answers the error.
 func cachedCharts(ctx context.Context, state panelState, charted []string, r chartRange, now time.Time, server bool) ([]chartRow, error) {
-	asOf := chartTime(state, now)
-	accounts, _ := json.Marshal(state.Accounts)
-	key := fmt.Sprintf("%s|%d|%s|%v|%v|%d|", historyPath(), asOf.UnixNano(), r.ID, charted, server, historyVersion.Load())
-	if info, err := os.Stat(historyPath()); err == nil {
-		key += fmt.Sprintf("%d|%d|", info.Size(), info.ModTime().UnixNano())
-	}
-	key += string(accounts)
 	chartCache.Lock()
 	defer chartCache.Unlock()
+	series, asOf, historyKey, err := chartHistory(ctx, state, r, now)
+	if err != nil {
+		return nil, err
+	}
+	accounts, _ := json.Marshal(state.Accounts)
+	key := fmt.Sprintf("%s|%v|%v|%s", historyKey, charted, server, accounts)
 	if chartCache.key != key {
-		history, err := historySince(ctx, asOf.Add(-r.Span))
-		if err != nil {
-			return nil, err
-		}
-		chartCache.rows = buildCharts(state, history, setOf(charted), r, asOf, server)
+		chartCache.rows = drawCharts(state, series, setOf(charted), r, asOf, server)
 		chartCache.key = key
 	}
 	return chartCache.rows, nil

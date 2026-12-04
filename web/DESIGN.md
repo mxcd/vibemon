@@ -16,7 +16,7 @@ mechanical part. Changing it is a decision, recorded below with a date.
 - Preset: `neutral` (from govengers/ui @ 9fe8ba1), file `src/ui/presets/neutral.css`
 - Themes: light and dark, following the system
 - Density: comfortable
-- Token overrides: none
+- Token overrides: none; one local addition, `--ui-series-1` to `-6` in `tokens.css` (data series)
 - Fonts: system stack (`--ui-font-sans`); self-hosted font: none
 
 ## Page recipes in use
@@ -45,6 +45,7 @@ mechanical part. Changing it is a decision, recorded below with a date.
 | Page | Closest recipe | Why | Date |
 |------|----------------|-----|------|
 | overview | Dashboard | the rundown charts are drawn from the server's geometry (`src/ui/RundownChart`), as the loopback dashboard draws them | 02.12.2026 |
+| overview | Dashboard | the pool chart (`src/ui/PoolChart`) stacks every account's headroom, also from the server's geometry | 04.12.2026 |
 
 ## Decisions
 
@@ -53,3 +54,4 @@ mechanical part. Changing it is a decision, recorded below with a date.
 | 02.12.2026 | created by ui-start (--quick) | |
 | 02.12.2026 | one `src/messages.ts` for the app's strings instead of one per page folder | five small pages; split when a page grows |
 | 02.12.2026 | the build is committed into `internal/web/dist` | `go build` and CI need no bun |
+| 04.12.2026 | `--ui-series-1` to `-6` added to `tokens.css` | the pool chart stacks one band per account; the state colours mean good and bad and cannot tell accounts apart |

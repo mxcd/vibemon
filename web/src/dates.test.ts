@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { count, date, dateTime, dollars, percent, until } from './dates'
+import { clock, count, date, dateTime, dollars, percent, until, weekdayTime } from './dates'
 
 describe('dates', () => {
   test('a date and time in German', () => {
@@ -13,6 +13,13 @@ describe('dates', () => {
     expect(until('2026-12-02T14:05:00Z', now)).toBe('in 2 h 5 min')
     expect(until('2026-12-05T13:00:00Z', now)).toBe('in 3 d 1 h')
     expect(until('2026-12-02T11:00:00Z', now)).toBe('now')
+  })
+  test('a moment by weekday', () => {
+    const at = new Date(2026, 11, 5, 3, 0).getTime()
+    expect(weekdayTime(at)).toBe('Sa 05.12. 03:00')
+    expect(weekdayTime(new Date(at).toISOString())).toBe('Sa 05.12. 03:00')
+    expect(clock(at)).toBe('03:00')
+    expect(weekdayTime(null)).toBe('-')
   })
   test('numbers in German', () => {
     expect(percent(41.6)).toBe('42 %')

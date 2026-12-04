@@ -126,6 +126,7 @@ type ChartItem struct {
 	Schedule   *ChartSegmentItem `json:"schedule,omitempty"`
 	Pace       string            `json:"pace"`
 	PaceWord   string            `json:"paceWord"`
+	ResetsAt   *time.Time        `json:"resetsAt,omitempty"`
 	Since      int64             `json:"since"`
 	AsOf       int64             `json:"asOf"`
 	WarnY      *float64          `json:"warnY,omitempty"`
@@ -140,11 +141,60 @@ type ChartRowItem struct {
 	Charts    []ChartItem `json:"charts"`
 }
 
-// RundownItem is the charts of the accounts the user may use.
+// PoolBandItem is one account's headroom in a pool chart, stacked on the bands before it.
+type PoolBandItem struct {
+	AccountID string  `json:"accountId"`
+	Email     string  `json:"email"`
+	Plan      string  `json:"plan"`
+	Weight    float64 `json:"weight"`
+	Available float64 `json:"available"`
+	Points    string  `json:"points"`
+}
+
+// PoolResetItem is a moment an account's headroom grows, seen in the history or ahead.
+type PoolResetItem struct {
+	X         float64   `json:"x"`
+	At        time.Time `json:"at"`
+	AccountID string    `json:"accountId"`
+	Email     string    `json:"email"`
+	Window    string    `json:"window"`
+	Ahead     bool      `json:"ahead"`
+	Frees     float64   `json:"frees"`
+}
+
+// PoolColumnItem is every band's value at one moment, in percent of the pool.
+type PoolColumnItem struct {
+	X      float64   `json:"x"`
+	At     int64     `json:"at"`
+	Values []float64 `json:"values"`
+}
+
+// PoolChartItem is one account kind's pool in one window, in the coordinates of viewBox 0 0 960 280;
+// percents are of the pool, its accounts weighted by plan.
+type PoolChartItem struct {
+	ID        string           `json:"id"`
+	Kind      string           `json:"kind" enum:"claude,codex"`
+	Window    string           `json:"window" enum:"weekly,model,session"`
+	Title     string           `json:"title"`
+	Available float64          `json:"available"`
+	Budget    float64          `json:"budget"`
+	BudgetY   float64          `json:"budgetY"`
+	NowX      float64          `json:"nowX"`
+	Bands     []PoolBandItem   `json:"bands"`
+	Ticks     []ChartTickItem  `json:"ticks"`
+	Resets    []PoolResetItem  `json:"resets"`
+	Columns   []PoolColumnItem `json:"columns"`
+	Since     int64            `json:"since"`
+	AsOf      int64            `json:"asOf"`
+	Until     int64            `json:"until"`
+}
+
+// RundownItem is the charts of the accounts the user may use, and their pools.
 type RundownItem struct {
-	Range  string         `json:"range"`
-	Ranges []string       `json:"ranges"`
-	Rows   []ChartRowItem `json:"rows"`
+	Range  string          `json:"range"`
+	Ranges []string        `json:"ranges"`
+	Rows   []ChartRowItem  `json:"rows"`
+	Pools  []PoolChartItem `json:"pools"`
 }
 
 // UserItem is a user as the user list and the share picker show them.

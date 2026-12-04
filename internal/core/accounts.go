@@ -162,6 +162,23 @@ func (a *Account) planLabel() string {
 	return a.Plan
 }
 
+// planWeight is how much an account of the plan planLabel names counts in its pool, against the
+// other accounts of its kind: the multiple of Pro the API's tiers name (max_5x is Max, max_20x is
+// Ultra; MaPa, 04.12.2026). Codex accounts count alike; so does a plan the table does not know.
+// ponytail: a table of guesses from the tier names; a measured or published ratio replaces it.
+func planWeight(kind, plan string) float64 {
+	if kind != kindClaude {
+		return 1
+	}
+	switch plan {
+	case "Ultra":
+		return 20
+	case "Max":
+		return 5
+	}
+	return 1
+}
+
 type Vault map[string]*Account
 
 func loadVault() (Vault, error) {

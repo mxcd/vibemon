@@ -208,7 +208,8 @@
   /* auto-fill, not auto-fit: an account with one chart keeps the column width of the others. */
   .row .charts { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
   .chart { position: relative; padding: 12px 14px 8px; overflow: visible; }
-  .chart .top { display: flex; align-items: baseline; gap: 8px; margin-bottom: 6px; }
+  .chart .top { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; margin-bottom: 6px; }
+  .chart .top .resets { flex-basis: 100%; font-size: 12px; color: var(--muted); }
   .chart .top b { font-weight: 600; }
   .chart .top .pace { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .chart .pct { font-size: 20px; font-weight: 650; margin-left: auto; min-width: 4.4ch; text-align: right; flex: none; }
@@ -632,7 +633,7 @@
 </section>{{end}}
 
 {{define "chart"}}<div id="{{.ID}}" class="card chart {{.Class}}">
-    <div class="top"><b>{{.Title}}</b>{{with .Pace.Label}}<span class="pace" title="Pace is how many times its even rate this window would have to be used from now on to reach its budget exactly at the reset: under 1 it has used more than its schedule, over 1 less, and the pool draws on the highest first.">{{.}}</span>{{end}}<span class="pct num">{{pct .Percent}}</span></div>
+    <div class="top"><b>{{.Title}}</b>{{with .Pace.Label}}<span class="pace" title="Pace is how many times its even rate this window would have to be used from now on to reach its budget exactly at the reset: under 1 it has used more than its schedule, over 1 less, and the pool draws on the highest first.">{{.}}</span>{{end}}<span class="pct num">{{pct .Percent}}</span>{{with .ResetsAt}}<span class="resets">resets {{weekday .}} · in <time data-until="{{ms .}}">{{until .}}</time></span>{{end}}</div>
     <svg viewBox="0 0 320 106" xmlns="http://www.w3.org/2000/svg" data-plot="{{plot}}" data-since="{{.Since}}" data-asof="{{.AsOf}}" role="img" aria-label="{{.Title}} over the range, now {{pct .Percent}}">
       {{if .Reserve}}<rect class="kept" x="28" y="6" width="284" height="{{.KeptHeight}}"/>{{end}}
       <line class="grid" x1="28" x2="312" y1="{{y 0}}" y2="{{y 0}}"/>

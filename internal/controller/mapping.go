@@ -14,9 +14,9 @@ func mapItems[From, To any](items []From, mapping func(From) To) []To {
 	return mapped
 }
 
-func orEmpty(values []string) []string {
+func orEmpty[T any](values []T) []T {
 	if values == nil {
-		return []string{}
+		return []T{}
 	}
 	return values
 }
@@ -59,12 +59,29 @@ func toChartItem(chart model.Chart) api.ChartItem {
 	item := api.ChartItem{ID: chart.ID, Title: chart.Title, Class: chart.Class, Percent: chart.Percent, Lines: orEmpty(chart.Lines),
 		EndX: chart.EndX, EndY: chart.EndY, Reserve: chart.Reserve, KeepY: chart.KeepY, KeepLabelY: chart.KeepLabelY,
 		KeptHeight: chart.KeptHeight, Stop: chart.Stop, StopY: chart.StopY, StopLabelY: chart.StopLabelY, Pace: chart.Pace,
-		PaceWord: chart.PaceWord, Since: chart.Since, AsOf: chart.AsOf, WarnY: chart.WarnY, CriticalY: chart.CriticalY,
+		PaceWord: chart.PaceWord, ResetsAt: chart.ResetsAt, Since: chart.Since, AsOf: chart.AsOf, WarnY: chart.WarnY, CriticalY: chart.CriticalY,
 		Ticks: mapItems(chart.Ticks, func(tick model.ChartTick) api.ChartTickItem { return api.ChartTickItem{X: tick.X, Label: tick.Label} })}
 	if segment := chart.Schedule; segment != nil {
 		item.Schedule = &api.ChartSegmentItem{X1: segment.X1, Y1: segment.Y1, X2: segment.X2, Y2: segment.Y2}
 	}
 	return item
+}
+
+func toPoolChartItem(pool model.PoolChart) api.PoolChartItem {
+	return api.PoolChartItem{ID: pool.ID, Kind: pool.Kind, Window: pool.Window, Title: pool.Title, Available: pool.Available,
+		Budget: pool.Budget, BudgetY: pool.BudgetY, NowX: pool.NowX, Since: pool.Since, AsOf: pool.AsOf, Until: pool.Until,
+		Bands: mapItems(pool.Bands, func(band model.PoolBand) api.PoolBandItem {
+			return api.PoolBandItem{AccountID: band.AccountKey, Email: band.Email, Plan: band.Plan, Weight: band.Weight,
+				Available: band.Available, Points: band.Points}
+		}),
+		Ticks: mapItems(pool.Ticks, func(tick model.ChartTick) api.ChartTickItem { return api.ChartTickItem{X: tick.X, Label: tick.Label} }),
+		Resets: mapItems(pool.Resets, func(reset model.PoolReset) api.PoolResetItem {
+			return api.PoolResetItem{X: reset.X, At: reset.At, AccountID: reset.AccountKey, Email: reset.Email, Window: reset.Window,
+				Ahead: reset.Ahead, Frees: reset.Frees}
+		}),
+		Columns: mapItems(pool.Columns, func(column model.PoolColumn) api.PoolColumnItem {
+			return api.PoolColumnItem{X: column.X, At: column.At, Values: orEmpty(column.Values)}
+		})}
 }
 
 func toUserItem(user model.User) api.UserItem {

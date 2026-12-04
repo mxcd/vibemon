@@ -1,10 +1,10 @@
 <script setup lang="ts">
 // One limit window over the range, drawn from the server's geometry (webchart.go, viewBox
 // 0 0 320 106): the grid, the 80 and 95 lines outside the kept band, the reserve's band and line,
-// the pool's stop, the window's schedule, the usage line and its end.
+// the pool's stop, the window's schedule, the usage line and its end; the reset under the title.
 import { computed } from 'vue'
 import type { ChartItem } from '@/api/types'
-import { percent } from '@/dates'
+import { percent, until, weekdayTime } from '@/dates'
 
 const props = defineProps<{ chart: ChartItem }>()
 const plotX0 = 28
@@ -20,6 +20,7 @@ const severity = computed(() => (props.chart.class !== '' ? `chart--${props.char
       <b>{{ chart.title }}</b>
       <span v-if="pace" class="chart__pace">{{ pace }}</span>
       <span class="chart__percent">{{ percent(chart.percent) }}</span>
+      <span v-if="chart.resetsAt" class="chart__resets">resets {{ weekdayTime(chart.resetsAt) }} · {{ until(chart.resetsAt) }}</span>
     </figcaption>
     <svg viewBox="0 0 320 106" role="img" :aria-label="`${chart.title} over the range, now ${percent(chart.percent)}`">
       <rect v-if="chart.reserve > 0" class="chart__kept" :x="plotX0" y="6" :width="plotX1 - plotX0" :height="chart.keptHeight" />
@@ -46,7 +47,8 @@ const severity = computed(() => (props.chart.class !== '' ? `chart--${props.char
 
 <style scoped>
 .chart { margin: 0; padding: var(--ui-space-3); border: var(--ui-border-width) solid var(--ui-border); border-radius: var(--ui-radius-card); background: var(--ui-surface); }
-.chart__top { display: flex; gap: var(--ui-space-2); align-items: baseline; margin-block-end: var(--ui-space-2); font-size: var(--ui-text-sm); }
+.chart__top { display: flex; flex-wrap: wrap; gap: var(--ui-space-1) var(--ui-space-2); align-items: baseline; margin-block-end: var(--ui-space-2); font-size: var(--ui-text-sm); }
+.chart__resets { flex-basis: 100%; color: var(--ui-muted); font-size: var(--ui-text-xs); }
 .chart__pace { color: var(--ui-muted); }
 .chart__percent { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
 svg { display: block; inline-size: 100%; block-size: auto; font-size: var(--ui-text-xs); }

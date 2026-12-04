@@ -583,35 +583,68 @@ func codexEmailOfHome(home string) string {
 	return parts[len(parts)-1]
 }
 
-// Charts is the rundown of every account over the range (model.ChartRanges; another reads as the
-// default) for the gauges (session, weekly, model), drawn as the loopback dashboard draws it. The
+// Rundown is the rundown of the accounts uses lets the viewer see, over the range
+// (model.ChartRanges; another reads as the default): a chart per account and gauge (session, weekly,
+// model), drawn as the loopback dashboard draws it, and the pool chart per kind and window. The
 // history is read on ctx, the request's.
-func (s *Serve) Charts(ctx context.Context, rangeID string, gauges []string) ([]model.ChartRow, error) {
+func (s *Serve) Rundown(ctx context.Context, rangeID string, gauges []string, uses func(key string) bool) (*model.Rundown, error) {
 	state := s.server.mon.shown()
 	keyOf := map[string]string{}
 	for _, a := range state.Accounts {
 		keyOf[a.Kind+"/"+strings.ToLower(a.Email)] = a.UUID
 	}
-	rows, err := cachedCharts(ctx, state, known(chartGauges, gauges), rangeOf(rangeID), s.server.now(), true)
+	r, now := rangeOf(rangeID), s.server.now()
+	rows, err := cachedCharts(ctx, state, known(chartGauges, gauges), r, now, true)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]model.ChartRow, 0, len(rows))
+	pools, err := cachedPools(ctx, state, r, now, true, uses)
+	if err != nil {
+		return nil, err
+	}
+	out := &model.Rundown{}
 	for _, row := range rows {
-		converted := model.ChartRow{AccountKey: keyOf[row.Kind+"/"+strings.ToLower(row.Email)], Email: row.Email, Kind: row.Kind}
+		key := keyOf[row.Kind+"/"+strings.ToLower(row.Email)]
+		if !uses(key) {
+			continue
+		}
+		converted := model.ChartRow{AccountKey: key, Email: row.Email, Kind: row.Kind}
 		for _, c := range row.Charts {
 			converted.Charts = append(converted.Charts, modelChart(c))
 		}
-		out = append(out, converted)
+		out.Rows = append(out.Rows, converted)
+	}
+	for _, p := range pools {
+		out.Pools = append(out.Pools, modelPool(p))
 	}
 	return out, nil
+}
+
+func modelPool(p poolChart) model.PoolChart {
+	converted := model.PoolChart{ID: p.ID, Kind: p.Kind, Window: p.Window, Title: p.Title, Available: p.Available,
+		Budget: p.Budget, BudgetY: p.BudgetY, NowX: p.NowX, Since: p.Since, AsOf: p.AsOf, Until: p.Until}
+	for _, b := range p.Bands {
+		converted.Bands = append(converted.Bands, model.PoolBand{AccountKey: b.Key, Email: b.Email, Plan: b.Plan,
+			Weight: b.Weight, Available: b.Available, Points: b.Points})
+	}
+	for _, t := range p.Ticks {
+		converted.Ticks = append(converted.Ticks, model.ChartTick{X: t.X, Label: t.Label})
+	}
+	for _, r := range p.Resets {
+		converted.Resets = append(converted.Resets, model.PoolReset{X: r.X, At: r.At, AccountKey: r.Key, Email: r.Email,
+			Window: r.Window, Ahead: r.Ahead, Frees: r.Frees})
+	}
+	for _, c := range p.Columns {
+		converted.Columns = append(converted.Columns, model.PoolColumn{X: c.X, At: c.At, Values: slices.Clone(c.Values)})
+	}
+	return converted
 }
 
 func modelChart(c chart) model.Chart {
 	converted := model.Chart{ID: c.ID, Title: c.Title, Class: c.Class, Percent: c.Percent,
 		Lines: slices.Clone(c.Lines), EndX: c.EndX, EndY: c.EndY, Reserve: c.Reserve, KeepY: c.KeepY,
 		KeepLabelY: c.KeepLabelY, Stop: c.Stop, StopY: c.StopY, StopLabelY: c.StopLabelY, Pace: c.Pace.Text,
-		PaceWord: c.Pace.Word, Since: c.Since, AsOf: c.AsOf}
+		PaceWord: c.Pace.Word, ResetsAt: c.ResetsAt, Since: c.Since, AsOf: c.AsOf}
 	if c.Reserve > 0 {
 		converted.KeptHeight = c.KeptHeight()
 	}
