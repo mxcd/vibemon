@@ -129,7 +129,8 @@ func TestPlanWeight(t *testing.T) {
 	for _, tc := range []struct {
 		kind, plan string
 		want       float64
-	}{{kindClaude, "Ultra", 20}, {kindClaude, "Max", 5}, {kindClaude, "Pro", 1}, {kindClaude, "Team · Premium seat", 1}, {kindCodex, "ChatGPT · pro", 1}} {
+	}{{kindClaude, "Ultra", 20}, {kindClaude, "Max", 5}, {kindClaude, "Pro", 1}, {kindClaude, "Team · Premium seat", 1},
+		{kindClaude, (&Account{SeatTier: "team_tier_1"}).planLabel(), 10}, {kindCodex, "ChatGPT · pro", 1}} {
 		if got := planWeight(tc.kind, tc.plan); got != tc.want {
 			t.Errorf("%s %s: %v, want %v", tc.kind, tc.plan, got, tc.want)
 		}

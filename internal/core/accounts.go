@@ -126,14 +126,7 @@ func (a *Account) planLabel() string {
 		return "ChatGPT · " + a.Plan // the raw plan_type: pro, prolite, plus, team
 	}
 	if seat := strings.ToLower(a.SeatTier); seat != "" {
-		switch seat {
-		case "premium":
-			return "Team · Premium seat"
-		case "standard":
-			return "Team · Standard seat"
-		default:
-			return "Team · " + seat + " seat"
-		}
+		return teamSeatLabel(seat)
 	}
 	tier := strings.ToLower(a.RateTier)
 	switch {
@@ -162,10 +155,28 @@ func (a *Account) planLabel() string {
 	return a.Plan
 }
 
+// teamSeatLabel names a Team seat by the tier the profile reports for it.
+func teamSeatLabel(seat string) string {
+	switch seat {
+	case "premium":
+		return "Team · Premium seat"
+	case "standard":
+		return "Team · Standard seat"
+	}
+	return "Team · " + seat + " seat"
+}
+
 // planWeight is how much an account of the plan planLabel names counts in its pool, against the
 // other accounts of its kind: the multiple of Pro the API's tiers name (max_5x is Max, max_20x is
 // Ultra; MaPa, 04.12.2026). Codex accounts count alike; so does a plan the table does not know.
-// ponytail: a table of guesses from the tier names; a measured or published ratio replaces it.
+//
+// The team_tier_1 seat is measured, not named: from 04.12. to 10.12.2026 vibemon.mxcd.de metered
+// 11 USD at list prices for each percent of its week, and 20 to 24 USD for each of four Ultra
+// accounts, so it counts half an Ultra. Counted as 1 beside those four, its reset gave back 1 % of
+// the pool where it gives back 11 %. A floor: what the account spends off the server is in its
+// percent, not in the metered cost.
+// ponytail: a table of guesses from the tier names and one measurement; a measured or published
+// ratio per plan replaces it.
 func planWeight(kind, plan string) float64 {
 	if kind != kindClaude {
 		return 1
@@ -173,6 +184,8 @@ func planWeight(kind, plan string) float64 {
 	switch plan {
 	case "Ultra":
 		return 20
+	case teamSeatLabel("team_tier_1"):
+		return 10
 	case "Max":
 		return 5
 	}
