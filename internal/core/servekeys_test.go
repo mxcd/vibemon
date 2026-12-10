@@ -149,12 +149,12 @@ func TestServeKeyRefusals(t *testing.T) {
 	}
 }
 
-// Review round 1, finding 19: one key runs at most keyRunsMaximum sessions at once.
+// Review round 1, finding 19: one key runs at most keyRuns sessions at once, as server.json sets it.
 func TestServeKeysBoundTheirRuns(t *testing.T) {
 	s, _ := proxyServe(t, claudeLogins("a@x.io"), ordered(nil, "a@x.io"), nil)
 	var reads atomic.Int32
 	s.keys = keyAdmission(&reads, nil)
-	for i := range keyRunsMaximum {
+	for i := range s.cfg.KeyRuns {
 		if w := sendWithKey(s, "vmk_ada", fmt.Sprintf("session-%d", i)); w.Code != 200 {
 			t.Fatalf("session %d: %d", i, w.Code)
 		}
@@ -213,7 +213,7 @@ func TestServeKeysBoundCountsARunComingBack(t *testing.T) {
 		r.LastAt = time.Now().Add(-2 * runIdle) // gone idle
 	}
 	s.mu.Unlock()
-	for i := range keyRunsMaximum {
+	for i := range s.cfg.KeyRuns {
 		if w := sendWithKey(s, "vmk_ada", fmt.Sprintf("new-%d", i)); w.Code != 200 {
 			t.Fatalf("session %d: %d", i, w.Code)
 		}
@@ -270,7 +270,7 @@ func TestServeKeyBoundsAnswerAsThrottles(t *testing.T) {
 		for reason, fill := range map[string]func(s *server){
 			"user-busy": func(s *server) { s.userInflight["user-bob"] = s.cfg.UserInflight },
 			"key-runs": func(s *server) {
-				for i := range keyRunsMaximum {
+				for i := range s.cfg.KeyRuns {
 					s.runs[keyWorker("key-bob", fmt.Sprint(i))] = &run{UserID: "user-bob", APIKeyID: "key-bob",
 						LastAt: time.Now(), Expires: time.Now().Add(keyRunIdle).Unix()}
 				}

@@ -342,6 +342,7 @@ func TestServeConfigErrors(t *testing.T) {
 		{"usageKeepDays", "usageKeepDays: removed", func(d map[string]any) { d["usageKeepDays"] = 30 }},
 		{"runInflight 0", "runInflight", func(d map[string]any) { d["runInflight"] = 0 }},
 		{"userInflight 0", "userInflight", func(d map[string]any) { d["userInflight"] = 0 }},
+		{"keyRuns 0", "keyRuns", func(d map[string]any) { d["keyRuns"] = 0 }},
 		{"bodySeconds 0", "bodySeconds", func(d map[string]any) { d["bodySeconds"] = 0 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -368,7 +369,7 @@ func TestServeConfigErrors(t *testing.T) {
 			t.Fatal(err)
 		}
 		if cfg.RunsPerAccount != 3 || cfg.RunInflight != 16 || cfg.MaxInflight != 4 || cfg.DrainSeconds != 100 ||
-			cfg.UserInflight != 16 || cfg.BodySeconds != 60 {
+			cfg.UserInflight != 16 || cfg.KeyRuns != 32 || cfg.BodySeconds != 60 {
 			t.Errorf("loaded %+v", cfg)
 		}
 		missing, err := loadServerConfig(filepath.Join(t.TempDir(), "none.json"))

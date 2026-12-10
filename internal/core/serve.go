@@ -35,10 +35,15 @@ type serverConfig struct {
 	RunsPerAccount int    `json:"runsPerAccount"`
 	RunInflight    int    `json:"runInflight"`
 	UserInflight   int    `json:"userInflight"` // a user's keys together, every session
-	MaxInflight    int    `json:"maxInflight"`
-	BodySeconds    int    `json:"bodySeconds"` // from the headers to the body's end
-	DrainSeconds   int    `json:"drainSeconds"`
-	PricesFile     string `json:"pricesFile"`
+	// KeyRuns bounds the live runs of one key (review round 1, finding 19): every new session id makes
+	// a run, and a run fills an account's share of live runs and lives in runs.json. It bounds how many
+	// sessions a key keeps, not how much it sends: what a user's keys have in flight together is
+	// bounded by userInflight (review round 7), and one session's by runInflight.
+	KeyRuns      int    `json:"keyRuns"`
+	MaxInflight  int    `json:"maxInflight"`
+	BodySeconds  int    `json:"bodySeconds"` // from the headers to the body's end
+	DrainSeconds int    `json:"drainSeconds"`
+	PricesFile   string `json:"pricesFile"`
 
 	prices *priceTable // the embedded prices.json, or pricesFile
 }
@@ -78,7 +83,7 @@ func webOK(addr string) bool {
 // loadServerConfig reads server.json and everything it points at, once at start; a missing file is
 // the defaults. Every error names the field it is about.
 func loadServerConfig(path string) (*serverConfig, error) {
-	cfg := &serverConfig{Listen: ":6661", Ops: ":6663", RunsPerAccount: 3, RunInflight: 16, UserInflight: 16, MaxInflight: 64,
+	cfg := &serverConfig{Listen: ":6661", Ops: ":6663", RunsPerAccount: 3, RunInflight: 16, UserInflight: 16, KeyRuns: 32, MaxInflight: 64,
 		BodySeconds: 60, DrainSeconds: 100}
 	raw, err := os.ReadFile(path)
 	switch {
@@ -114,6 +119,8 @@ func loadServerConfig(path string) (*serverConfig, error) {
 		return nil, fail("runInflight", "below 1")
 	case cfg.UserInflight < 1:
 		return nil, fail("userInflight", "below 1")
+	case cfg.KeyRuns < 1:
+		return nil, fail("keyRuns", "below 1")
 	case cfg.MaxInflight < 1:
 		return nil, fail("maxInflight", "below 1")
 	case cfg.BodySeconds < 1:

@@ -54,12 +54,6 @@ type runTokenKey struct{}
 // keyRunIdle is how long a key's run lives after its last request: then it is over.
 const keyRunIdle = 24 * time.Hour
 
-// keyRunsMaximum bounds the live runs of one key (review round 1, finding 19): every new session id
-// makes a run, and a run fills an account's share of live runs and lives in runs.json. It bounds how
-// many sessions a key keeps, not how much it sends: what a user's keys have in flight together is
-// bounded by userInflight (review round 7), and one session's by runInflight.
-const keyRunsMaximum = 32
-
 // usableFor caches a user's usable accounts briefly: pick runs per request and per move, and a share
 // taken back reaches the next request at most this late.
 const usableFor = 5 * time.Second
@@ -202,7 +196,8 @@ func (s *server) placeableFor(ctx context.Context, worker string) (func(key stri
 
 // enterAs is enter for a key's run: the run records its user and key, and lives keyRunIdle after
 // its last request. It answers the refusal's reason, "" when the request may go on: user-busy when
-// the user's keys have userInflight requests in flight, key-runs above the key's bound of live runs,
+// the user's keys have userInflight requests in flight, key-runs above the key's bound of live runs
+// (keyRuns),
 // run-busy when the session has runInflight in flight.
 func (s *server) enterAs(tok runToken, userID, keyID string) string {
 	now := s.now()
@@ -223,7 +218,7 @@ func (s *server) enterAs(tok runToken, userID, keyID string) string {
 				live++
 			}
 		}
-		if live >= keyRunsMaximum {
+		if live >= s.cfg.KeyRuns {
 			return "key-runs"
 		}
 	}
@@ -243,7 +238,7 @@ func (s *server) enterAs(tok runToken, userID, keyID string) string {
 
 // enterLease is enter for a lease token's run: runInflight requests in flight per token and the
 // server's maxInflight bound it, never userInflight (every token of a factory belongs to one user,
-// which would cap the whole factory at it) nor keyRunsMaximum (the bound of 256 live tokens per user
+// which would cap the whole factory at it) nor keyRuns (the bound of 256 live tokens per user
 // replaces it). It answers run-busy, or "" when the request may go on.
 func (s *server) enterLease(tok runToken, userID string) string {
 	now := s.now()

@@ -4,6 +4,7 @@
   "runsPerAccount": 3,
   "runInflight": 16,
   "userInflight": 16,
+  "keyRuns": 32,
   "maxInflight": 64,
   "drainSeconds": 100
 }

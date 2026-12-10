@@ -611,12 +611,13 @@ reports) is refused with what replaced them.
 | `runsPerAccount` | 3 | live runs per subscription account before the next one is used; 0 means no bound; a key account has none |
 | `runInflight` | 16 | requests of one run (a key's session, a lease token) in flight at once; above it 429 with `Retry-After: 1` |
 | `userInflight` | 16 | requests of one user's keys in flight together (not its lease tokens'); above it 429 |
+| `keyRuns` | 32 | live sessions one API key keeps (a session is live for 30 minutes after its last request); a new one above it gets 429 "too many sessions of this API key" |
 | `maxInflight` | 64 | requests in flight on the listener; above it 503. Times the largest body (32 MiB) it bounds memory |
 | `drainSeconds` | 100 | how long SIGTERM waits for streams before it closes them |
 | `bodySeconds` | 60 | how long a request's body may take to arrive after its headers; then 408 |
 | `pricesFile` | empty | replaces the embedded `prices.json` |
 
-Their defaults need no file: a key keeps at most 32 sessions, a user at most 256 live lease tokens.
+Their defaults need no file. A user keeps at most 256 live lease tokens.
 Above the server's bound a request gets 503, above the others 429, and the client retries. A request's body has `bodySeconds` (60) from its headers to
 arrive, or the request ends with 408; the answer then streams for as long as it takes.
 
