@@ -135,6 +135,9 @@ ChatGPT logins are a second account kind and share none of the Claude machinery.
   - a 400, 401 or 403 from the refresh is re-auth (rule 4): that account is benched for a day and the
     proxy moves on.
 
+  `serve`'s test prompt (`startWindow` in `spread.go`) sends with a pooled login and refreshes
+  nothing: a token about to expire waits for the poll's refresh.
+
   The usage poll and `exec` still never refresh: the poll runs every tick for every account, and
   codex itself neither locks nor writes atomically, so every refresh is a rotation a running codex
   could race. The email and plan always come from the usage endpoint, never from what the user
@@ -183,6 +186,7 @@ splitting it would rewrite the credential rules above). `cmd/vibemon/main.go` is
 | `serve.go` | `vibemon serve`: `server.json` (`loadServerConfig`, `serverConfigPath`; `removedFields` refuses the run token endpoints of v0.5), the admission of a request (an API key or a lease token, else 401), the two listeners, `serve.lock`, the drain on SIGTERM, `loadState` (a vault that does not parse refuses the start) |
 | `servekeys.go` | the proxy's two credentials, both a user's: `KeyAdmission` (cmd/vibemon wires it to the database), `serveKey` (a key's session is a run; `userInflight`, `keyRuns`), `serveLease` (a lease token is one run whose id is the token's; only `runInflight`; a lapsed lease 503, a revoked or unknown token 401), `runToken` (the run an admitted request carries in its context), `placeable` |
 | `runs.go` | the run table under `server.mu` (a leaf lock): `pick` (an account per run, `runsPerAccount`, a codex run keeps its sort), the ranking cache, totals and spend, a lease run's usage not yet in the database (`Pending`), the unmetered answers, `retain` (lets the runs that are over go, once a minute), `runs.json` (a torn one is set aside: `resetRuns`) |
+| `spread.go` | `vibemon serve` spreading the weekly windows of its ChatGPT logins across the week: `weeklyIdle` (no window runs: wham reports a whole window from the poll), `planStart` and `planWindows` (a start apart from the other accounts' resets, kept in `fleet.json` as `WindowStart`), `windowHeld` (rank puts a held account of the auto slot behind the others, `pickFor` takes it only when no other is left), `spreadLoop` once a minute, `startWindow` (the test prompt; never refreshes a login) |
 | `serveproxy.go` | the server's `RoundTripper`: the credential per account kind, `freshOAuth`, URL and `Host` per attempt, limit and 401 handling, the answer's header strip, standing from headers |
 | `meter.go` | the usage parsers (Anthropic and OpenAI, stream and JSON), `priceOf`, `costMicroUSD`, the embedded `prices.json` |
 | `metrics.go` | the hand-written Prometheus registry, its counters, and the gauges set at each scrape (`collectGauges`) |
@@ -389,6 +393,9 @@ Linux has only run in a `golang` container (tests, and an offline smoke of the C
 headless start): unverified are a real `claude auth login` plus `capture` on a Linux box, the systemd
 unit under linger, and when a session off the proxy notices a switched `.credentials.json` (the
 bundle drops its cached token on an mtime change, but when a running session checks is not known,
-so the restart advice stands). `vibemon serve` has run against local stand-ins and in its image (both platforms, read-only, every capability dropped) only; its checks C1 to C15
+so the restart advice stands). The spread of the ChatGPT windows (`spread.go`) has run against local stand-ins only, but for the
+test prompt's shape, which chatgpt.com answered on 10.12.2026 (200, 18 tokens in): that the prompt
+starts an idle account's window is read from real requests doing so, and the README's C19 settles
+it. `vibemon serve` has run against local stand-ins and in its image (both platforms, read-only, every capability dropped) only; its checks C1 to C15
 are open, each with what settles it, in the README's "What has been checked, what is open", and a
 line leaves that table when its check holds.

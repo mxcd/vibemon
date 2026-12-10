@@ -101,7 +101,9 @@ func (e *noAccountError) Error() string {
 
 // pick returns the account that answers worker now, never one in refused (plan 8.2): the run's own
 // account while the ranking still offers it, else the first in the order below its bound of live
-// runs, else the one with the fewest. The run's account is recorded as the one picked.
+// runs, else the one with the fewest. An account whose window is held for its start (spread.go)
+// answers only when no other is left, however many runs the others carry. The run's account is
+// recorded as the one picked.
 func (s *server) pick(worker, kind, family string, refused map[string]bool) (*Account, error) {
 	return s.pickFor(worker, kind, family, refused, nil)
 }
@@ -124,7 +126,7 @@ func (s *server) pickFor(worker, kind, family string, refused map[string]bool, p
 		isKey := cur.APIKey != ""
 		sort = &isKey
 	}
-	var order []*Account
+	var order, held []*Account
 	for _, c := range view.runnable {
 		a := c.Account
 		if refused[a.UUID] || now.Before(s.benchedHere[a.UUID]) || sort != nil && (a.APIKey != "") != *sort ||
@@ -134,7 +136,14 @@ func (s *server) pickFor(worker, kind, family string, refused map[string]bool, p
 		if a.UUID == r.Account {
 			return a, nil
 		}
-		order = append(order, a)
+		if c.Held {
+			held = append(held, a)
+		} else {
+			order = append(order, a)
+		}
+	}
+	if len(order) == 0 {
+		order = held
 	}
 	live := s.liveCountsLocked(worker, now)
 	choose := func(a *Account) (*Account, error) {

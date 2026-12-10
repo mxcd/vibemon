@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
@@ -45,7 +46,10 @@ type fleetState struct {
 	// InReserve is, by vault key and gauge label, when a window's usage first reached the account's
 	// reserve: where its rundown starts (keep). Noted by every poll, dropped after the window's reset.
 	InReserve map[string]map[string]reserveEntry `json:"inReserve,omitempty"`
-	Updated   time.Time                          `json:"updated"`
+	// WindowStart is, by vault key, when vibemon serve starts the next weekly window of a ChatGPT login
+	// on which none runs (spread.go): until then the account is held. Written by serve alone.
+	WindowStart map[string]time.Time `json:"windowStart,omitempty"`
+	Updated     time.Time            `json:"updated"`
 }
 
 // reserveEntry is the moment a window's usage reached the reserve, and which window it was: the one
@@ -318,13 +322,17 @@ func exclusiveLock(path string) (release func(), err error) {
 // --- picking ----------------------------------------------------------------
 
 type candidate struct {
-	Account  *Account
-	Usage    *Usage
-	Reason   string    // why it was passed over, empty when runnable
-	Until    time.Time // when a passed-over account comes back, zero if unknown
-	window   string    // the API's name for the window Until ends (five_hour, seven_day); "" for a bench
-	Pooled   bool      // placed by the auto slot rather than named in the list
-	standing           // under its budget: what the auto slot orders it by
+	Account *Account
+	Usage   *Usage
+	Reason  string    // why it was passed over, empty when runnable
+	Until   time.Time // when a passed-over account comes back, zero if unknown
+	window  string    // the API's name for the window Until ends (five_hour, seven_day); "" for a bench
+	Pooled  bool      // placed by the auto slot rather than named in the list
+	// Held: serve holds the account's next weekly window for its planned start (spread.go), so it
+	// goes behind every account that is not held and answers only when none of them can. Only an
+	// account the auto slot placed is held: a list that names an account is its user's word.
+	Held     bool
+	standing // under its budget: what the auto slot orders it by
 }
 
 // kindAll asks pick for both kinds at once; rank itself always runs one kind.
@@ -386,31 +394,34 @@ func rank(v Vault, p prefs, st *fleetState, o pickOptions) (runnable, skipped []
 	if o.Kind == "" {
 		o.Kind = kindClaude
 	}
-	cands := judgeAll(v, p, st, o, time.Now())
+	now := time.Now()
+	cands := judgeAll(v, p, st, o, now)
 	listed, project := p.orderSource(v, o.Dir, o.Kind)
 	keys := rankAccounts(listed, keysOfKind(v, o.Kind), cands, o.Current)
-	if o.Server {
-		// The auto slot would place a key by its reset (it has none) and key, ahead of a token-only
-		// account that has no reset before its first answer either: a key the list does not name
-		// goes behind every other account instead, each group in its order.
-		loose := func(k string) bool { return v[k] != nil && v[k].APIKey != "" && !slices.Contains(listed, k) }
-		slices.SortStableFunc(keys, func(a, b string) int {
-			switch la, lb := loose(a), loose(b); {
-			case la == lb:
-				return 0
-			case la:
-				return 1
-			}
-			return -1
-		})
-	}
 	if slices.Contains(listed, autoSlot) {
 		for _, k := range keys {
 			if c := cands[k]; !slices.Contains(listed, k) {
 				c.Pooled = true
+				c.Held = o.Server && st.windowHeld(k, c.Usage, now)
 				cands[k] = c
 			}
 		}
+	}
+	if o.Server {
+		// The auto slot would place a key by its reset (it has none) and key, ahead of a token-only
+		// account that has no reset before its first answer either: a key the list does not name
+		// goes behind every other account instead, and a held account behind those that are not,
+		// each group in its order.
+		behind := func(k string) int {
+			switch {
+			case v[k] != nil && v[k].APIKey != "" && !slices.Contains(listed, k):
+				return 2
+			case cands[k].Held:
+				return 1
+			}
+			return 0
+		}
+		slices.SortStableFunc(keys, func(a, b string) int { return cmp.Compare(behind(a), behind(b)) })
 	}
 	if o.Only != "" {
 		keys = nil

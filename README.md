@@ -616,10 +616,41 @@ reports) is refused with what replaced them.
 | `drainSeconds` | 100 | how long SIGTERM waits for streams before it closes them |
 | `bodySeconds` | 60 | how long a request's body may take to arrive after its headers; then 408 |
 | `pricesFile` | empty | replaces the embedded `prices.json` |
+| `spreadWindows` | true | spread the weekly windows of the ChatGPT logins across the week ([below](#spreading-the-weekly-windows-of-chatgpt-logins)) |
+| `spreadModel` | empty | the model the spread's test prompts ask; empty asks upstream's model list and takes its first |
 
 Their defaults need no file. A user keeps at most 256 live lease tokens.
 Above the server's bound a request gets 503, above the others 429, and the client retries. A request's body has `bodySeconds` (60) from its headers to
 arrive, or the request ends with 408; the answer then streams for as long as it takes.
+
+### Spreading the weekly windows of ChatGPT logins
+
+A ChatGPT account's weekly window starts with the first request after the last one ran out and
+resets seven days later. Accounts that become fresh together (OpenAI reset every account on
+03.12.2026; one busy morning does the same) reset together from then on. Such a pool is dry for days
+once it is spent, and a quiet stretch's allowance is lost in one reset.
+
+So `serve` places the windows itself, once a minute:
+
+- A window that ran out gets a start: at once when its reset then lies a week's share per account
+  (a third of a week with three logins) from every other account's reset, otherwise as early as it
+  does, at most a week less that share later. A start is only pushed back while four hours of wait
+  buy at least one hour more distance.
+- At its start the account gets one test prompt (one word, the first model upstream lists, about
+  20 tokens), which is what makes the window run. A window whose reset already lies apart is so
+  started the minute it ran out, and no allowance waits for the first request.
+- Until its start the account is held: it comes behind every account that is not held and answers
+  only when none of them can, however many runs they carry. No request is refused for the spread; a
+  request a held account answers starts its window early. An account the order names keeps its
+  place.
+- The log names every hold and every prompt, `vibemon_window_prompts_total` counts the prompts.
+  `"spreadWindows": false` turns it off and drops the planned starts.
+
+Claude accounts are not spread: their week resets at a fixed slot per account whatever is sent.
+[`hack/sim/reset_stagger.py`](hack/sim/reset_stagger.py) is the simulation behind this: evenly
+spread resets serve the same in steady weeks and 5 to 6 points more of the demand when quiet and
+busy stretches alternate near the pool's limit, and the longest stretch without any allowance drops
+from about four days to under two.
 
 ### Users, accounts and keys
 
@@ -1033,6 +1064,7 @@ the checks that need a real upstream, a real session, a real IdP or a cluster ha
 | C16 a real IdP: the login, an admin by `VIBEMON_ADMIN_EMAILS`, an inference key from a Mac | a Keycloak client as in [Run it](#run-it); a sign-in, a key, `vibemon remote status` and one `claude -p` through `vibemon remote env` |
 | C17 a Mac's accounts moved through the API | [Moving accounts to a server](#moving-accounts-to-a-server) with one real account of each kind |
 | C18 the release workflow | the first tag `v*`: the image's tags on ghcr.io and the release's binaries |
+| C19 the test prompt starts a ChatGPT login's weekly window, and the windows end up apart | an account at 0 % with no window: after its prompt (`vibemon_window_prompts_total{outcome="ok"}`) the next poll shows a reset seven days after the prompt; after two weeks the resets of the logins lie apart |
 
 ## How it works
 

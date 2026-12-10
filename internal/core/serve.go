@@ -44,6 +44,10 @@ type serverConfig struct {
 	BodySeconds  int    `json:"bodySeconds"` // from the headers to the body's end
 	DrainSeconds int    `json:"drainSeconds"`
 	PricesFile   string `json:"pricesFile"`
+	// SpreadWindows spreads the weekly windows of the ChatGPT logins across the week (spread.go);
+	// SpreadModel is the model its test prompts ask, empty for the first one upstream lists.
+	SpreadWindows bool   `json:"spreadWindows"`
+	SpreadModel   string `json:"spreadModel"`
 
 	prices *priceTable // the embedded prices.json, or pricesFile
 }
@@ -84,7 +88,7 @@ func webOK(addr string) bool {
 // the defaults. Every error names the field it is about.
 func loadServerConfig(path string) (*serverConfig, error) {
 	cfg := &serverConfig{Listen: ":6661", Ops: ":6663", RunsPerAccount: 3, RunInflight: 16, UserInflight: 16, KeyRuns: 32, MaxInflight: 64,
-		BodySeconds: 60, DrainSeconds: 100}
+		BodySeconds: 60, DrainSeconds: 100, SpreadWindows: true}
 	raw, err := os.ReadFile(path)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -204,6 +208,7 @@ type server struct {
 	spend          map[string]monthSpend    // by vault key of a key account
 	unpricedSeen   map[string]bool          // models logged as unpriced since the start
 	standingAt     map[string]time.Time     // by vault key: when headers last wrote its windows
+	promptedAt     map[string]time.Time     // by vault key: when its window's test prompt was last sent (spread.go)
 	scrapeMu       sync.Mutex               // one /metrics at a time (collect, then render)
 	inflightOf     map[string]*atomic.Int64 // by harness, for the gauge; fixed keys, so read without a lock
 	// app serves every path of the public listener the harnesses do not use: the dashboard and its
@@ -225,7 +230,7 @@ type server struct {
 func newServer(cfg *serverConfig) *server {
 	s := &server{cfg: cfg, metrics: newMetrics(), now: time.Now, upstream: defaultUpstream, next: http.DefaultTransport,
 		runs: map[string]*run{}, rankings: map[string]rankView{}, benchedHere: map[string]time.Time{},
-		spend: map[string]monthSpend{}, unpricedSeen: map[string]bool{}, standingAt: map[string]time.Time{},
+		spend: map[string]monthSpend{}, unpricedSeen: map[string]bool{}, standingAt: map[string]time.Time{}, promptedAt: map[string]time.Time{},
 		usable: map[string]usableAccounts{}, userInflight: map[string]int{}, bodyWait: time.Duration(cfg.BodySeconds) * time.Second}
 	s.backend = s.proxyHandler()
 	s.inflightOf = map[string]*atomic.Int64{kindClaude: {}, kindCodex: {}}
@@ -422,6 +427,7 @@ func (s *server) run(ctx, cut context.Context, public, ops net.Listener) error {
 	errs := make(chan error, 2)
 	go func() { errs <- pub.Serve(public) }()
 	go func() { errs <- opsSrv.Serve(ops) }()
+	go s.spreadLoop(ctx)
 	saved, saverDone := make(chan struct{}), make(chan struct{})
 	go func() { // runs.json at most once a second, the runs that are over let go once a minute
 		defer close(saverDone)

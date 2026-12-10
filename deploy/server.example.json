@@ -6,5 +6,6 @@
   "userInflight": 16,
   "keyRuns": 32,
   "maxInflight": 64,
-  "drainSeconds": 100
+  "drainSeconds": 100,
+  "spreadWindows": true
 }

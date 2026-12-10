@@ -305,3 +305,20 @@ From `feat/server-api-oidc`, 03.12.2026. One line each: what stays open and why 
   queued behind the history read in progress. Waited: each read under the lock is bounded (10 s for
   a connection, 30 s per statement) and takes milliseconds in practice. Fix: a channel-based lock
   that selects on `ctx.Done()`, and a context check before a cache hit returns.
+
+## The dashboard does not say that a ChatGPT login's window is held
+
+From the spread of the weekly windows (`spread.go`, 10.12.2026).
+
+`serve` holds a ChatGPT login whose window ran out until its planned start: the account comes last
+and takes no run while another can. The dashboard shows it as any idle account at 0 %, so nothing
+on the page says why it gets no work or when its window starts; only the log does ("held until
+...") and `fleet.json` (`windowStart`).
+
+Why it waited: the hold changes no number the page shows, and the field needs the whole path
+(`model.PoolAccount`, the API item, the generated client, the Accounts and Overview pages, a browser
+test).
+
+Fix: a `HeldUntil` on `panelAccount` from `fleetState.windowHeld` in the server's poll, passed
+through `Serve.Accounts` to the API, and a line under the account's weekly bar ("window starts
+Sa 12.12. 18:59, held until then").

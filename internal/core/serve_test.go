@@ -369,8 +369,12 @@ func TestServeConfigErrors(t *testing.T) {
 			t.Fatal(err)
 		}
 		if cfg.RunsPerAccount != 3 || cfg.RunInflight != 16 || cfg.MaxInflight != 4 || cfg.DrainSeconds != 100 ||
-			cfg.UserInflight != 16 || cfg.KeyRuns != 32 || cfg.BodySeconds != 60 {
+			cfg.UserInflight != 16 || cfg.KeyRuns != 32 || cfg.BodySeconds != 60 || !cfg.SpreadWindows || cfg.SpreadModel != "" {
 			t.Errorf("loaded %+v", cfg)
+		}
+		off, err := loadServerConfig(serveConfigFile(t, func(d map[string]any) { d["spreadWindows"] = false }))
+		if err != nil || off.SpreadWindows {
+			t.Errorf("spreadWindows false: %+v %v", off, err)
 		}
 		missing, err := loadServerConfig(filepath.Join(t.TempDir(), "none.json"))
 		if err != nil || missing.Listen != ":6661" || missing.MaxInflight != 64 {

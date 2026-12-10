@@ -38,6 +38,7 @@ var metricKinds = map[string][2]string{
 	"vibemon_account_needs_login":         {"gauge", "1 when the account's credential must be renewed or replaced, by harness and account."},
 	"vibemon_account_window_percent":      {"gauge", "Utilisation of the account's limit windows, by harness, account and window (session, weekly)."},
 	"vibemon_state_reset_total":           {"counter", "State files that did not parse, set aside at start, by file."},
+	"vibemon_window_prompts_total":        {"counter", "Test prompts sent to start an account's weekly window at its planned start, by harness, account and outcome (ok, failed)."},
 }
 
 func newMetrics() *metrics {
