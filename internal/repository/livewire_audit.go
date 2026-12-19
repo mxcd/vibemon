@@ -62,7 +62,8 @@ func attempted(mutation string) string {
 		"shareAccount": "share an account", "unshareAccount": "take an account back", "setOrder": "set an order",
 		"refreshUsage": "poll the accounts", "createApiKey": "issue an API key", "revokeApiKey": "revoke an API key",
 		"setUserRole": "change a role", "setUserActive": "change who may sign in", "mintToken": "mint a lease token",
-		"extendToken": "extend a lease token", "revokeToken": "revoke a lease token",
+		"extendToken": "extend a lease token", "revokeToken": "revoke a lease token", "createLocalUser": "create a local user",
+		"resetPassword": "reset a password", "changePassword": "change their password",
 	}[mutation]; ok {
 		return phrase
 	}

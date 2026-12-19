@@ -199,6 +199,29 @@ export function setUserActive(client: runtime.Client, parameters: SetUserActiveP
   return client.call(calls.setUserActive, parameters, body, options)
 }
 
+export type CreateLocalUserParameters = runtime.NoParameters
+
+/** POST /api/v1/users, answering 201. */
+export function createLocalUser(client: runtime.Client, body: types.CreateLocalUserRequest, options?: runtime.CallOptions): Promise<types.CreatedLocalUserItem> {
+  return client.call(calls.createLocalUser, {}, body, options)
+}
+
+export interface ResetPasswordParameters {
+  id: string
+}
+
+/** POST /api/v1/users/{id}/password, answering 200. */
+export function resetPassword(client: runtime.Client, parameters: ResetPasswordParameters, options?: runtime.CallOptions): Promise<types.PasswordItem> {
+  return client.call(calls.resetPassword, parameters, undefined, options)
+}
+
+export type ChangePasswordParameters = runtime.NoParameters
+
+/** PUT /api/v1/me/password, answering 204. */
+export function changePassword(client: runtime.Client, body: types.ChangePasswordRequest, options?: runtime.CallOptions): Promise<void> {
+  return client.call(calls.changePassword, {}, body, options)
+}
+
 /** Every mutation, for LiveConnection.call (the socket, with its optimistic effect, D36) and runtime.batchCall. */
 export const calls = {
   addAccount: runtime.mutation<AddAccountParameters, types.AddAccountRequest, types.AccountItem>({ name: 'addAccount', method: 'POST', path: '/accounts', pathParameters: [], body: true, content: true }),
@@ -215,6 +238,9 @@ export const calls = {
   revokeToken: runtime.mutation<RevokeTokenParameters, undefined, void>({ name: 'revokeToken', method: 'DELETE', path: '/tokens/{id}', pathParameters: ['id'], body: false, content: false }),
   setUserRole: runtime.mutation<SetUserRoleParameters, types.RoleRequest, types.UserItem>({ name: 'setUserRole', method: 'PUT', path: '/users/{id}/role', pathParameters: ['id'], body: true, content: true }),
   setUserActive: runtime.mutation<SetUserActiveParameters, types.ActiveRequest, types.UserItem>({ name: 'setUserActive', method: 'PUT', path: '/users/{id}/active', pathParameters: ['id'], body: true, content: true }),
+  createLocalUser: runtime.mutation<CreateLocalUserParameters, types.CreateLocalUserRequest, types.CreatedLocalUserItem>({ name: 'createLocalUser', method: 'POST', path: '/users', pathParameters: [], body: true, content: true }),
+  resetPassword: runtime.mutation<ResetPasswordParameters, undefined, types.PasswordItem>({ name: 'resetPassword', method: 'POST', path: '/users/{id}/password', pathParameters: ['id'], body: false, content: true }),
+  changePassword: runtime.mutation<ChangePasswordParameters, types.ChangePasswordRequest, void>({ name: 'changePassword', method: 'PUT', path: '/me/password', pathParameters: [], body: true, content: false }),
 } as const
 
 /** Every upload (D17), REST only. */

@@ -74,6 +74,11 @@ type LeaseUsage struct {
 	Unpriced     bool
 }
 
+type LocalLogin struct {
+	UserID       string
+	PasswordHash string
+}
+
 type UsageSample struct {
 	AccountKey string
 	At         time.Time

@@ -58,6 +58,12 @@ export interface AuditItem {
   durationMs: number
 }
 
+/** github.com/mxcd/vibemon/internal/api.ChangePasswordRequest */
+export interface ChangePasswordRequest {
+  current: string
+  new: string
+}
+
 /** github.com/mxcd/vibemon/internal/api.ChartItem */
 export interface ChartItem {
   id: string
@@ -117,6 +123,14 @@ export interface CreateKeyRequest {
   expiresAt: string | null
 }
 
+/** github.com/mxcd/vibemon/internal/api.CreateLocalUserRequest */
+export interface CreateLocalUserRequest {
+  username: string
+  name: string
+  email: string
+  role: string
+}
+
 /** github.com/mxcd/vibemon/internal/api.CreatedKeyItem */
 export interface CreatedKeyItem {
   id: string
@@ -128,6 +142,20 @@ export interface CreatedKeyItem {
   lastUsedAt: string | null
   revokedAt: string | null
   secret: string
+}
+
+/** github.com/mxcd/vibemon/internal/api.CreatedLocalUserItem */
+export interface CreatedLocalUserItem {
+  id: string
+  email: string
+  name: string
+  local: boolean
+  username?: string
+  role: 'admin' | 'user'
+  active: boolean
+  createdAt: string
+  lastLoginAt?: string
+  password: string
 }
 
 /** github.com/mxcd/vibemon/internal/api.ExtendTokenRequest */
@@ -170,6 +198,7 @@ export interface MeItem {
   id: string
   email: string
   name: string
+  local: boolean
   role: 'admin' | 'user'
   admin: boolean
   apiKeyId?: string
@@ -201,6 +230,11 @@ export interface OverviewItem {
   runs: RunItem[] | null
   order: string[] | null
   codexOrder: string[] | null
+}
+
+/** github.com/mxcd/vibemon/internal/api.PasswordItem */
+export interface PasswordItem {
+  password: string
 }
 
 /** github.com/mxcd/vibemon/internal/api.PoolBandItem */
@@ -326,6 +360,8 @@ export interface UserItem {
   id: string
   email: string
   name: string
+  local: boolean
+  username?: string
   role: 'admin' | 'user'
   active: boolean
   createdAt: string

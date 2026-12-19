@@ -510,7 +510,7 @@ leftover `"preferred"` in `prefs.json` is ignored).
 ## Server mode (`vibemon serve`)
 
 `vibemon serve` runs vibemon's accounts as a hosted server. People sign in to its dashboard with
-your IdP (OIDC), add their accounts, share them with each other and issue API keys. Two kinds of
+your IdP (OIDC), or as a local user an admin created, add their accounts, share them with each other and issue API keys. Two kinds of
 client send through it, both with a credential of a user, on the accounts that user may use:
 
 - **Claude Code and codex with an API key** of the scope `inference`.
@@ -656,6 +656,16 @@ from about four days to under two.
 
 - Whoever passes the IdP is a user; `VIBEMON_ADMIN_EMAILS` makes admins, and admins make more in the
   dashboard. A user who is deactivated loses every session and key at the next request.
+- **Local users** are for people without an account at the IdP. An admin creates one under Users
+  ("New local user": a username of a-z, 0-9, `.`, `_`, `-`, stored lower case, a name, an optional
+  email, the role); vibemon generates a 128-bit password and shows it once. The user signs in under
+  "Sign in with a password" (username only, no email, no second factor) and changes it under
+  "Password" (at least 12 characters), which signs them out everywhere. "Reset password" gives a new
+  generated one and ends their sessions; their API keys keep working. The IdP stays required: it is
+  how the first admin gets in. At most 4 password checks run at once (each is a 64 MiB Argon2id
+  hash, also for an unknown user); more answer 503. There is no per-client limit: put one in front
+  of a public listener when people pick their own passwords. Through the API: `POST /api/v1/users`,
+  `POST /api/v1/users/{id}/password` (admins), `PUT /api/v1/me/password` (a session, never a key).
 - An account added in the dashboard (a Claude Code `.credentials.json`, a `claude setup-token`, a codex
   `auth.json` or an API key) belongs to who added it; accounts from before (the CLI) belong to the
   admins. The owner shares an account with other users, who may then send with it; only owners and

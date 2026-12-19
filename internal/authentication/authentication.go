@@ -1,5 +1,6 @@
-// Package authentication wires govengers/auth for vibemon serve (plan D5, D6): OIDC login with
-// server-side sessions for the dashboard, user-bound API keys for scripts and clients, and the
+// Package authentication wires govengers/auth for vibemon serve (plan D5, D6): OIDC login, and a
+// password login for the local users an admin created, both with server-side sessions for the
+// dashboard; user-bound API keys for scripts and clients; and the
 // identity source the livewire engine re-validates every socket with. Every request's identity is
 // read against the users table, so a deactivated user or a changed role acts at once.
 package authentication
@@ -13,6 +14,7 @@ import (
 	"github.com/govengers/auth"
 	"github.com/govengers/auth/apikey"
 	"github.com/govengers/auth/oidc"
+	"github.com/govengers/auth/password"
 	"github.com/govengers/auth/session"
 
 	"github.com/mxcd/vibemon/internal/service"
@@ -22,7 +24,7 @@ import (
 // /auth/oidc/sso.
 const ProviderName = "sso"
 
-// Options configures Authentication; every field but HTTPClient and Observer is required.
+// Options configures Authentication; every field but HTTPClient, Observer and Sessions is required.
 type Options struct {
 	Issuer         string
 	ClientID       string
@@ -32,6 +34,7 @@ type Options struct {
 	InsecureCookie bool
 	UserService    *service.UserService
 	APIKeyService  *service.APIKeyService
+	LocalLogins    LocalLogins
 	HTTPClient     *http.Client
 	Observer       auth.Observer
 	// Sessions is where the sessions live: govengers/auth's PostgreSQL backend on PostgreSQL; nil keeps
@@ -42,6 +45,7 @@ type Options struct {
 // Authentication authenticates the dashboard's and the API's requests and sockets.
 type Authentication struct {
 	provider *oidc.Provider
+	password *password.Provider
 	guard    *session.Guard
 	keys     *apikey.Authenticator
 	apiKeys  *service.APIKeyService
@@ -51,8 +55,8 @@ type Authentication struct {
 // New runs the IdP's discovery (it fails when the IdP cannot be reached) and wires the provider,
 // the session store (Options.Sessions, else in memory), the Guard and the API keys.
 func New(ctx context.Context, options *Options) (*Authentication, error) {
-	if options == nil || options.UserService == nil || options.APIKeyService == nil {
-		return nil, errors.New("authentication: Options.UserService and APIKeyService are required")
+	if options == nil || options.UserService == nil || options.APIKeyService == nil || options.LocalLogins == nil {
+		return nil, errors.New("authentication: Options.UserService, APIKeyService and LocalLogins are required")
 	}
 	backend := options.Sessions
 	if backend == nil {
@@ -75,7 +79,16 @@ func New(ctx context.Context, options *Options) (*Authentication, error) {
 	if err != nil {
 		return nil, err
 	}
-	guard, err := session.NewGuard(&session.GuardOptions{Store: store, LoginURL: provider.LoginURL(), Observer: options.Observer})
+	// Local users: by user name only (an "@" would be read as an email), no registration, no second
+	// factor. The provider is the Guard's Refresher, so a reset or changed password ends the sessions
+	// opened before it.
+	local, err := password.New(&password.Options{Sessions: store, Storage: passwordStorage{logins: options.LocalLogins},
+		PathPrefix: PasswordPrefix, DisableEmailLogin: true, OnLogin: options.UserService.LocalLogin, Observer: options.Observer})
+	if err != nil {
+		return nil, err
+	}
+	guard, err := session.NewGuard(&session.GuardOptions{Store: store, LoginURL: provider.LoginURL(), Observer: options.Observer,
+		Refreshers: []session.Refresher{local}})
 	if err != nil {
 		return nil, err
 	}
@@ -83,11 +96,21 @@ func New(ctx context.Context, options *Options) (*Authentication, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Authentication{provider: provider, guard: guard, keys: keys, apiKeys: options.APIKeyService, users: options.UserService}, nil
+	return &Authentication{provider: provider, password: local, guard: guard, keys: keys, apiKeys: options.APIKeyService, users: options.UserService}, nil
 }
 
-// Routes are the OIDC routes: login, callback, logout, front-channel logout. Never behind the Guard.
-func (a *Authentication) Routes() []auth.Route { return a.provider.Routes() }
+// Routes are the OIDC routes (login, callback, logout, front-channel logout) and the password login's
+// (login, logout). Never behind the Guard.
+func (a *Authentication) Routes() []auth.Route {
+	routes := a.provider.Routes()
+	for _, route := range a.password.Routes() {
+		if route.Path == PasswordPrefix+"/login" {
+			route.Handler = hashing(route.Handler)
+		}
+		routes = append(routes, route)
+	}
+	return routes
+}
 
 // LoginURL starts a login.
 func (a *Authentication) LoginURL() string { return a.provider.LoginURL() }
@@ -128,4 +151,26 @@ func presentedKey(request *http.Request) string {
 		return strings.TrimSpace(key)
 	}
 	return ""
+}
+
+// hashSlots bounds the password logins checked at once: each costs an Argon2id hash of 64 MiB, also
+// for an unknown user, so a flood of logins on the public listener would otherwise take the memory.
+// ponytail: one process-wide bound, no per-client limit; brute force against the generated 128-bit
+// passwords is hopeless, a user's own has at least 12 characters. A proxy's rate limit is the upgrade.
+var hashSlots = make(chan struct{}, 4)
+
+// hashing answers 503 while every slot is busy instead of queuing the request.
+func hashing(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		select {
+		case hashSlots <- struct{}{}:
+			defer func() { <-hashSlots }()
+			next.ServeHTTP(writer, request)
+		default:
+			writer.Header().Set("Retry-After", "1")
+			writer.Header().Set("Content-Type", "application/json")
+			writer.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = writer.Write([]byte(`{"code":"busy","message":"too many sign-ins at once, try again"}`))
+		}
+	})
 }

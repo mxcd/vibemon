@@ -271,6 +271,21 @@
         ],
         "type": "string"
       },
+      "ChangePasswordRequest": {
+        "properties": {
+          "current": {
+            "type": "string"
+          },
+          "new": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "current",
+          "new"
+        ],
+        "type": "object"
+      },
       "ChartItem": {
         "properties": {
           "asOf": {
@@ -496,6 +511,29 @@
         ],
         "type": "object"
       },
+      "CreateLocalUserRequest": {
+        "properties": {
+          "email": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "username",
+          "name",
+          "email",
+          "role"
+        ],
+        "type": "object"
+      },
       "CreatedKeyItem": {
         "properties": {
           "createdAt": {
@@ -547,6 +585,57 @@
           "lastUsedAt",
           "revokedAt",
           "secret"
+        ],
+        "type": "object"
+      },
+      "CreatedLocalUserItem": {
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "createdAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "email": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "lastLoginAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "local": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string"
+          },
+          "role": {
+            "enum": [
+              "admin",
+              "user"
+            ],
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "email",
+          "name",
+          "local",
+          "role",
+          "active",
+          "createdAt",
+          "password"
         ],
         "type": "object"
       },
@@ -854,6 +943,9 @@
           "id": {
             "type": "string"
           },
+          "local": {
+            "type": "boolean"
+          },
           "name": {
             "type": "string"
           },
@@ -876,6 +968,7 @@
           "id",
           "email",
           "name",
+          "local",
           "role",
           "admin",
           "scopes"
@@ -972,6 +1065,17 @@
           "runs",
           "order",
           "codexOrder"
+        ],
+        "type": "object"
+      },
+      "PasswordItem": {
+        "properties": {
+          "password": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "password"
         ],
         "type": "object"
       },
@@ -1465,6 +1569,9 @@
             "format": "date-time",
             "type": "string"
           },
+          "local": {
+            "type": "boolean"
+          },
           "name": {
             "type": "string"
           },
@@ -1474,12 +1581,16 @@
               "user"
             ],
             "type": "string"
+          },
+          "username": {
+            "type": "string"
           }
         },
         "required": [
           "id",
           "email",
           "name",
+          "local",
           "role",
           "active",
           "createdAt"
@@ -2300,6 +2411,65 @@
         }
       }
     },
+    "/api/v1/me/password": {
+      "put": {
+        "description": "Replaces the signed-in local user's own password after checking the current one; every session of the user ends with it. Never with an API key.",
+        "operationId": "changePassword",
+        "parameters": [
+          {
+            "description": "Replays the recorded answer of the same key (D16); a UUID v7 by the generated clients.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangePasswordRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "The mutation's answer."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "tags": [
+          "changePassword"
+        ],
+        "x-websocket": {
+          "ops": [
+            "call"
+          ],
+          "target": "changePassword"
+        }
+      }
+    },
     "/api/v1/order/{kind}": {
       "put": {
         "description": "Sets the order a kind's accounts are tried in: account ids and, for Claude, auto. Admins only.",
@@ -2831,6 +3001,70 @@
           ],
           "target": "users"
         }
+      },
+      "post": {
+        "description": "Creates a local user, who signs in with a username and a password instead of through the IdP; the answer shows the generated password once. 409 for a username taken. Admins only.",
+        "operationId": "createLocalUser",
+        "parameters": [
+          {
+            "description": "Replays the recorded answer of the same key (D16); a UUID v7 by the generated clients.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateLocalUserRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatedLocalUserItem"
+                }
+              }
+            },
+            "description": "The mutation's answer."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "tags": [
+          "createLocalUser"
+        ],
+        "x-websocket": {
+          "ops": [
+            "call"
+          ],
+          "target": "createLocalUser"
+        }
       }
     },
     "/api/v1/users/{id}/active": {
@@ -2904,6 +3138,70 @@
             "call"
           ],
           "target": "setUserActive"
+        }
+      }
+    },
+    "/api/v1/users/{id}/password": {
+      "post": {
+        "description": "Gives a local user a new generated password, shown once; their sessions end, their API keys stay. Admins only.",
+        "operationId": "resetPassword",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Replays the recorded answer of the same key (D16); a UUID v7 by the generated clients.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasswordItem"
+                }
+              }
+            },
+            "description": "The mutation's answer."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "tags": [
+          "resetPassword"
+        ],
+        "x-websocket": {
+          "ops": [
+            "call"
+          ],
+          "target": "resetPassword"
         }
       }
     },

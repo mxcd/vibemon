@@ -25,31 +25,8 @@ func TestMain(m *testing.M) { os.Exit(testdatabase.Main(m).Run()) }
 // without one; nothing else does.
 func TestLoginSessionAndKeys(t *testing.T) {
 	ctx := context.Background()
-	issuer, err := oidctest.Start("vibemon", oidctest.User{Subject: "ada", Email: "ada@example.com", EmailVerified: true, Name: "Ada"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer issuer.Close()
-
-	db := testdatabase.SQLite(t)
-	options := &repository.Options{Database: db}
-	users, _ := repository.NewUserRepository(options)
-	keys, _ := repository.NewAPIKeyRepository(options)
-	audit, _ := repository.NewAuditRepository(options)
-	userService, _ := service.NewUserService(&service.UserServiceOptions{UserRepository: users, AuditRepository: audit,
-		UnitOfWork: db, AdminEmails: []string{"ada@example.com"}})
-	keyService, _ := service.NewAPIKeyService(&service.APIKeyServiceOptions{APIKeyRepository: keys, UserRepository: users})
-
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	defer server.Close()
-	authentication, err := New(ctx, &Options{Issuer: issuer.URL(), ClientID: "vibemon", ClientSecret: "secret",
-		ExternalURL: server.URL, EncryptionKey: []byte("0123456789abcdef0123456789abcdef"), InsecureCookie: true,
-		UserService: userService, APIKeyService: keyService})
-	if err != nil {
-		t.Fatal(err)
-	}
-	auth.RegisterRoutes(mux, authentication.Routes())
+	h := newHarness(t)
+	issuer, server, mux, authentication, keyService := h.issuer, h.server, h.mux, h.authentication, h.keys
 	var issued string
 	mux.Handle("GET /api/me", authentication.Middleware(auth.IdentityHandler()))
 	mux.Handle("POST /api/keys", authentication.Middleware(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -126,4 +103,45 @@ func TestLoginSessionAndKeys(t *testing.T) {
 	if identity, err := authentication.Identify(ctx, upgrade); err != nil || identity.UserID.String() != me.UserID {
 		t.Fatalf("Identify by session: %+v, %v", identity, err)
 	}
+}
+
+// harness is an Authentication on SQLite against an in-test IdP that knows ada (an admin email), its
+// routes on mux behind server.
+type harness struct {
+	issuer         *oidctest.Issuer
+	server         *httptest.Server
+	mux            *http.ServeMux
+	authentication *Authentication
+	users          *service.UserService
+	keys           *service.APIKeyService
+}
+
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+	issuer, err := oidctest.Start("vibemon", oidctest.User{Subject: "ada", Email: "ada@example.com", EmailVerified: true, Name: "Ada"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(issuer.Close)
+	db := testdatabase.SQLite(t)
+	options := &repository.Options{Database: db}
+	users, _ := repository.NewUserRepository(options)
+	localLogins, _ := repository.NewLocalLoginRepository(options)
+	keys, _ := repository.NewAPIKeyRepository(options)
+	audit, _ := repository.NewAuditRepository(options)
+	userService, _ := service.NewUserService(&service.UserServiceOptions{UserRepository: users, LocalLoginRepository: localLogins, AuditRepository: audit,
+		UnitOfWork: db, AdminEmails: []string{"ada@example.com"}})
+	keyService, _ := service.NewAPIKeyService(&service.APIKeyServiceOptions{APIKeyRepository: keys, UserRepository: users})
+
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	authentication, err := New(context.Background(), &Options{Issuer: issuer.URL(), ClientID: "vibemon", ClientSecret: "secret",
+		ExternalURL: server.URL, EncryptionKey: []byte("0123456789abcdef0123456789abcdef"), InsecureCookie: true,
+		UserService: userService, APIKeyService: keyService, LocalLogins: localLogins})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth.RegisterRoutes(mux, authentication.Routes())
+	return &harness{issuer: issuer, server: server, mux: mux, authentication: authentication, users: userService, keys: keyService}
 }

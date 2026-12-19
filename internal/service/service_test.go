@@ -35,13 +35,14 @@ func newFixture(t *testing.T, db *database.Database) *fixture {
 	t.Helper()
 	options := &repository.Options{Database: db}
 	userRepository, _ := repository.NewUserRepository(options)
+	localLoginRepository, _ := repository.NewLocalLoginRepository(options)
 	keyRepository, _ := repository.NewAPIKeyRepository(options)
 	auditRepository, _ := repository.NewAuditRepository(options)
 	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 	f := &fixture{db: db, userRepo: userRepository, audit: auditRepository, clock: &now}
 	clock := func() time.Time { return *f.clock }
 	var err error
-	f.users, err = NewUserService(&UserServiceOptions{UserRepository: userRepository, AuditRepository: auditRepository,
+	f.users, err = NewUserService(&UserServiceOptions{UserRepository: userRepository, LocalLoginRepository: localLoginRepository, AuditRepository: auditRepository,
 		UnitOfWork: db, AdminEmails: []string{" Ada@Example.com "}, Clock: clock})
 	if err != nil {
 		t.Fatal(err)

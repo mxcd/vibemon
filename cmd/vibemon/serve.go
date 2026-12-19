@@ -242,7 +242,7 @@ func wireApplication(ctx context.Context, options *applicationOptions, db *datab
 	identities, err := authentication.New(ctx, &authentication.Options{
 		Issuer: c.OIDCIssuer, ClientID: c.OIDCClientID, ClientSecret: c.OIDCClientSecret, ExternalURL: c.PublicURL,
 		EncryptionKey: key, InsecureCookie: c.InsecureCookie, UserService: services.users, APIKeyService: services.keys,
-		Sessions: sessions,
+		LocalLogins: repositories.localLogins, Sessions: sessions,
 	})
 	if err != nil {
 		return nil, err
@@ -300,19 +300,21 @@ func openDatabase(ctx context.Context, databaseURL, sqlitePath string) (*databas
 }
 
 type repositorySet struct {
-	users    *repository.UserRepository
-	keys     *repository.APIKeyRepository
-	accounts *repository.AccountRepository
-	audit    *repository.AuditRepository
-	history  *repository.HistoryRepository
-	leases   *repository.LeaseRepository
+	users       *repository.UserRepository
+	localLogins *repository.LocalLoginRepository
+	keys        *repository.APIKeyRepository
+	accounts    *repository.AccountRepository
+	audit       *repository.AuditRepository
+	history     *repository.HistoryRepository
+	leases      *repository.LeaseRepository
 }
 
 func newRepositories(db *database.Database) (*repositorySet, error) {
 	options := &repository.Options{Database: db}
 	var set repositorySet
-	var failures [6]error
+	var failures [7]error
 	set.users, failures[0] = repository.NewUserRepository(options)
+	set.localLogins, failures[6] = repository.NewLocalLoginRepository(options)
 	set.keys, failures[1] = repository.NewAPIKeyRepository(options)
 	set.accounts, failures[2] = repository.NewAccountRepository(options)
 	set.audit, failures[3] = repository.NewAuditRepository(options)
@@ -332,7 +334,7 @@ type serviceSet struct {
 func newServices(c *configuration, db *database.Database, repositories *repositorySet, options *applicationOptions) (*serviceSet, error) {
 	var set serviceSet
 	var failures [5]error
-	set.users, failures[0] = service.NewUserService(&service.UserServiceOptions{UserRepository: repositories.users,
+	set.users, failures[0] = service.NewUserService(&service.UserServiceOptions{UserRepository: repositories.users, LocalLoginRepository: repositories.localLogins,
 		AuditRepository: repositories.audit, UnitOfWork: db, AdminEmails: c.AdminEmails})
 	set.keys, failures[1] = service.NewAPIKeyService(&service.APIKeyServiceOptions{APIKeyRepository: repositories.keys,
 		UserRepository: repositories.users})

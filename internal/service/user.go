@@ -20,16 +20,19 @@ import (
 // UserServiceOptions configures the UserService. The repositories and UnitOfWork are required;
 // AdminEmails are the verified emails that are made admins at their login.
 type UserServiceOptions struct {
-	UserRepository  *repository.UserRepository
-	AuditRepository *repository.AuditRepository
-	UnitOfWork      UnitOfWork
-	AdminEmails     []string
-	Clock           Clock
+	UserRepository       *repository.UserRepository
+	LocalLoginRepository *repository.LocalLoginRepository
+	AuditRepository      *repository.AuditRepository
+	UnitOfWork           UnitOfWork
+	AdminEmails          []string
+	Clock                Clock
 }
 
-// UserService provisions users at their login and lets admins manage them.
+// UserService provisions users at their login, lets admins manage them and create local users, and
+// keeps the local users' passwords.
 type UserService struct {
 	users       *repository.UserRepository
+	localLogins *repository.LocalLoginRepository
 	audit       *repository.AuditRepository
 	unitOfWork  UnitOfWork
 	adminEmails []string
@@ -38,14 +41,14 @@ type UserService struct {
 
 // NewUserService builds the service.
 func NewUserService(options *UserServiceOptions) (*UserService, error) {
-	if options == nil || options.UserRepository == nil || options.AuditRepository == nil || options.UnitOfWork == nil {
-		return nil, errors.New("service: UserServiceOptions needs the UserRepository, the AuditRepository and the UnitOfWork")
+	if options == nil || options.UserRepository == nil || options.LocalLoginRepository == nil || options.AuditRepository == nil || options.UnitOfWork == nil {
+		return nil, errors.New("service: UserServiceOptions needs the UserRepository, the LocalLoginRepository, the AuditRepository and the UnitOfWork")
 	}
 	emails := make([]string, 0, len(options.AdminEmails))
 	for _, email := range options.AdminEmails {
 		emails = append(emails, strings.ToLower(strings.TrimSpace(email)))
 	}
-	return &UserService{users: options.UserRepository, audit: options.AuditRepository, unitOfWork: options.UnitOfWork,
+	return &UserService{users: options.UserRepository, localLogins: options.LocalLoginRepository, audit: options.AuditRepository, unitOfWork: options.UnitOfWork,
 		adminEmails: emails, now: clockOr(options.Clock)}, nil
 }
 

@@ -85,8 +85,8 @@ func toPoolChartItem(pool model.PoolChart) api.PoolChartItem {
 }
 
 func toUserItem(user model.User) api.UserItem {
-	return api.UserItem{ID: user.ID, Email: user.Email, Name: user.Name, Role: string(user.Role), Active: user.Active,
-		CreatedAt: user.CreatedAt, LastLoginAt: user.LastLoginAt}
+	return api.UserItem{ID: user.ID, Email: user.Email, Name: user.Name, Local: user.Local(), Username: user.Username(),
+		Role: string(user.Role), Active: user.Active, CreatedAt: user.CreatedAt, LastLoginAt: user.LastLoginAt}
 }
 
 func toKeyItem(key model.APIKey) api.KeyItem {

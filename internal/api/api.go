@@ -9,6 +9,7 @@ type MeItem struct {
 	ID       string   `json:"id"`
 	Email    string   `json:"email"`
 	Name     string   `json:"name"`
+	Local    bool     `json:"local"`
 	Role     string   `json:"role" enum:"admin,user"`
 	Admin    bool     `json:"admin"`
 	APIKeyID string   `json:"apiKeyId,omitempty"`
@@ -202,11 +203,14 @@ type RundownItem struct {
 	Pools  []PoolChartItem `json:"pools"`
 }
 
-// UserItem is a user as the user list and the share picker show them.
+// UserItem is a user as the user list and the share picker show them; a local user signs in with
+// its username and a password instead of through the IdP.
 type UserItem struct {
 	ID          string     `json:"id"`
 	Email       string     `json:"email"`
 	Name        string     `json:"name"`
+	Local       bool       `json:"local"`
+	Username    string     `json:"username,omitempty"`
 	Role        string     `json:"role" enum:"admin,user"`
 	Active      bool       `json:"active"`
 	CreatedAt   time.Time  `json:"createdAt"`
@@ -313,6 +317,34 @@ type CreateKeyRequest struct {
 // RoleRequest sets a user's role.
 type RoleRequest struct {
 	Role string `json:"role" validate:"required,oneof=admin user"`
+}
+
+// CreateLocalUserRequest creates a local user: the username they sign in with (1 to 64 of a-z, 0-9,
+// '.', '_', '-', stored lower case), the name others see (the username when empty), an optional
+// email and the role (user when empty).
+type CreateLocalUserRequest struct {
+	Username string `json:"username" validate:"required,max=64"`
+	Name     string `json:"name" validate:"max=200"`
+	Email    string `json:"email" validate:"omitempty,email,max=320"`
+	Role     string `json:"role" validate:"omitempty,oneof=admin user"`
+}
+
+// CreatedLocalUserItem is a new local user with its generated password, shown once.
+type CreatedLocalUserItem struct {
+	UserItem
+	Password string `json:"password"`
+}
+
+// PasswordItem is a local user's new generated password, shown once.
+type PasswordItem struct {
+	Password string `json:"password"`
+}
+
+// ChangePasswordRequest replaces the caller's own password: the current one and the new one, at
+// least 12 characters.
+type ChangePasswordRequest struct {
+	Current string `json:"current" validate:"required,max=128"`
+	New     string `json:"new" validate:"required,min=12,max=128"`
 }
 
 // ActiveRequest signs a user in or out for good.

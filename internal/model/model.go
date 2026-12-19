@@ -41,7 +41,12 @@ const (
 // Valid reports whether r is one of the roles.
 func (r Role) Valid() bool { return r == RoleAdmin || r == RoleUser }
 
-// User is a person who signed in through the IdP, identified by its issuer and subject.
+// IssuerLocal is the issuer of the users an admin created: they sign in with a user name, which is
+// their Subject, and a password, never through the IdP.
+const IssuerLocal = "local"
+
+// User is a person who signs in, identified by its issuer and subject: the IdP's, or IssuerLocal and
+// the user name.
 type User struct {
 	ID          string
 	Issuer      string
@@ -53,6 +58,24 @@ type User struct {
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
 	LastLoginAt *time.Time
+}
+
+// Local reports whether the user signs in with a password instead of through the IdP.
+func (u *User) Local() bool { return u.Issuer == IssuerLocal }
+
+// Username is a local user's user name; "" for a user of the IdP.
+func (u *User) Username() string {
+	if !u.Local() {
+		return ""
+	}
+	return u.Subject
+}
+
+// LocalLogin is what a local user signs in with: the user name and the password's hash.
+type LocalLogin struct {
+	UserID       string
+	Username     string
+	PasswordHash string
 }
 
 // Scope is what an API key may do (plan D7).

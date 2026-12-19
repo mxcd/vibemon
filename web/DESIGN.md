@@ -23,7 +23,7 @@ mechanical part. Changing it is a decision, recorded below with a date.
 
 | Recipe | Pages |
 |--------|-------|
-| LoginPage (OIDC only, no recipe copy) | auth.login |
+| LoginPage (block LoginForm, `layout="sso"`: the IdP first, local users' password behind a link) | auth.login |
 | Dashboard | overview |
 | ListPage (Table in a Card, no SearchTable: the lists are short and read whole) | users, audit |
 | SettingsPage (cards per account) | accounts |
@@ -55,3 +55,4 @@ mechanical part. Changing it is a decision, recorded below with a date.
 | 02.12.2026 | one `src/messages.ts` for the app's strings instead of one per page folder | five small pages; split when a page grows |
 | 02.12.2026 | the build is committed into `internal/web/dist` | `go build` and CI need no bun |
 | 04.12.2026 | `--ui-series-1` to `-6` added to `tokens.css` | the pool chart stacks one band per account; the state colours mean good and bad and cannot tell accounts apart |
+| 19.12.2026 | sign-in through the LoginForm block, the password form behind "Sign in with a password"; "Password" in the shell's actions for local users | local users (no IdP account) sign in with a username and password; most users still come through the IdP |

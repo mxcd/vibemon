@@ -155,6 +155,18 @@ func newRegistry(c *controllers, observer livewire.Observer, startUnit livewire.
 			Description: "Signs a user in or out for good: a deactivated user's sessions and keys stop at once. Admins only.",
 			Check:       authorization.CanAdminister(), Handle: c.setActive,
 		}),
+		livewire.NewMutation("createLocalUser", http.MethodPost, "/users", &livewire.MutationOptions[livewire.NoParameters, api.CreateLocalUserRequest, api.CreatedLocalUserItem]{
+			Description: "Creates a local user, who signs in with a username and a password instead of through the IdP; the answer shows the generated password once. 409 for a username taken. Admins only.",
+			Check:       authorization.CanAdminister(), Status: http.StatusCreated, SecretResponse: true, Handle: c.createLocalUser,
+		}),
+		livewire.NewMutation("resetPassword", http.MethodPost, "/users/{id}/password", &livewire.MutationOptions[api.UserParameters, livewire.NoBody, api.PasswordItem]{
+			Description: "Gives a local user a new generated password, shown once; their sessions end, their API keys stay. Admins only.",
+			Check:       authorization.CanAdminister(), SecretResponse: true, Handle: c.resetPassword,
+		}),
+		livewire.NewMutation("changePassword", http.MethodPut, "/me/password", &livewire.MutationOptions[livewire.NoParameters, api.ChangePasswordRequest, livewire.NoContent]{
+			Description: "Replaces the signed-in local user's own password after checking the current one; every session of the user ends with it. Never with an API key.",
+			Check:       authorization.CanWrite(), Handle: c.changePassword,
+		}),
 	)
 }
 
@@ -164,7 +176,7 @@ func (c *controllers) me(ctx context.Context, _ *livewire.NoParameters) (*api.Me
 		return nil, responseError(err)
 	}
 	who, _ := actor.From(ctx)
-	item := &api.MeItem{ID: user.ID, Email: user.Email, Name: user.Name, Role: string(user.Role), Admin: who.Admin, APIKeyID: who.KeyID}
+	item := &api.MeItem{ID: user.ID, Email: user.Email, Name: user.Name, Local: user.Local(), Role: string(user.Role), Admin: who.Admin, APIKeyID: who.KeyID}
 	for _, scope := range model.AllScopes {
 		if scopeHeld(ctx, scope) {
 			item.Scopes = append(item.Scopes, string(scope))
@@ -367,4 +379,24 @@ func invalidReason(err error) string {
 		return string(reason)
 	}
 	return "the request is not valid"
+}
+
+func (c *controllers) createLocalUser(ctx context.Context, _ *livewire.NoParameters, body *api.CreateLocalUserRequest) (*api.CreatedLocalUserItem, error) {
+	user, secret, err := c.users.CreateLocal(ctx, service.NewLocalUser{Username: body.Username, Name: body.Name, Email: body.Email, Role: model.Role(body.Role)})
+	if err != nil {
+		return nil, responseError(err)
+	}
+	return &api.CreatedLocalUserItem{UserItem: toUserItem(*user), Password: secret}, nil
+}
+
+func (c *controllers) resetPassword(ctx context.Context, parameters *api.UserParameters, _ *livewire.NoBody) (*api.PasswordItem, error) {
+	secret, err := c.users.ResetPassword(ctx, parameters.ID)
+	if err != nil {
+		return nil, responseError(err)
+	}
+	return &api.PasswordItem{Password: secret}, nil
+}
+
+func (c *controllers) changePassword(ctx context.Context, _ *livewire.NoParameters, body *api.ChangePasswordRequest) (*livewire.NoContent, error) {
+	return noContent(c.users.ChangePassword(ctx, body.Current, body.New))
 }
