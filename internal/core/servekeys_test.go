@@ -374,7 +374,9 @@ func TestServeCutsAStalledBodyNotALongAnswer(t *testing.T) {
 	if resp.StatusCode != http.StatusRequestTimeout || !strings.Contains(string(raw), "in time") {
 		t.Fatalf("a stalled body: %d %s", resp.StatusCode, raw)
 	}
-	if took := time.Since(sent); took < wait {
+	// sent is taken once the headers are out, so the server's clock can start a little before it:
+	// a cut a few milliseconds short of wait is the deadline, not an early one.
+	if took := time.Since(sent); took < wait-20*time.Millisecond {
 		t.Errorf("cut after %s, before the deadline of %s", took, wait)
 	}
 	waitFor(t, func() bool { return s.inflightOfUser("user-bob") == 0 && s.inflight.Load() == 0 })
