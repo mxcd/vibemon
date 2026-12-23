@@ -1,0 +1,18 @@
+package sharedstate
+
+import (
+	"context"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// SetClock replaces this computer's clock.
+func (s *Store) SetClock(clock func() time.Time) {
+	s.leading.mutex.Lock()
+	defer s.leading.mutex.Unlock()
+	s.leading.clock = clock
+}
+
+// SetCommit replaces what commits a write's transaction.
+func (s *Store) SetCommit(commit func(context.Context, pgx.Tx) error) { s.commit = commit }
