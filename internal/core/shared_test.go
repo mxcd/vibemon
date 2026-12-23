@@ -361,7 +361,7 @@ func TestASharedServePassesOnUntilItAdmits(t *testing.T) {
 	t.Cleanup(local.Close)
 	cut, cutNow := context.WithCancel(context.Background())
 	cutNow()
-	t.Cleanup(func() { serve.Drain(cut) })
+	t.Cleanup(func() { serve.Drain(cut, 0); serve.Exit() })
 	status := func(url string) int {
 		t.Helper()
 		response, err := http.Post(url+"/v1/messages", "application/json", strings.NewReader("{}"))

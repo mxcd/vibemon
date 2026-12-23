@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/mxcd/vibemon/internal/sharedstate/internal/sqlc"
 )
@@ -38,6 +39,16 @@ func (s *Store) Inspect(ctx context.Context) (Stored, error) {
 		}
 	}
 	return stored, nil
+}
+
+// OldestAttempt is how long the oldest open refresh attempt has been open, 0 with none. One that stays
+// open holds its login back from every refresh.
+func (s *Store) OldestAttempt(ctx context.Context) (time.Duration, error) {
+	seconds, err := sqlc.New(s.pool).OldestOpenAttempt(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("sharedstate: %w", err)
+	}
+	return time.Duration(seconds * float64(time.Second)), nil
 }
 
 // Reseal seals again what is not under the first key, and answers whether the other keys can go:

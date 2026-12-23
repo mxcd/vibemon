@@ -483,7 +483,7 @@ func (s *server) listen(public, ops net.Listener) *serving {
 }
 
 // drain lets the requests in flight finish for drainSeconds at most, or until cut ends, then closes
-// both listeners.
+// the public listener.
 func (s *server) drain(on *serving, cut context.Context) {
 	wait := time.Duration(s.cfg.DrainSeconds) * time.Second
 	log.Printf("vibemon serve: draining for up to %s (until %s); a second signal ends it at once", wait, time.Now().Add(wait).Format(time.TimeOnly))
@@ -492,7 +492,6 @@ func (s *server) drain(on *serving, cut context.Context) {
 	if on.public.Shutdown(drain) != nil {
 		on.public.Close()
 	}
-	on.ops.Close()
 }
 
 // work plans the windows until ctx ends, takes in what earlier processes left and writes the run
@@ -553,6 +552,7 @@ func (s *server) run(ctx, cut context.Context, public, ops net.Listener) error {
 		s.mon.stop() // no tick starts during the drain; one in progress ends after its account
 	}
 	s.drain(on, cut)
+	on.ops.Close()
 	stop()
 	// The process ends holding the poll and the vault: a refresh in flight on the request path has
 	// finished and saved, and nothing starts another before the exit.

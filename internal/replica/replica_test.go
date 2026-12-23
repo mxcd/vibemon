@@ -1,0 +1,351 @@
+package replica_test
+
+import (
+	"context"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/govengers/auth/seal"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/mxcd/vibemon/internal/replica"
+	"github.com/mxcd/vibemon/internal/sharedstate"
+	"github.com/mxcd/vibemon/internal/testdatabase"
+)
+
+func TestMain(m *testing.M) { os.Exit(testdatabase.Main(m).Run()) }
+
+// engine is serve as far as a replica sees it: it answers its own name once it admits.
+type engine struct {
+	name      string
+	public    net.Listener
+	server    *http.Server
+	pass      http.Handler
+	admitting atomic.Bool
+	inflight  atomic.Int64
+	// held, when set, is a stream that only a cut ends.
+	held bool
+
+	mu    sync.Mutex
+	steps []string
+}
+
+func (e *engine) step(name string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.steps = append(e.steps, name)
+}
+
+func (e *engine) done() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.steps)
+}
+
+func (e *engine) here(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, e.name) }
+
+func (e *engine) Listen(pass http.Handler) <-chan error {
+	e.pass = pass
+	e.server = &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !e.admitting.Load() {
+			e.pass.ServeHTTP(w, r)
+			return
+		}
+		e.here(w, r)
+	})}
+	failed := make(chan error, 1)
+	go func() { failed <- e.server.Serve(e.public) }()
+	return failed
+}
+
+func (e *engine) Local(unavailable http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !e.admitting.Load() {
+			unavailable.ServeHTTP(w, r)
+			return
+		}
+		e.here(w, r)
+	})
+}
+
+func (e *engine) Load() error { e.step("load"); return nil }
+func (e *engine) Admit()      { e.step("admit"); e.admitting.Store(true) }
+func (e *engine) Retire()     { e.admitting.Store(false); e.step("retire") }
+func (e *engine) Work(context.Context) func() {
+	e.step("work")
+	return func() { e.step("stop") }
+}
+func (e *engine) Save() error { e.step("save"); return nil }
+func (e *engine) Relinquish() { e.step("relinquish") }
+func (e *engine) Exit()       { e.step("exit") }
+
+func (e *engine) InFlight() int64 { return e.inflight.Load() }
+
+func (e *engine) Drain(cut context.Context, linger time.Duration) {
+	e.step("drain")
+	if e.held {
+		<-cut.Done()
+		e.step("cut")
+	}
+	select {
+	case <-cut.Done():
+	case <-time.After(linger):
+	}
+	_ = e.server.Close()
+}
+
+// running is one replica at work.
+type running struct {
+	*replica.Replica
+	engine *engine
+	store  *sharedstate.Store
+	url    string
+	stop   context.CancelFunc
+	ended  chan error
+}
+
+type world struct {
+	t   *testing.T
+	url string
+	raw *pgxpool.Pool // to move time
+}
+
+func newWorld(t *testing.T) *world {
+	t.Helper()
+	pool := testdatabase.Postgres(t).PostgresPool()
+	return &world{t: t, url: pool.Config().ConnString(), raw: pool}
+}
+
+func (w *world) listener() net.Listener {
+	w.t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	return l
+}
+
+func (w *world) open(name, secret string) *sharedstate.Store {
+	w.t.Helper()
+	key := make([]byte, 32)
+	copy(key, "made-up key "+secret)
+	sealer, err := seal.New(&seal.Options{Keys: []seal.Key{{ID: "one", Secret: key}}})
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	store, err := sharedstate.Open(context.Background(), &sharedstate.Options{URL: w.url, Sealer: sealer, Holder: name})
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	w.t.Cleanup(store.Close)
+	return store
+}
+
+// start runs a replica called name; change, when set, alters its options.
+func (w *world) start(name string, change func(*replica.Options, *engine)) *running {
+	w.t.Helper()
+	e := &engine{name: name, public: w.listener()}
+	peer := w.listener()
+	store := w.open(name, "first")
+	options := &replica.Options{Store: store, Engine: e, Peer: peer, Address: peer.Addr().String(),
+		Try: 50 * time.Millisecond, Linger: 200 * time.Millisecond, Gone: 200 * time.Millisecond, Poll: 10 * time.Millisecond,
+		Inspect: 100 * time.Millisecond}
+	if change != nil {
+		change(options, e)
+	}
+	r, err := replica.New(options)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	cut, cutNow := context.WithCancel(context.Background())
+	running := &running{Replica: r, engine: e, store: store, url: "http://" + e.public.Addr().String(), stop: stop, ended: make(chan error, 1)}
+	go func() { running.ended <- r.Run(ctx, cut) }()
+	w.t.Cleanup(func() {
+		stop()
+		cutNow()
+		select {
+		case err := <-running.ended:
+			running.ended <- err
+		case <-time.After(20 * time.Second):
+			w.t.Errorf("%s does not end", name)
+		}
+	})
+	return running
+}
+
+// expire lets the active one's time run out in the database, which its process does not know of.
+func (w *world) expire() {
+	w.t.Helper()
+	if _, err := w.raw.Exec(context.Background(), `UPDATE leadership SET until = clock_timestamp()`); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// answer is who answers a request sent to r, "" when nobody does.
+func (r *running) answer() string {
+	response, err := (&http.Client{Timeout: 30 * time.Second}).Get(r.url + "/v1/x")
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = response.Body.Close() }()
+	body, err := io.ReadAll(response.Body)
+	if err != nil || response.StatusCode != http.StatusOK {
+		return ""
+	}
+	return string(body)
+}
+
+func (w *world) wait(what string, done func() bool) {
+	w.t.Helper()
+	for end := time.Now().Add(20 * time.Second); !done(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			w.t.Fatalf("never: %s", what)
+		}
+	}
+}
+
+func (w *world) ended(r *running) {
+	w.t.Helper()
+	select {
+	case err := <-r.ended:
+		r.ended <- err
+		if err != nil {
+			w.t.Errorf("%s: %v", r.engine.name, err)
+		}
+	case <-time.After(20 * time.Second):
+		w.t.Fatalf("%s does not end", r.engine.name)
+	}
+}
+
+func ready(r *running) bool { return r.Ready(context.Background()) == nil }
+
+func metrics(t *testing.T, r *running) string {
+	t.Helper()
+	var text strings.Builder
+	if err := r.WriteMetrics(&text); err != nil {
+		t.Fatal(err)
+	}
+	return text.String()
+}
+
+func TestOneIsActiveAndHandsOver(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	a := w.start("a", func(o *replica.Options, _ *engine) { o.Linger = 2 * time.Second })
+	w.wait("a answers", func() bool { return a.answer() == "a" })
+	b := w.start("b", nil)
+	w.wait("b is ready as a standby", func() bool { return ready(b) })
+	if got := b.answer(); got != "a" {
+		t.Fatalf("the standby's request was answered by %q", got)
+	}
+	if !ready(a) || !strings.Contains(metrics(t, a), "vibemon_active 1\n") || !strings.Contains(metrics(t, b), "vibemon_active 0\n") {
+		t.Errorf("active: %v\n%s\n%s", a.Ready(context.Background()), metrics(t, a), metrics(t, b))
+	}
+	if !strings.Contains(metrics(t, b), "vibemon_forward_wait_seconds_count 1\n") {
+		t.Errorf("the passed request is not counted:\n%s", metrics(t, b))
+	}
+
+	a.stop()
+	w.wait("b takes over", func() bool { return b.answer() == "b" })
+	// The old one still passes on what reaches it.
+	if got := a.answer(); got != "b" {
+		t.Errorf("after the handover the old one's request was answered by %q", got)
+	}
+	if ready(a) {
+		t.Error("a replica that hands over is ready")
+	}
+	w.ended(a)
+	want := []string{"load", "admit", "work", "retire", "stop", "save", "relinquish", "drain", "exit"}
+	if got := a.engine.done(); !slices.Equal(got, want) {
+		t.Errorf("steps %v", got)
+	}
+}
+
+// A process whose time was taken away saves nothing, hands what it holds into the rows, and ends.
+func TestATakenOverReplicaStepsDownAndEnds(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	var retired atomic.Bool
+	a := w.start("a", func(o *replica.Options, _ *engine) { o.Retired = func() { retired.Store(true) } })
+	w.wait("a answers", func() bool { return a.answer() == "a" })
+	b := w.start("b", nil)
+	w.expire()
+	w.ended(a)
+	w.wait("b answers", func() bool { return b.answer() == "b" })
+	want := []string{"load", "admit", "work", "retire", "stop", "relinquish", "drain", "exit"}
+	if got := a.engine.done(); !slices.Equal(got, want) || !retired.Load() {
+		t.Errorf("steps %v, retired %v", got, retired.Load())
+	}
+}
+
+// With nobody to take over, the streams of a replica that stepped down are cut, so that it ends.
+func TestStreamsAreCutWhenNobodyTakesOver(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	a := w.start("a", func(_ *replica.Options, e *engine) { e.held = true })
+	w.wait("a answers", func() bool { return a.answer() == "a" })
+	w.expire()
+	w.ended(a)
+	if got := a.engine.done(); !slices.Contains(got, "cut") {
+		t.Errorf("steps %v", got)
+	}
+}
+
+// busy is a store with a refresh that runs until it is let go.
+type busy struct {
+	*sharedstate.Store
+	running atomic.Int32
+}
+
+func (b *busy) Unsettled() sharedstate.Unsettled {
+	open := b.Store.Unsettled()
+	open.Refreshes += int(b.running.Load())
+	return open
+}
+
+func TestNoExitDuringARefresh(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	held := &busy{}
+	held.running.Store(1)
+	a := w.start("a", func(o *replica.Options, _ *engine) {
+		held.Store = o.Store.(*sharedstate.Store)
+		o.Store, o.Results = held, time.Millisecond
+	})
+	w.wait("a answers", func() bool { return a.answer() == "a" })
+	a.stop()
+	w.wait("a drained", func() bool { return slices.Contains(a.engine.done(), "drain") })
+	select {
+	case err := <-a.ended:
+		t.Fatalf("it ended during a refresh: %v", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	held.running.Store(0)
+	w.ended(a)
+}
+
+// A standby that cannot open the stored state could not take over: it is not ready.
+func TestNotReadyWithoutTheState(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	a := w.start("a", nil)
+	w.wait("a answers", func() bool { return a.answer() == "a" })
+	if err := a.store.Write("preferences", []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	other := w.start("other", func(o *replica.Options, _ *engine) { o.Store = w.open("other", "second") })
+	b := w.start("b", nil)
+	w.wait("b is ready", func() bool { return ready(b) })
+	if err := other.Ready(context.Background()); err == nil {
+		t.Error("ready with a key that opens nothing")
+	}
+}

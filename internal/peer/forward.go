@@ -62,7 +62,7 @@ func NewForwarder(options *Options) (*Forwarder, error) {
 	}
 	f := &Forwarder{options: *options}
 	if f.options.Unavailable == nil {
-		f.options.Unavailable = unavailable
+		f.options.Unavailable = Refuse
 	}
 	if f.options.Wait == 0 {
 		f.options.Wait = defaultWait
@@ -228,8 +228,10 @@ func (f *Forwarder) refuse(w http.ResponseWriter, r *http.Request) {
 	f.options.Unavailable(w, r)
 }
 
-// unavailable answers as the proxy refuses: codex and Claude Code read errors of different shapes.
-func unavailable(w http.ResponseWriter, r *http.Request) {
+// Refuse answers a request no active replica takes: a 503 to try again, in the shape the harness of
+// the path reads (codex and Claude Code read errors of different shapes).
+func Refuse(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds))
 	const message = "vibemon: no active replica: try again"
 	body := map[string]any{"type": "error", "error": map[string]string{"type": "overloaded_error", "message": message}}
 	if strings.HasPrefix(r.URL.EscapedPath(), "/backend-api/codex/") {

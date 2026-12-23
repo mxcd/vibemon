@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"time"
 
 	"github.com/mxcd/vibemon/internal/state"
 )
@@ -87,6 +88,29 @@ func (s *Serve) Save() error { return s.server.saveLast() }
 // on what ends here: it is not the active one any more.
 func (s *Serve) Relinquish() { s.server.relinquish() }
 
-// Drain lets the requests in flight finish for drainSeconds at most, or until cut ends, and closes the
-// listeners.
-func (s *Serve) Drain(cut context.Context) { s.server.drain(s.serving, cut) }
+// Drain keeps the public listener for linger, passing on what still reaches it, then for as long as
+// requests are in flight, drainSeconds in all at most or until cut ends, and closes it. The ops
+// listener stays until Exit.
+func (s *Serve) Drain(cut context.Context, linger time.Duration) {
+	ctx, cancel := context.WithTimeout(cut, time.Duration(s.server.cfg.DrainSeconds)*time.Second)
+	defer cancel()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for began := time.Now(); time.Since(began) < linger || s.server.inflight.Load() > 0; {
+		select {
+		case <-ctx.Done():
+			_ = s.serving.public.Close()
+			return
+		case <-tick.C:
+		}
+	}
+	if s.serving.public.Shutdown(ctx) != nil {
+		_ = s.serving.public.Close()
+	}
+}
+
+// InFlight is how many requests of the public listener are still being handled.
+func (s *Serve) InFlight() int64 { return s.server.inflight.Load() }
+
+// Exit closes the ops listener.
+func (s *Serve) Exit() { _ = s.serving.ops.Close() }

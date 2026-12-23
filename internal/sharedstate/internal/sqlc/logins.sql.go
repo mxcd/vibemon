@@ -204,6 +204,18 @@ func (q *Queries) LockLogin(ctx context.Context, accountKey string) (LockLoginRo
 	return i, err
 }
 
+const oldestOpenAttempt = `-- name: OldestOpenAttempt :one
+SELECT coalesce(extract(epoch FROM clock_timestamp() - min(attempt_at)), 0)::float8 AS seconds
+FROM logins WHERE attempt IS NOT NULL
+`
+
+func (q *Queries) OldestOpenAttempt(ctx context.Context) (float64, error) {
+	row := q.db.QueryRow(ctx, oldestOpenAttempt)
+	var seconds float64
+	err := row.Scan(&seconds)
+	return seconds, err
+}
+
 const putLogin = `-- name: PutLogin :exec
 INSERT INTO logins (account_key, login, digest, not_before)
 VALUES ($1, $2, $3,

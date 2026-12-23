@@ -77,5 +77,9 @@ UPDATE logins SET login = sqlc.arg(login) WHERE account_key = sqlc.arg(account_k
 -- name: CountOpenAttempts :one
 SELECT count(*) FROM logins WHERE attempt IS NOT NULL;
 
+-- name: OldestOpenAttempt :one
+SELECT coalesce(extract(epoch FROM clock_timestamp() - min(attempt_at)), 0)::float8 AS seconds
+FROM logins WHERE attempt IS NOT NULL;
+
 -- name: DeleteAllLogins :exec
 DELETE FROM logins;
