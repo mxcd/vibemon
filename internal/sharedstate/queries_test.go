@@ -87,7 +87,10 @@ func TestAttemptsAndSpentLogins(t *testing.T) {
 		}
 		return must[sqlc.Login](t)(q.GetLogin(ctx, key)).Generation
 	}
-	spent := func(digest string) bool { t.Helper(); return must[sqlc.GetTokenUseRow](t)(q.GetTokenUse(ctx, digest)).Spent }
+	spent := func(digest string) bool {
+		t.Helper()
+		return must[sqlc.GetTokenUseRow](t)(q.GetTokenUse(ctx, digest)).Spent
+	}
 	begin := func(key string, generation int64) error {
 		_, err := q.BeginAttempt(ctx, sqlc.BeginAttemptParams{AccountKey: key, Generation: generation, Attempt: "try", Holder: "a"})
 		return err
