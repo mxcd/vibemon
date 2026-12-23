@@ -109,6 +109,7 @@ func (m *memStore) Dispatch(request state.Request, run []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.runs[request.RunID] = slices.Clone(run)
+	m.earlier = append(slices.DeleteFunc(m.earlier, func(r state.Request) bool { return r.ID == request.ID }), request)
 	return nil
 }
 
@@ -116,6 +117,11 @@ func (m *memStore) Finish(id string, result []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.finished[id] = slices.Clone(result)
+	for i := range m.earlier {
+		if m.earlier[i].ID == id {
+			m.earlier[i].Result = slices.Clone(result)
+		}
+	}
 	return nil
 }
 
@@ -462,4 +468,62 @@ func TestAHomeIsLockedWithoutFiles(t *testing.T) {
 		t.Fatalf("a released home: %v", err)
 	}
 	unlock()
+}
+
+// A request of a run is written down while what an earlier one used is not saved yet. A process that
+// loses its turn then leaves that usage in the request's row alone, so the next one counts it once,
+// and keeps what was saved before.
+func TestUsageNotSavedYetIsCountedOnce(t *testing.T) {
+	m := sharedStore(t)
+	prices, err := loadPriceFile("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	account := &Account{UUID: "u", Email: "a@x.io"}
+	use := usage{Model: "claude-opus-5-5", Input: 10}
+	start := func(s *server, id string) *runToken {
+		tok := &runToken{Worker: "w", ID: id}
+		if s.runs["w"] == nil {
+			s.runs["w"] = &run{Lease: true}
+		}
+		s.runs["w"].inflight++
+		if err := s.dispatch(*tok, account); err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	next := func() *server {
+		s := newServer(&serverConfig{prices: prices})
+		s.runStore = m
+		if err := s.loadRuns(); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	count := func(s *server, tok *runToken) {
+		s.recordUsage("w", tok.ID, kindClaude, account, use, true)
+		s.leave(tok)
+	}
+
+	first := next()
+	count(first, start(first, "saved"))
+	if err := first.saveRuns(); err != nil {
+		t.Fatal(err)
+	}
+	// What was saved stays in the run when the next process writes it before its first save.
+	second := next()
+	unsaved := start(second, "unsaved")
+	count(second, unsaved)
+	open := start(second, "open")
+	second.relinquish()
+	count(second, open)
+
+	third := next()
+	if err := third.collectEarlier(); err != nil {
+		t.Fatal(err)
+	}
+	r := third.runs["w"]
+	if len(r.Usage) != 1 || r.Usage[0].Tokens["input"] != 30 || len(r.Pending) != 1 || r.Pending[0].Tokens["input"] != 30 || r.inflight != 0 {
+		t.Errorf("three answers of 10: %+v, pending %+v, in flight %d", r.Usage, r.Pending, r.inflight)
+	}
 }

@@ -109,7 +109,7 @@ func (e *tornState) Error() string { return e.cause.Error() }
 func (f *fileStore) Runs() (map[string][]byte, []byte, []state.Request, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	// The next save names every run the engine has, so nothing of an earlier table is carried over.
+	// The next save names what differs from what is read here, so that is carried into it.
 	f.runs = nil
 	raw, err := os.ReadFile(runsPath())
 	if errors.Is(err, fs.ErrNotExist) {
@@ -122,6 +122,7 @@ func (f *fileStore) Runs() (map[string][]byte, []byte, []state.Request, error) {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, nil, nil, &tornState{err}
 	}
+	f.runs = doc.Runs
 	runs := make(map[string][]byte, len(doc.Runs))
 	for id, body := range doc.Runs {
 		runs[id] = body

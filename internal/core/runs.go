@@ -240,7 +240,7 @@ func (s *server) dropRankings() {
 }
 
 func (s *server) loadRuns() error {
-	f, earlier, err := s.storedRuns()
+	f, taken, earlier, err := s.storedRuns()
 	var torn *tornState
 	if errors.As(err, &torn) && inFiles() {
 		return s.resetRuns(torn.cause)
@@ -257,31 +257,34 @@ func (s *server) loadRuns() error {
 	}
 	s.leaseBatches = f.Batches
 	s.mu.Unlock()
+	s.saveMu.Lock()
+	maps.Copy(s.savedRuns, taken)
+	s.saveMu.Unlock()
 	s.takeEarlier(earlier)
 	return nil
 }
 
-// storedRuns is the run table as the store holds it, with the requests of earlier active processes;
+// storedRuns is the run table as the store holds it, its bytes by id, and the requests of earlier active processes;
 // a tornState error when it does not parse.
-func (s *server) storedRuns() (runsFile, []state.Request, error) {
+func (s *server) storedRuns() (runsFile, map[string][]byte, []state.Request, error) {
 	f := runsFile{Runs: map[string]*run{}}
 	runs, meter, earlier, err := s.runStore.Runs()
 	if err != nil {
-		return f, nil, err
+		return f, nil, nil, err
 	}
 	for id, body := range runs {
 		var r *run
 		if err := json.Unmarshal(body, &r); err != nil {
-			return f, nil, &tornState{err}
+			return f, nil, nil, &tornState{err}
 		}
 		f.Runs[id] = r
 	}
 	if meter != nil {
 		if err := json.Unmarshal(meter, &f); err != nil {
-			return f, nil, &tornState{err}
+			return f, nil, nil, &tornState{err}
 		}
 	}
-	return f, earlier, nil
+	return f, runs, earlier, nil
 }
 
 // dispatch writes the request down before it goes to a, with its run; an unsentError says that it
@@ -293,11 +296,22 @@ func (s *server) dispatch(tok runToken, a *Account) error {
 	var held run
 	if r := s.runs[tok.Worker]; r != nil {
 		held = *r
-		held.Usage, held.Pending = cloneTotals(r.Usage), cloneTotals(r.Pending)
 	}
 	s.mu.Unlock()
 	held.Account = a.UUID
-	body, err := json.Marshal(held)
+	// What is counted goes into the store with the save that strikes its requests, in one step: here the
+	// run keeps the totals the store took last. Otherwise a process that loses its turn before that save
+	// leaves them in the run and in the requests' rows, and the next one counts them twice.
+	var taken run
+	var err error
+	if body := s.savedRuns[tok.Worker]; body != nil {
+		err = json.Unmarshal(body, &taken)
+	}
+	held.Usage, held.Unmetered, held.Pending, held.PendingUnmetered = taken.Usage, taken.Unmetered, taken.Pending, taken.PendingUnmetered
+	var body []byte
+	if err == nil {
+		body, err = json.Marshal(held)
+	}
 	if err == nil {
 		err = s.runStore.Dispatch(state.Request{ID: tok.ID, RunID: tok.Worker, UserID: held.UserID, AccountKey: a.UUID}, body)
 	}
@@ -355,12 +369,6 @@ func (s *server) saveRuns() error {
 	}
 	f := runsFile{Runs: map[string]*run{}, Spend: maps.Clone(s.spend), Batches: slices.Clone(s.leaseBatches)}
 	ended := slices.Clone(s.ended)
-	// What a dispatch wrote is not what the store took last: it is written again, or struck when the
-	// run is gone meanwhile.
-	for id := range s.dispatched {
-		s.savedRuns[id] = nil
-	}
-	clear(s.dispatched)
 	for w, r := range s.runs {
 		c := *r
 		c.Usage, c.Pending = cloneTotals(r.Usage), cloneTotals(r.Pending)
@@ -375,12 +383,14 @@ func (s *server) saveRuns() error {
 		s.dirty = true
 		return err
 	}
+	clear(s.dispatched) // no dispatch came in meanwhile: saveMu is held
 	s.struckLocked(ended)
 	return nil
 }
 
 // storeRuns hands the store the runs that differ from what it took last and those that are gone,
-// with the meter's document. saveMu is held.
+// with the meter's document. What a dispatch wrote is not what the store took last: it is written
+// again, or struck when the run is gone meanwhile. saveMu is held.
 func (s *server) storeRuns(f runsFile, ended []string) error {
 	current, changed := make(map[string][]byte, len(f.Runs)), map[string][]byte{}
 	for id, r := range f.Runs {
@@ -389,13 +399,19 @@ func (s *server) storeRuns(f runsFile, ended []string) error {
 			return err
 		}
 		current[id] = body
-		if !bytes.Equal(body, s.savedRuns[id]) {
+		if s.dispatched[id] || !bytes.Equal(body, s.savedRuns[id]) {
 			changed[id] = body
 		}
 	}
 	var gone []string
 	for id := range s.savedRuns {
 		if _, ok := current[id]; !ok {
+			gone = append(gone, id)
+		}
+	}
+	for id := range s.dispatched {
+		_, saved := s.savedRuns[id]
+		if _, ok := current[id]; !ok && !saved {
 			gone = append(gone, id)
 		}
 	}
