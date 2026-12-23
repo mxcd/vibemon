@@ -36,6 +36,8 @@ type Store interface {
 type Engine interface {
 	Listen(pass http.Handler) <-chan error
 	Local(unavailable http.Handler) http.Handler
+	// BodyDeadline bounds the time the body of a request that is passed on may take.
+	BodyDeadline(w http.ResponseWriter, r *http.Request)
 	// Parse reads everything that is stored as Load and the requests would, and changes nothing.
 	Parse(documents, logins, runs map[string][]byte) error
 	Load() error
@@ -122,7 +124,7 @@ func New(options *Options) (*Replica, error) {
 // once nothing is left that would be lost with the process. cut (a second signal) ends the drain.
 func (r *Replica) Run(ctx, cut context.Context) error {
 	engine := r.options.Engine
-	forwarder, err := peer.NewForwarder(&peer.Options{Active: r.holder, Held: r.note})
+	forwarder, err := peer.NewForwarder(&peer.Options{Active: r.holder, Held: r.note, Passing: engine.BodyDeadline})
 	if err != nil {
 		return err
 	}

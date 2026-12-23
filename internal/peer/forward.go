@@ -13,6 +13,7 @@ import (
 	"net/http/httputil"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -44,6 +45,9 @@ type Options struct {
 	Unavailable http.HandlerFunc
 	// Held, when set, is told how long a request waited until a peer answered the handshake.
 	Held func(time.Duration)
+	// Passing, when set, is called once a peer answered the handshake, before the request is sent:
+	// from here on its body is read, so here its deadline is set.
+	Passing func(http.ResponseWriter, *http.Request)
 
 	Wait  time.Duration // how long a request is held for a peer in all; 0: 20 s
 	Retry time.Duration // pause between two tries; 0: 200 ms
@@ -52,7 +56,8 @@ type Options struct {
 
 // Forwarder passes requests on to the active replica. It holds a request, its body unread, until a
 // peer has proved itself, then sends it once. It gives up when the epoch changes before the answer's
-// headers have come; after them there is no limit, as for any stream. WebSockets pass.
+// headers have come, also in the middle of a body; after them there is no limit, as for any stream.
+// WebSockets pass.
 type Forwarder struct{ options Options }
 
 // NewForwarder builds a Forwarder.
@@ -94,13 +99,31 @@ func (f *Forwarder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if f.options.Held != nil {
 		f.options.Held(time.Since(started))
 	}
+	if f.options.Passing != nil {
+		f.options.Passing(w, r)
+	}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	// guards the writer against the watch once this handler returned
+	var mutex sync.Mutex
+	returned := false
+	defer func() {
+		mutex.Lock()
+		defer mutex.Unlock()
+		returned = true
+	}()
 	var state atomic.Int32
 	heard := make(chan struct{})
 	go f.watch(ctx, holder.Epoch, heard, func() {
-		if state.CompareAndSwap(awaited, abandoned) {
-			cancel()
+		if !state.CompareAndSwap(awaited, abandoned) {
+			return
+		}
+		cancel()
+		// a read of the client's body that waits for more would hold the handler all the same
+		mutex.Lock()
+		defer mutex.Unlock()
+		if !returned {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now())
 		}
 	})
 	proxy := &httputil.ReverseProxy{
@@ -220,10 +243,9 @@ func once(conn net.Conn) *http.Transport {
 	}
 }
 
+// refuse writes the refusal, also when the request's context ended: a read of its body that ran out
+// of time ends it too, and the client that is still there must not take silence for an answer.
 func (f *Forwarder) refuse(w http.ResponseWriter, r *http.Request) {
-	if r.Context().Err() != nil {
-		return // the client is gone
-	}
 	w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds))
 	f.options.Unavailable(w, r)
 }

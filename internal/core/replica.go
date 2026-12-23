@@ -101,6 +101,14 @@ func (s *Serve) Parse(documents, logins, runs map[string][]byte) error {
 	return nil
 }
 
+// BodyDeadline gives the body of a request that is passed on as long as that of one answered here,
+// so that a client that stops in the middle of it does not keep its slot.
+func (s *Serve) BodyDeadline(w http.ResponseWriter, r *http.Request) {
+	if s.server.app == nil || harnessPath(r.URL.EscapedPath()) {
+		s.server.bodyDeadline(w, r)
+	}
+}
+
 // Load reads the state the replica serves from.
 func (s *Serve) Load() error { return s.server.loadState() }
 

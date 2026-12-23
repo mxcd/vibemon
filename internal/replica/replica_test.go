@@ -33,6 +33,7 @@ type engine struct {
 	pass      http.Handler
 	admitting atomic.Bool
 	inflight  atomic.Int64
+	bodies    atomic.Int64 // requests whose body got a deadline as they were passed
 	// held, when set, is a stream that only a cut ends.
 	held bool
 	// parse, when set, stands for the engine reading the stored state.
@@ -86,6 +87,8 @@ func (e *engine) Parse(_, _, runs map[string][]byte) error {
 	}
 	return e.parse(runs)
 }
+
+func (e *engine) BodyDeadline(http.ResponseWriter, *http.Request) { e.bodies.Add(1) }
 
 func (e *engine) Load() error { e.step("load"); return nil }
 func (e *engine) Admit()      { e.step("admit"); e.admitting.Store(true) }
@@ -272,6 +275,9 @@ func TestOneIsActiveAndHandsOver(t *testing.T) {
 	w.wait("b is ready as a standby", func() bool { return ready(b) })
 	if got := b.answer(); got != "a" {
 		t.Fatalf("the standby's request was answered by %q", got)
+	}
+	if b.engine.bodies.Load() != 1 {
+		t.Errorf("the passed request's body has no deadline: %d", b.engine.bodies.Load())
 	}
 	if !ready(a) || !strings.Contains(metrics(t, a), "vibemon_active 1\n") || !strings.Contains(metrics(t, b), "vibemon_active 0\n") {
 		t.Errorf("active: %v\n%s\n%s", a.Ready(context.Background()), metrics(t, a), metrics(t, b))
