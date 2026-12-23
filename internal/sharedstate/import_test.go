@@ -51,6 +51,10 @@ func newInstallation(t *testing.T, vault string) *installation {
 		in.write(filepath.Join(in.homes, "three@example.com"), "auth.json", codexLogin)
 		in.write(filepath.Join(in.homes, ".login-1"), "auth.json", `{"tokens":{"access_token":"nobody's"}}`)
 	}
+	// the locks a server leaves behind
+	for _, lock := range in.locks() {
+		in.write(filepath.Dir(lock), filepath.Base(lock), "4711")
+	}
 	return in
 }
 
@@ -64,7 +68,20 @@ func (in *installation) write(dir, name, body string) {
 	}
 }
 
-// files is every file of both directories but the locks, with what it holds.
+// locks are the lock files of the installation.
+func (in *installation) locks() []string {
+	locks := []string{}
+	for _, name := range []string{"serve.lock", "vault.lock", "prefs.lock", "fleet.json.lock"} {
+		locks = append(locks, filepath.Join(in.state, name))
+	}
+	homes, _ := filepath.Glob(filepath.Join(in.homes, "*"))
+	for _, home := range homes {
+		locks = append(locks, filepath.Join(home, ".vibemon-refresh.lock"))
+	}
+	return locks
+}
+
+// files is every file of both directories, with what it holds.
 func (in *installation) files() map[string]string {
 	in.t.Helper()
 	found := map[string]string{}
@@ -73,7 +90,7 @@ func (in *installation) files() map[string]string {
 			if errors.Is(err, fs.ErrNotExist) {
 				return nil
 			}
-			if err != nil || entry.IsDir() || strings.HasSuffix(path, ".lock") {
+			if err != nil || entry.IsDir() {
 				return err
 			}
 			body, err := os.ReadFile(path)
@@ -341,6 +358,29 @@ func TestImportStopsAtANewCredential(t *testing.T) {
 	}
 	if _, done, err := store.ImportedAt(ctx); err != nil || done {
 		t.Fatal(done, err)
+	}
+}
+
+// A lock that is a link would truncate what it leads to.
+func TestImportTakesNoLockThroughALink(t *testing.T) {
+	for _, check := range []bool{true, false} {
+		for _, lock := range []string{"state/serve.lock", "state/vault.lock", "state/prefs.lock", "state/fleet.json.lock", "codex/three@example.com/.vibemon-refresh.lock"} {
+			t.Run(fmt.Sprintf("%s check %v", lock, check), func(t *testing.T) {
+				w, in := newWorld(t), newInstallation(t, claudeVault)
+				login := filepath.Join(in.homes, "three@example.com", "auth.json")
+				path := filepath.Join(filepath.Dir(in.state), filepath.FromSlash(lock))
+				if err := errors.Join(os.Remove(path), os.Symlink(login, path)); err != nil {
+					t.Fatal(err)
+				}
+				err := in.run(w.importer(), check)
+				if err == nil || !strings.Contains(err.Error(), "is a link") {
+					t.Errorf("the import: %v", err)
+				}
+				if body, err := os.ReadFile(login); err != nil || string(body) != codexLogin {
+					t.Errorf("the login behind the link: %q, %v", body, err)
+				}
+			})
+		}
 	}
 }
 

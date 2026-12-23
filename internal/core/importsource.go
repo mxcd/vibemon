@@ -86,13 +86,13 @@ func within(dir, of string) bool {
 }
 
 func (s *ImportSource) lock() error {
-	release, err := refusingLock(filepath.Join(s.state, "serve.lock"))
+	release, err := importLock(filepath.Join(s.state, "serve.lock"), false)
 	if err != nil {
 		return err
 	}
 	s.locks = append(s.locks, release)
 	for _, name := range []string{"vault.lock", "prefs.lock", "fleet.json.lock"} {
-		release, err := exclusiveLock(filepath.Join(s.state, name))
+		release, err := importLock(filepath.Join(s.state, name), true)
 		if err != nil {
 			return err
 		}
@@ -106,7 +106,7 @@ func (s *ImportSource) lock() error {
 		if isOwnCodexHome(home) {
 			return fmt.Errorf("%s is the interactive login (~/.codex) and is never imported", home)
 		}
-		release, err := lockFile(filepath.Join(home, codexRefreshLock))
+		release, err := importLock(filepath.Join(home, codexRefreshLock), true)
 		if err != nil {
 			return err
 		}
@@ -115,13 +115,27 @@ func (s *ImportSource) lock() error {
 	return nil
 }
 
-// refusingLock is exclusiveLock that does not wait: serve.lock is held for as long as a server runs.
-func refusingLock(path string) (release func(), err error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+// importLock takes the flock a running server takes on path, and leaves the file as it is: a lock
+// that is a link would otherwise truncate what it leads to, a login perhaps, so a link and anything
+// but a regular file are refused and nothing is written into it. Without wait a held lock is an
+// error: serve.lock is held for as long as a server runs.
+func importLock(path string, wait bool) (release func(), err error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+	if errors.Is(err, syscall.ELOOP) {
+		return nil, fmt.Errorf("the lock %s is a link: remove it", path)
+	}
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		f.Close()
+		return nil, fmt.Errorf("the lock %s is no regular file: remove it", path)
+	}
+	how := syscall.LOCK_EX
+	if !wait {
+		how |= syscall.LOCK_NB
+	}
+	if err := syscall.Flock(int(f.Fd()), how); err != nil {
 		f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) {
 			return nil, fmt.Errorf("a vibemon serve still runs (%s is held): stop it first", path)
