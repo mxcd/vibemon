@@ -34,6 +34,9 @@ type memStore struct {
 	failRead  string            // the document whose next Read fails
 	failSave  bool              // SaveRuns fails
 	lostReply bool              // Dispatch writes and fails
+	noReads   error             // what Read and Login answer, when set
+	noRemove  error             // what RemoveLogin answers, when set
+	noWrites  error             // what Write, FileLogin and RemoveLogin answer, when set
 }
 
 func (m *memStore) Active() bool { return !m.stoodDown.Load() }
@@ -45,6 +48,9 @@ func (m *memStore) Read(name string) ([]byte, error) {
 		m.failRead = ""
 		return nil, errors.New("no answer")
 	}
+	if m.noReads != nil {
+		return nil, m.noReads
+	}
 	body, ok := m.documents[name]
 	if !ok {
 		return nil, fs.ErrNotExist
@@ -55,6 +61,9 @@ func (m *memStore) Read(name string) ([]byte, error) {
 func (m *memStore) Write(name string, body []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.noWrites != nil {
+		return m.noWrites
+	}
 	m.documents[name] = slices.Clone(body)
 	return nil
 }
@@ -62,6 +71,9 @@ func (m *memStore) Write(name string, body []byte) error {
 func (m *memStore) Login(key string) (state.Login, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.noReads != nil {
+		return state.Login{}, m.noReads
+	}
 	if m.unread != nil {
 		return state.Login{}, m.unread
 	}
@@ -75,6 +87,9 @@ func (m *memStore) Login(key string) (state.Login, error) {
 func (m *memStore) FileLogin(key string, body []byte, _ string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.noWrites != nil {
+		return m.noWrites
+	}
 	m.logins[key] = state.Login{Body: slices.Clone(body), Generation: m.logins[key].Generation + 1}
 	return nil
 }
@@ -82,6 +97,12 @@ func (m *memStore) FileLogin(key string, body []byte, _ string) error {
 func (m *memStore) RemoveLogin(key string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.noRemove != nil {
+		return m.noRemove
+	}
+	if m.noWrites != nil {
+		return m.noWrites
+	}
 	delete(m.logins, key)
 	return nil
 }

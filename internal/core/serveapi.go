@@ -318,7 +318,7 @@ func (s *Serve) Refresh() { go s.server.mon.poll(true) }
 
 // The account operations of the dashboard run the CLI's functions with an admission: check runs
 // under vault.lock before anything is written (Admit). A refusal of the check comes back as it is,
-// any other failure as model.Invalid with core's own words: the credential was not one vibemon takes
+// a store that did not answer as model.ErrBusy, any other failure as model.Invalid with core's own words: the credential was not one vibemon takes
 // (core's messages never quote a credential).
 
 // admission wraps a dashboard's check: it tells the check's own refusal from core's, and keeps what
@@ -350,9 +350,10 @@ func (a *admission) admit(key string, exists bool) error {
 	return nil
 }
 
-// refusal is the check's own refusal as it is, any other failure as model.Invalid with core's words.
+// refusal is the check's own refusal and a store that did not answer as they are, any other failure as
+// model.Invalid with core's words.
 func (a *admission) refusal(err error) error {
-	if a.own != nil && errors.Is(err, a.own) {
+	if errors.Is(err, model.ErrBusy) || a.own != nil && errors.Is(err, a.own) {
 		return err
 	}
 	return model.Invalid(err.Error())
