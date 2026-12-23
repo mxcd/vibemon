@@ -3,7 +3,7 @@
 // ApiKeyCreate: the ApiKeyManager's create dialog. Name, scopes and expiry, then the secret the
 // create call answered, shown once with a copy button; closing, another identity or the end of
 // the connection forgets it, also when the create answers later (D60).
-import { onScopeDispose, reactive, ref, useId, watch } from 'vue'
+import { computed, onScopeDispose, reactive, ref, useId, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ApiError, type MutationTarget, type NoParameters } from '@/api/runtime'
 import { useLiveConnection } from '@/api/vue'
@@ -16,13 +16,14 @@ import Icon from '../../Icon/Icon.vue'
 import Input from '../../Input/Input.vue'
 import Select from '../../Select/Select.vue'
 import { toast } from '../../Toast/toast'
-import { attempts, expiresAtFor, forgetWhenGone, type ApiKeyScope } from './apiKeys'
+import { attempts, expiresAtFor, forgetWhenGone, scopesFor, type ApiKeyPools, type ApiKeyRequest, type ApiKeyScope } from './apiKeys'
 
 const props = defineProps<{
-  create: MutationTarget<NoParameters, { name: string; scopes: string[]; expiresAt: string | null }, { secret: string }>
+  create: MutationTarget<NoParameters, ApiKeyRequest, { secret: string }>
   scopes: readonly ApiKeyScope[]
   /** Days a key may live; 0 means never expires. */
   expiryDays: readonly number[]
+  pools?: ApiKeyPools | undefined
 }>()
 
 const open = defineModel<boolean>({ default: false })
@@ -30,7 +31,8 @@ const { t } = useI18n()
 const connection = useLiveConnection()
 const formId = useId()
 
-const form = reactive({ name: '', scopes: [] as string[], days: props.expiryDays[0] ?? 0 })
+const form = reactive({ name: '', scopes: [] as string[], days: props.expiryDays[0] ?? 0, pools: [] as string[] })
+const offered = computed(() => scopesFor(props.scopes, form.pools.length > 0, props.pools?.scopes ?? []))
 const errors = ref<Record<string, string>>({})
 const failure = ref<string>()
 const saving = ref(false)
@@ -58,7 +60,9 @@ async function submit(): Promise<void> {
   saving.value = true
   const current = tries.begin()
   try {
-    const created = await connection.value.call(props.create, {}, { name: form.name.trim(), scopes: [...form.scopes], expiresAt: expiresAtFor(form.days, Date.now()) })
+    // a scope ticked before a pool was chosen is no longer on offer, and is not sent
+    const scopes = form.scopes.filter((scope) => offered.value.some((known) => known.value === scope))
+    const created = await connection.value.call(props.create, {}, { name: form.name.trim(), scopes, expiresAt: expiresAtFor(form.days, Date.now()), ...(form.pools.length > 0 ? { pools: [...form.pools] } : {}) })
     if (current()) {
       secret.value = created.secret
       showsSecret.value = true
@@ -105,7 +109,7 @@ function closed(): void {
   secret.value = undefined
   copied.value = false
   copyFailed.value = false
-  Object.assign(form, { name: '', scopes: [], days: props.expiryDays[0] ?? 0 })
+  Object.assign(form, { name: '', scopes: [], days: props.expiryDays[0] ?? 0, pools: [] })
   errors.value = {}
   failure.value = undefined
 }
@@ -132,9 +136,12 @@ onScopeDispose(forgetCopies)
       <Field :label="t('ui.keyName')" :error="errors['name']" required>
         <Input v-model="form.name" name="name" autocomplete="off" maxlength="100" />
       </Field>
+      <Field v-if="pools && pools.options.length > 0" :label="pools.label" :hint="pools.hint" :error="errors['pools']" group>
+        <Checkbox v-for="pool in pools.options" :key="pool.value" v-model="form.pools" name="pools" :value="pool.value" :label="pool.label" />
+      </Field>
       <Field :label="t('ui.scopes')" :error="errors['scopes']" group>
         <Checkbox
-          v-for="scope in scopes"
+          v-for="scope in offered"
           :key="scope.value"
           v-model="form.scopes"
           name="scopes"

@@ -32,6 +32,6 @@
 | Banner | layout | 9fe8ba1 | notice |
 | Page | layout | 9fe8ba1 | page column |
 | PageHeader | layout | 9fe8ba1 | page title, actions |
-| ApiKeyManager | block | 9fe8ba1, changed here | api keys; dates through src/dates.ts, a phone card with Revoke on its own row |
+| ApiKeyManager | block | 9fe8ba1, changed here | api keys; dates through src/dates.ts, a phone card with Revoke on its own row; pools for a new key, a slot under the name, an own sentence before a revoke |
 | ConnectionBanner | block | 9fe8ba1 | connection lost |
 | LoginForm | block | 9fe8ba1, changed here | sign in: SSO first, password behind a link; `ui.identifier` and `ui.wrongCredentials` say username only (no email login on the server) |

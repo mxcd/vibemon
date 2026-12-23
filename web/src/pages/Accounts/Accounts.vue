@@ -149,6 +149,7 @@ const saveOrder = (kind: 'claude' | 'codex') => attempt(() => connection.value.c
               <Badge v-if="account.ownerId === me.data.value?.id" variant="accent" size="sm">{{ t('app.accounts.owned') }}</Badge>
               <Badge v-else-if="!account.ownerId" size="sm">{{ t('app.accounts.admins') }}</Badge>
               <Badge v-else size="sm" data-owner>{{ t('app.accounts.ownedBy', { name: nameOf.get(account.ownerId) ?? '?' }) }}</Badge>
+              <Badge v-for="pool in account.pools ?? []" :key="pool" size="sm" data-named-pool>{{ t('app.pools.badge', { name: pool }) }}</Badge>
             </span>
           </div>
         </template>

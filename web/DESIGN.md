@@ -27,6 +27,7 @@ mechanical part. Changing it is a decision, recorded below with a date.
 | Dashboard | overview |
 | ListPage (Table in a Card, no SearchTable: the lists are short and read whole) | users, audit |
 | SettingsPage (cards per account) | accounts |
+| SettingsPage (cards per named pool) | pools |
 | block ApiKeyManager | keys |
 
 ## Rules

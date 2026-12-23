@@ -158,6 +158,7 @@ async function refresh(): Promise<void> {
           <template #cell-id="{ row }">
             <span class="overview__run">
               <code>{{ row.id.slice(0, 8) }}</code>
+              <Badge v-if="row.pool" size="sm" data-named-pool>{{ t('app.pools.badge', { name: row.pool }) }}</Badge>
               <Badge v-if="row.inFlight > 0" variant="accent" size="sm" dot>working</Badge>
               <Badge v-else-if="row.live" size="sm">idle</Badge>
             </span>
