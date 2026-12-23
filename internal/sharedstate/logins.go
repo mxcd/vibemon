@@ -145,19 +145,14 @@ func (s *Store) FileLogin(key string, body []byte, refreshToken string) error {
 
 // refuseUsed refuses a refresh token that was used before or that another account holds.
 func refuseUsed(ctx context.Context, q *sqlc.Queries, key string, filed pgtype.Text) error {
-	spent, err := q.IsSpent(ctx, filed.String)
-	if err != nil {
+	use, err := q.GetTokenUse(ctx, filed.String)
+	switch {
+	case err != nil:
 		return fmt.Errorf("sharedstate: login of %s: %w", key, err)
-	}
-	if spent {
+	case use.Spent:
 		return state.ErrSpent
-	}
-	holder, err := q.GetLoginHolder(ctx, filed)
-	if err == nil {
-		return &state.HeldError{AccountKey: holder}
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Errorf("sharedstate: login of %s: %w", key, err)
+	case use.Holder != "":
+		return &state.HeldError{AccountKey: use.Holder}
 	}
 	return nil
 }

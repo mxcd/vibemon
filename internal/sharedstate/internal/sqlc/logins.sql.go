@@ -112,26 +112,23 @@ func (q *Queries) GetLogin(ctx context.Context, accountKey string) (Login, error
 	return i, err
 }
 
-const getLoginHolder = `-- name: GetLoginHolder :one
-SELECT account_key FROM logins WHERE digest = $1
+const getTokenUse = `-- name: GetTokenUse :one
+SELECT EXISTS (SELECT 1 FROM spent_logins s WHERE s.digest = $1::text) AS spent,
+    coalesce((SELECT l.account_key FROM logins l WHERE l.digest = $1::text), '')::text AS holder
 `
 
-func (q *Queries) GetLoginHolder(ctx context.Context, digest pgtype.Text) (string, error) {
-	row := q.db.QueryRow(ctx, getLoginHolder, digest)
-	var account_key string
-	err := row.Scan(&account_key)
-	return account_key, err
+type GetTokenUseRow struct {
+	Spent  bool
+	Holder string
 }
 
-const isSpent = `-- name: IsSpent :one
-SELECT EXISTS (SELECT 1 FROM spent_logins WHERE digest = $1)
-`
-
-func (q *Queries) IsSpent(ctx context.Context, digest string) (bool, error) {
-	row := q.db.QueryRow(ctx, isSpent, digest)
-	var exists bool
-	err := row.Scan(&exists)
-	return exists, err
+// In one statement, so that a rotation cannot commit between the two: whether the token was used,
+// and which account holds it, empty for none.
+func (q *Queries) GetTokenUse(ctx context.Context, digest string) (GetTokenUseRow, error) {
+	row := q.db.QueryRow(ctx, getTokenUse, digest)
+	var i GetTokenUseRow
+	err := row.Scan(&i.Spent, &i.Holder)
+	return i, err
 }
 
 const listLogins = `-- name: ListLogins :many

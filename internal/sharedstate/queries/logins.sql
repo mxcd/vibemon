@@ -8,11 +8,11 @@ FROM logins WHERE account_key = sqlc.arg(account_key) FOR UPDATE;
 -- name: ListLogins :many
 SELECT * FROM logins ORDER BY account_key;
 
--- name: GetLoginHolder :one
-SELECT account_key FROM logins WHERE digest = sqlc.arg(digest);
-
--- name: IsSpent :one
-SELECT EXISTS (SELECT 1 FROM spent_logins WHERE digest = sqlc.arg(digest));
+-- name: GetTokenUse :one
+-- In one statement, so that a rotation cannot commit between the two: whether the token was used,
+-- and which account holds it, empty for none.
+SELECT EXISTS (SELECT 1 FROM spent_logins s WHERE s.digest = sqlc.arg(digest)::text) AS spent,
+    coalesce((SELECT l.account_key FROM logins l WHERE l.digest = sqlc.arg(digest)::text), '')::text AS holder;
 
 -- name: SpendLogin :exec
 INSERT INTO spent_logins (digest) VALUES (sqlc.arg(digest)) ON CONFLICT (digest) DO NOTHING;

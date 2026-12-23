@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/mxcd/vibemon/internal/sharedstate"
+	"github.com/mxcd/vibemon/internal/sharedstate/internal/sqlc"
 	"github.com/mxcd/vibemon/internal/state"
 )
 
@@ -310,6 +312,43 @@ func TestLatePairDoesNotReplaceANewLogin(t *testing.T) {
 	}
 	if got := w.held(a); string(got.Body) != "new sign-in" {
 		t.Fatalf("the late pair took the new login's place: %+v", got)
+	}
+}
+
+// thenRuns is a connection after whose first read something else commits.
+type thenRuns struct {
+	sqlc.DBTX
+	then func()
+}
+
+func (t *thenRuns) QueryRow(ctx context.Context, statement string, arguments ...any) pgx.Row {
+	return thenRow{Row: t.DBTX.QueryRow(ctx, statement, arguments...), then: t.then}
+}
+
+type thenRow struct {
+	pgx.Row
+	then func()
+}
+
+func (r thenRow) Scan(into ...any) error {
+	defer r.then()
+	return r.Row.Scan(into...)
+}
+
+// A token that is rotated while a sign-in asks about it is refused all the same.
+func TestRotationWhileATokenIsAskedAbout(t *testing.T) {
+	w := newWorld(t)
+	a := w.active("a")
+	w.signIn(a, account, "first", "token-1")
+	rotate := sync.OnceFunc(func() {
+		if err := a.Refresh(account, answer("second", "token-2")); err != nil {
+			t.Error(err)
+		}
+	})
+	err := sharedstate.RefuseUsed(context.Background(), &thenRuns{DBTX: w.raw, then: rotate}, "another", "token-1")
+	var held *state.HeldError
+	if !errors.Is(err, state.ErrSpent) && !errors.As(err, &held) {
+		t.Fatalf("the token in use was let through: %v", err)
 	}
 }
 
