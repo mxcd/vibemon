@@ -273,7 +273,7 @@ func (s *ImportSource) readLogins(v Vault, snapshot *state.Snapshot) error {
 			}
 			home := filepath.Join(s.homes, strings.ToLower(a.Email))
 			homes[home] = true
-			path := filepath.Join(home, "auth.json")
+			path := codexAuthPath(home)
 			body, found, err := sourceFile(path)
 			if err != nil {
 				return err
@@ -300,7 +300,7 @@ func (s *ImportSource) readLogins(v Vault, snapshot *state.Snapshot) error {
 			continue
 		}
 		// no account's: not imported, and retired like the others
-		_, found, err := sourceFile(filepath.Join(home, "auth.json"))
+		_, found, err := sourceFile(codexAuthPath(home))
 		if err != nil {
 			return err
 		}
@@ -380,23 +380,14 @@ func (s *ImportSource) readRuns(snapshot *state.Snapshot) error {
 	if err != nil || !found {
 		return err
 	}
-	var doc struct {
-		Runs    map[string]json.RawMessage `json:"runs"`
-		Spend   json.RawMessage            `json:"spend,omitempty"`
-		Batches json.RawMessage            `json:"batches,omitempty"`
-	}
+	var doc runsDocument
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return fmt.Errorf("%s does not parse (%w): move it away to import without its runs and spend", path, err)
 	}
 	for id, body := range doc.Runs {
 		snapshot.Runs[id] = body
 	}
-	doc.Runs = nil
-	meter := struct {
-		Spend   json.RawMessage `json:"spend,omitempty"`
-		Batches json.RawMessage `json:"batches,omitempty"`
-	}{doc.Spend, doc.Batches}
-	snapshot.Meter, err = json.Marshal(meter)
+	snapshot.Meter, err = json.Marshal(meterDocument{doc.Spend, doc.Batches})
 	return err
 }
 
@@ -409,7 +400,7 @@ func (s *ImportSource) Retire(step func(string) error) error {
 	}
 	files := []string{filepath.Join(s.state, "vault.json"), filepath.Join(s.state, "runs.json")}
 	for _, home := range homes {
-		files = append(files, filepath.Join(home, "auth.json"))
+		files = append(files, codexAuthPath(home))
 	}
 	for _, path := range files {
 		if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
@@ -445,7 +436,7 @@ func (s *ImportSource) refuseCredentials() error {
 	}
 	files := []string{filepath.Join(s.state, "vault.json")}
 	for _, home := range homes {
-		files = append(files, filepath.Join(home, "auth.json"))
+		files = append(files, codexAuthPath(home))
 	}
 	for _, path := range files {
 		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
