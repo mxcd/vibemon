@@ -38,7 +38,7 @@ func (s serveStore) remove(service string) error {
 // openServeStore closes the keychain to this process and puts serve's own store in its place. A store that is
 // neither (a test's) stays.
 func openServeStore() error {
-	servesHere.Store(true)
+	claimServer()
 	switch secrets.(type) {
 	case keychain, serveStore:
 	default:

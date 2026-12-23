@@ -248,6 +248,12 @@ type server struct {
 	usable           map[string]usableAccounts // by user id, under mu
 	usableGeneration int64                     // grows with every ForgetUsable, under mu
 	userInflight     map[string]int            // by user id: the requests of the user's keys in flight (not its lease tokens'), under mu
+	// pass takes every request of the public listener while this process is not admitting: it goes to
+	// the active replica. nil on a process of its own, which always serves. shared: the documents are in
+	// a store several replicas share.
+	pass      http.Handler
+	admitting atomic.Bool
+	shared    bool
 	// bodyWait is how long a request's body may take to arrive (bodySeconds; a test shortens it).
 	bodyWait time.Duration
 }
@@ -291,6 +297,25 @@ func harnessPath(escapedPath string) bool {
 }
 
 func (s *server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
+	if s.pass != nil && !s.admitting.Load() {
+		s.passOn(rw, r)
+		return
+	}
+	s.serveHere(rw, r)
+}
+
+// passOn hands a request to the active replica; it counts against maxInflight while it is here.
+func (s *server) passOn(w http.ResponseWriter, r *http.Request) {
+	defer s.inflight.Add(-1)
+	if s.inflight.Add(1) > int64(s.cfg.MaxInflight) {
+		s.refuse(w, r, harnessOf(r.URL.EscapedPath()), "busy", nil)
+		return
+	}
+	s.pass.ServeHTTP(w, r)
+}
+
+// serveHere answers a request in this process.
+func (s *server) serveHere(rw http.ResponseWriter, r *http.Request) {
 	path := r.URL.EscapedPath()
 	if s.app != nil && !harnessPath(path) {
 		s.app.ServeHTTP(rw, r)
@@ -415,9 +440,11 @@ func (s *server) opsHandler() http.Handler {
 	// the app's checks pass (its database). No usable account does not make it unready: the 503 of
 	// admission says more.
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
-		if _, err := loadVault(); err != nil {
-			http.Error(w, "vault unreadable", http.StatusServiceUnavailable)
-			return
+		if !s.shared { // a replica says itself whether it could read its state (AddReadiness)
+			if _, err := loadVault(); err != nil {
+				http.Error(w, "vault unreadable", http.StatusServiceUnavailable)
+				return
+			}
 		}
 		if s.ready != nil {
 			if err := s.ready(r.Context()); err != nil {
@@ -436,20 +463,44 @@ func (s *server) opsHandler() http.Handler {
 // *os.File would be closed by its finalizer, and its flock with it.
 var heldAtExit []func()
 
-// run serves until ctx ends (the first SIGTERM), then drains until the streams finish, drainSeconds
-// pass or cut ends (a second signal), and ends in the same order either way: the poll and vault.lock
-// taken and kept, runs.json written.
-func (s *server) run(ctx, cut context.Context, public, ops net.Listener) error {
+// serving is the two listeners while they serve.
+type serving struct {
+	public, ops *http.Server
+	failed      chan error
+}
+
+func (s *server) listen(public, ops net.Listener) *serving {
 	// No read or write timeout: answers stream for minutes. A body has a deadline of its own
 	// (bodyDeadline).
-	pub := &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
-	opsSrv := &http.Server{Handler: s.opsHandler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
-	errs := make(chan error, 2)
-	go func() { errs <- pub.Serve(public) }()
-	go func() { errs <- opsSrv.Serve(ops) }()
+	on := &serving{
+		public: &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second},
+		ops:    &http.Server{Handler: s.opsHandler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second},
+		failed: make(chan error, 2),
+	}
+	go func() { on.failed <- on.public.Serve(public) }()
+	go func() { on.failed <- on.ops.Serve(ops) }()
+	return on
+}
+
+// drain lets the requests in flight finish for drainSeconds at most, or until cut ends, then closes
+// both listeners.
+func (s *server) drain(on *serving, cut context.Context) {
+	wait := time.Duration(s.cfg.DrainSeconds) * time.Second
+	log.Printf("vibemon serve: draining for up to %s (until %s); a second signal ends it at once", wait, time.Now().Add(wait).Format(time.TimeOnly))
+	drain, cancel := context.WithTimeout(cut, wait)
+	defer cancel()
+	if on.public.Shutdown(drain) != nil {
+		on.public.Close()
+	}
+	on.ops.Close()
+}
+
+// work plans the windows until ctx ends, takes in what earlier processes left and writes the run
+// table, until stop: it returns once a write under way has finished.
+func (s *server) work(ctx context.Context) (stop func()) {
 	go s.spreadLoop(ctx)
 	saved, saverDone := make(chan struct{}), make(chan struct{})
-	go func() { // runs.json at most once a second, the runs that are over let go once a minute
+	go func() { // the runs at most once a second, those that are over let go once a minute
 		defer close(saverDone)
 		tick := time.NewTicker(time.Second)
 		defer tick.Stop()
@@ -465,31 +516,44 @@ func (s *server) run(ctx, cut context.Context, public, ops net.Listener) error {
 					}
 				}
 				if err := s.saveRuns(); err != nil {
-					log.Printf("vibemon serve: %s not written: %v", runsPath(), err)
+					log.Printf("vibemon serve: the runs are not written: %v", err)
 				}
 			case <-saved:
 				return
 			}
 		}
 	}()
+	return sync.OnceFunc(func() {
+		close(saved)
+		<-saverDone // a write in progress finishes before the last one, or it could clear dirty and lose it
+	})
+}
+
+// saveLast writes the run table for the last time: it holds the pending usage and every
+// unacknowledged batch, and nothing takes a batch afterwards.
+func (s *server) saveLast() error {
+	s.mu.Lock()
+	s.stopped = true
+	s.mu.Unlock()
+	return s.saveRuns()
+}
+
+// run serves until ctx ends (the first SIGTERM), then drains until the streams finish, drainSeconds
+// pass or cut ends (a second signal), and ends in the same order either way: the poll and vault.lock
+// taken and kept, runs.json written.
+func (s *server) run(ctx, cut context.Context, public, ops net.Listener) error {
+	on := s.listen(public, ops)
+	stop := s.work(ctx)
 	var err error
 	select {
 	case <-ctx.Done():
-	case err = <-errs:
+	case err = <-on.failed:
 	}
 	if s.mon != nil {
 		s.mon.stop() // no tick starts during the drain; one in progress ends after its account
 	}
-	wait := time.Duration(s.cfg.DrainSeconds) * time.Second
-	log.Printf("vibemon serve: draining for up to %s (until %s); a second signal ends it at once", wait, time.Now().Add(wait).Format(time.TimeOnly))
-	drain, cancel := context.WithTimeout(cut, wait)
-	defer cancel()
-	if pub.Shutdown(drain) != nil {
-		pub.Close()
-	}
-	opsSrv.Close()
-	close(saved)
-	<-saverDone // a write in progress finishes before the last one, or it could clear dirty and lose it
+	s.drain(on, cut)
+	stop()
 	// The process ends holding the poll and the vault: a refresh in flight on the request path has
 	// finished and saved, and nothing starts another before the exit.
 	if s.mon != nil {
@@ -500,10 +564,7 @@ func (s *server) run(ctx, cut context.Context, public, ops net.Listener) error {
 	} else {
 		heldAtExit = append(heldAtExit, unlock)
 	}
-	s.mu.Lock()
-	s.stopped = true // the last runs.json holds the pending usage and every unacknowledged batch
-	s.mu.Unlock()
-	if serr := s.saveRuns(); serr != nil {
+	if serr := s.saveLast(); serr != nil {
 		log.Printf("vibemon serve: %s not written: %v", runsPath(), serr)
 	}
 	if errors.Is(err, http.ErrServerClosed) {

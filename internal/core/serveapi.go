@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/mxcd/vibemon/internal/model"
+	"github.com/mxcd/vibemon/internal/state"
 )
 
 // The surface of vibemon serve that cmd/vibemon wires the dashboard and API to (plan D1): opening
@@ -31,28 +32,43 @@ type ServeOptions struct {
 	ConfigPath string
 	Listen     string
 	Ops        string
+	// Shared, when set, is the store several replicas share; nil keeps the files. Such a serve needs no
+	// writable directory and takes no serve.lock: it is one replica, and who runs it decides when it
+	// loads the state and admits requests (replica.go).
+	Shared state.Store
+	// Now is the clock of a shared serve, the database's; nil is this computer's.
+	Now func() time.Time
 }
 
-// Serve is an opened vibemon serve: its configuration read, serve.lock held, both listeners bound,
-// its state loaded (loadState: a vault that does not read refuses the start, a torn runs.json is set
-// aside).
+// Serve is an opened vibemon serve: its configuration read, both listeners bound. With files it holds
+// serve.lock and has its state loaded (loadState: a vault that does not read refuses the start, a torn
+// runs.json is set aside).
 type Serve struct {
 	server        *server
 	public, ops   net.Listener
 	release       func()
+	serving       *serving // the listeners of a shared serve, from Listen on
 	PublicAddress string
 	OpsAddress    string
 }
 
-// OpenServe opens serve as cmdServe did: one server per state directory.
+// OpenServe opens serve as cmdServe did: one server per state directory, or one replica of those on a
+// shared store.
 func OpenServe(options *ServeOptions) (*Serve, error) {
 	if options == nil {
 		options = &ServeOptions{}
 	}
-	if err := openServeStore(); err != nil { // before anything is loaded
+	shared := options.Shared != nil
+	if shared { // before anything is loaded
+		useSharedStore(options.Shared)
+	} else if err := openServeStore(); err != nil {
 		return nil, err
 	}
-	cfg, err := loadServerConfig(serverConfigPath(options.ConfigPath))
+	path := serverConfigPath(options.ConfigPath)
+	if shared && options.ConfigPath == "" && os.Getenv("VIBEMON_CONFIG") == "" && os.Getenv("VIBEMON_STATE") == "" {
+		path = "" // a replica has no state directory: the defaults, unless a file is named
+	}
+	cfg, err := loadServerConfig(path)
 	if err != nil {
 		return nil, err
 	}
@@ -62,9 +78,11 @@ func OpenServe(options *ServeOptions) (*Serve, error) {
 	if options.Ops != "" {
 		cfg.Ops = options.Ops
 	}
-	release, err := serveLock()
-	if err != nil {
-		return nil, err
+	release := func() {}
+	if !shared {
+		if release, err = serveLock(); err != nil {
+			return nil, err
+		}
 	}
 	public, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
@@ -78,14 +96,19 @@ func OpenServe(options *ServeOptions) (*Serve, error) {
 		return nil, err
 	}
 	s := newServer(cfg)
-	if err := s.loadState(); err != nil {
+	s.mon = newServerMonitor()
+	s.mon.logNotices()
+	if shared {
+		s.shared, s.runStore = true, options.Shared
+		if options.Now != nil {
+			s.now = options.Now
+		}
+	} else if err := s.loadState(); err != nil {
 		public.Close()
 		ops.Close()
 		release()
 		return nil, err
 	}
-	s.mon = newServerMonitor()
-	s.mon.logNotices()
 	return &Serve{server: s, public: public, ops: ops, release: release,
 		PublicAddress: public.Addr().String(), OpsAddress: ops.Addr().String()}, nil
 }
@@ -95,10 +118,30 @@ func OpenServe(options *ServeOptions) (*Serve, error) {
 func (s *Serve) MountApp(app http.Handler) { s.server.app = app }
 
 // AddReadiness makes /readyz answer 503 while check fails: the app's database.
-func (s *Serve) AddReadiness(check func(context.Context) error) { s.server.ready = check }
+func (s *Serve) AddReadiness(check func(context.Context) error) {
+	before := s.server.ready
+	s.server.ready = func(ctx context.Context) error {
+		if before != nil {
+			if err := before(ctx); err != nil {
+				return err
+			}
+		}
+		return check(ctx)
+	}
+}
 
 // AddMetrics appends more metrics to the ops listener's /metrics, after serve's own.
-func (s *Serve) AddMetrics(write func(io.Writer) error) { s.server.moreMetrics = write }
+func (s *Serve) AddMetrics(write func(io.Writer) error) {
+	before := s.server.moreMetrics
+	s.server.moreMetrics = func(w io.Writer) error {
+		if before != nil {
+			if err := before(w); err != nil {
+				return err
+			}
+		}
+		return write(w)
+	}
+}
 
 // Run starts the poll and the loopback dashboard (unless VIBEMON_WEB is off) and serves until ctx
 // ends (the first SIGTERM), then drains until the streams finish, drainSeconds pass or cut ends (a

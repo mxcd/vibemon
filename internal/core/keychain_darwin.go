@@ -27,6 +27,9 @@ var errKeychainClosed = errors.New("the login keychain is closed to this process
 // servesHere is set by OpenServe and never cleared: a server keeps its logins in its state directory.
 var servesHere atomic.Bool
 
+// claimServer closes the keychain to this process: it serves.
+func claimServer() { servesHere.Store(true) }
+
 // keychainOpen is the first thing every function that runs securityTool asks. The login keychain holds the real
 // logins of the person at this Mac, and neither HOME nor VIBEMON_STATE leads away from it.
 func keychainOpen() error { return keychainRefusal(testing.Testing()) }

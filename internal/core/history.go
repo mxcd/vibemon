@@ -56,7 +56,12 @@ var historyVersion atomic.Int64
 // once and renamed history.jsonl.imported. serve wrote its polls to that file until it had a
 // database, so an upgraded server keeps its charts; on a new state directory there is none.
 func (s *Serve) UseHistory(store HistoryStore) error {
-	if old := readHistoryFile(time.Now().Add(-historyKeep)); len(old) > 0 {
+	// A replica's history file is nobody's to move: state import takes an installation's in.
+	var old []sample
+	if inFiles() {
+		old = readHistoryFile(time.Now().Add(-historyKeep))
+	}
+	if len(old) > 0 {
 		// Stored, not queued, before the file goes: a failed write keeps the file for the next start
 		// (review round 2, H).
 		if err := store.Store(modelSamples(old)); err != nil {

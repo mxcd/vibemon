@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -339,5 +340,54 @@ func TestALoginRenewedMeanwhileIsUsed(t *testing.T) {
 	store = splitLogins{&renewedStore{memStore: m, renewed: renewed}}
 	if err := refreshLogin(v, v["u"]); err != nil || v["u"].OAuth.AccessToken != "A2" {
 		t.Fatalf("renewed meanwhile: %v %+v", err, v["u"].OAuth)
+	}
+}
+
+// A replica passes every request on until it admits, and again once it retired; what another replica
+// passed to it is answered here or not at all. It takes no serve.lock and needs no directory.
+func TestASharedServePassesOnUntilItAdmits(t *testing.T) {
+	m := sharedStore(t)
+	beforeSecrets := secrets
+	t.Cleanup(func() { secrets = beforeSecrets })
+	t.Setenv("VIBEMON_STATE", "") // a replica has none
+	now := time.Now().Add(-time.Hour)
+	serve, err := OpenServe(&ServeOptions{Listen: "127.0.0.1:0", Ops: "127.0.0.1:0", Shared: m, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	passed := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) })
+	serve.Listen(passed)
+	local := httptest.NewServer(serve.Local(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) })))
+	t.Cleanup(local.Close)
+	cut, cutNow := context.WithCancel(context.Background())
+	cutNow()
+	t.Cleanup(func() { serve.Drain(cut) })
+	status := func(url string) int {
+		t.Helper()
+		response, err := http.Post(url+"/v1/messages", "application/json", strings.NewReader("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = response.Body.Close()
+		return response.StatusCode
+	}
+	public := "http://" + serve.PublicAddress
+	if got := []int{status(public), status(local.URL)}; !slices.Equal(got, []int{http.StatusTeapot, http.StatusBadGateway}) {
+		t.Errorf("before it admits: %v", got)
+	}
+	if err := serve.Load(); err != nil {
+		t.Fatal(err)
+	}
+	serve.Admit()
+	// No credential: the request reached the proxy of this process.
+	if got := []int{status(public), status(local.URL)}; !slices.Equal(got, []int{http.StatusUnauthorized, http.StatusUnauthorized}) {
+		t.Errorf("admitting: %v", got)
+	}
+	serve.Retire()
+	if got := []int{status(public), status(local.URL)}; !slices.Equal(got, []int{http.StatusTeapot, http.StatusBadGateway}) {
+		t.Errorf("retired: %v", got)
+	}
+	if !serve.server.now().Equal(now) {
+		t.Error("the clock is not the store's")
 	}
 }
