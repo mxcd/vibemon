@@ -88,6 +88,12 @@ func CanManageKeys() authz.Check {
 	return authz.All(authz.IsUser(), authz.Not(IsAPIKey()))
 }
 
+// CanManageNamedPools passes an admin in a browser session: the named pools decide what a key reaches,
+// so no key changes them.
+func CanManageNamedPools() authz.Check {
+	return authz.All(CanManageKeys(), CanAdminister())
+}
+
 // CanAdminister passes an admin who may write: pool settings and users.
 func CanAdminister() authz.Check {
 	return authz.All(authz.IsAdmin(), CanWrite())

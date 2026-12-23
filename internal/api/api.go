@@ -57,6 +57,8 @@ type AccountItem struct {
 	LiveRuns     int        `json:"liveRuns"`
 	OwnerID      string     `json:"ownerId,omitempty"`
 	SharedWith   []string   `json:"sharedWith"`
+	// Pools are the names of the named pools the account is in: for its owner and admins, else empty.
+	Pools []string `json:"pools"`
 }
 
 // RunUsageItem is a run's tokens and cost of one model.
@@ -79,6 +81,8 @@ type RunItem struct {
 	InFlight int            `json:"inFlight"`
 	Live     bool           `json:"live"`
 	Usage    []RunUsageItem `json:"usage"`
+	// Pool is the name of the run's named pool: for admins and the run's user; empty without one.
+	Pool string `json:"pool,omitempty"`
 }
 
 // OverviewItem is the dashboard's main view.
@@ -228,6 +232,10 @@ type KeyItem struct {
 	ExpiresAt  *time.Time `json:"expiresAt"`
 	LastUsedAt *time.Time `json:"lastUsedAt"`
 	RevokedAt  *time.Time `json:"revokedAt"`
+	// Pooled: the key was made with named pools and reaches the accounts of Pools and no others;
+	// with none left it reaches nothing.
+	Pooled bool     `json:"pooled"`
+	Pools  []string `json:"pools"`
 }
 
 // CreatedKeyItem is a new key with its text, the secret, shown once.
@@ -312,6 +320,9 @@ type CreateKeyRequest struct {
 	Name      string     `json:"name" validate:"required,max=100"`
 	Scopes    []string   `json:"scopes" validate:"required,min=1,dive,oneof=read write inference lease"`
 	ExpiresAt *time.Time `json:"expiresAt"`
+	// Pools makes a pooled key of these named pools: admins only, and not with the scopes read or
+	// write. A key made without never gets one.
+	Pools []string `json:"pools,omitempty" validate:"max=200"`
 }
 
 // RoleRequest sets a user's role.
@@ -432,4 +443,63 @@ type LabelUsageItem struct {
 	Final     bool             `json:"final"`
 	Unmetered int64            `json:"unmetered"`
 	Entries   []UsageEntryItem `json:"entries"`
+}
+
+// NamedPoolSettingItem is a named pool as an admin manages it: its accounts by filing id and the
+// pooled keys authorized on it, by id.
+type NamedPoolSettingItem struct {
+	Name     string              `json:"name"`
+	Title    string              `json:"title"`
+	Kinds    []NamedPoolKindItem `json:"kinds"`
+	Accounts []string            `json:"accounts"`
+	Keys     []string            `json:"keys"`
+}
+
+// NamedPoolAccountItem is an account that can be put into a named pool. ID is the id of its filing:
+// an account removed and added again has a new one, and is in no pool.
+type NamedPoolAccountItem struct {
+	ID   string `json:"id"`
+	Kind string `json:"kind" enum:"claude,codex"`
+	Name string `json:"name"`
+}
+
+// NamedPoolKeyItem is a pooled key of any user that is not revoked. User is the name of its user,
+// the email without one.
+type NamedPoolKeyItem struct {
+	ID     string   `json:"id"`
+	Name   string   `json:"name"`
+	Prefix string   `json:"prefix"`
+	User   string   `json:"user"`
+	Pools  []string `json:"pools"`
+}
+
+// NamedPoolSettingsItem is what an admin manages the named pools with: the pools by name, every
+// account and every pooled key that is not revoked.
+type NamedPoolSettingsItem struct {
+	Pools    []NamedPoolSettingItem `json:"pools"`
+	Accounts []NamedPoolAccountItem `json:"accounts"`
+	Keys     []NamedPoolKeyItem     `json:"keys"`
+}
+
+// NamedPoolParameters name one named pool.
+type NamedPoolParameters struct {
+	Name string `path:"name"`
+}
+
+// NamedPoolMemberParameters name one account (by filing id) or one key of a named pool.
+type NamedPoolMemberParameters struct {
+	Name string `path:"name"`
+	ID   string `path:"id"`
+}
+
+// CreateNamedPoolRequest makes a named pool. Name is what clients send: 1 to 63 of a-z 0-9 and -,
+// neither first nor last a -. Title is for people, 1 to 100 characters.
+type CreateNamedPoolRequest struct {
+	Name  string `json:"name" validate:"required,max=63"`
+	Title string `json:"title" validate:"required,max=100"`
+}
+
+// NamedPoolTitleRequest renames what a named pool is called for people; its name stays.
+type NamedPoolTitleRequest struct {
+	Title string `json:"title" validate:"required,max=100"`
 }

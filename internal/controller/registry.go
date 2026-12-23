@@ -67,7 +67,10 @@ func newRegistry(c *controllers, observer livewire.Observer, startUnit livewire.
 	if err != nil {
 		return nil, err
 	}
-	poolTables := []string{TablePool, repository.TableAccountOwners, repository.TableAccountShares, repository.TableUsers}
+	poolTables := []string{TablePool, repository.TableAccountOwners, repository.TableAccountShares, repository.TableUsers,
+		repository.TableNamedPools, repository.TablePoolAccounts}
+	namedPoolTables := []string{TablePool, repository.TableNamedPools, repository.TablePoolAccounts, repository.TableAPIKeyPools,
+		repository.TableAPIKeys, repository.TableUsers}
 	return registry, registry.Add(
 		livewire.NewObject("me", "/me", &livewire.ObjectOptions[api.MeItem, livewire.NoParameters]{
 			Description: "The signed-in user, or the user of the API key, with the scopes it acts with.",
@@ -87,7 +90,7 @@ func newRegistry(c *controllers, observer livewire.Observer, startUnit livewire.
 		}),
 		livewire.NewList("apiKeys", "/keys", &livewire.ListOptions[api.KeyItem, livewire.NoParameters]{
 			Description: "The caller's API keys, revoked and expired ones included; never a secret.",
-			Tables:      []string{repository.TableAPIKeys}, Read: authorization.CanManageKeys(), Load: c.listKeys,
+			Tables:      []string{repository.TableAPIKeys, repository.TableAPIKeyPools, repository.TableNamedPools}, Read: authorization.CanManageKeys(), Load: c.listKeys,
 		}),
 		livewire.NewList("auditLog", "/audit", &livewire.ListOptions[api.AuditItem, livewire.NoParameters]{
 			Description: "The newest audit entries: every entry for an admin, the caller's own otherwise.",
@@ -122,7 +125,7 @@ func newRegistry(c *controllers, observer livewire.Observer, startUnit livewire.
 			Check:       authorization.CanWrite(), Handle: c.refresh,
 		}),
 		livewire.NewMutation("createApiKey", http.MethodPost, "/keys", &livewire.MutationOptions[livewire.NoParameters, api.CreateKeyRequest, api.CreatedKeyItem]{
-			Description: "Issues an API key of the caller with the scopes read, write, inference and lease; the answer shows the key once.",
+			Description: "Issues an API key of the caller with the scopes read, write, inference and lease; the answer shows the key once. With pools (admins, scopes inference and lease only): a key that reaches their accounts and no others.",
 			Check:       authorization.CanManageKeys(), Status: http.StatusCreated, SecretResponse: true, Handle: c.createKey,
 		}),
 		livewire.NewMutation("revokeApiKey", http.MethodDelete, "/keys/{id}", &livewire.MutationOptions[api.KeyParameters, livewire.NoBody, livewire.NoContent]{
@@ -131,7 +134,41 @@ func newRegistry(c *controllers, observer livewire.Observer, startUnit livewire.
 		}),
 		livewire.NewObject("pools", "/pools", &livewire.ObjectOptions[api.NamedPoolsItem, livewire.NoParameters]{
 			Description: "The named pools the calling key may use, sorted by name, each with its accounts and those that are ready, by kind. pooled: the key was made with pools.",
-			Tables:      []string{repository.TableAPIKeys, TablePool}, Read: authorization.CanListPools(), Load: c.namedPools,
+			Tables:      namedPoolTables, Read: authorization.CanListPools(), Load: c.namedPools,
+		}),
+		// The named pools as an admin manages them, in a browser session only. A change is one step: one
+		// account or one key, never a whole set, which two admins would overwrite for each other.
+		livewire.NewObject("namedPoolSettings", "/pools/settings", &livewire.ObjectOptions[api.NamedPoolSettingsItem, livewire.NoParameters]{
+			Description: "Every named pool with its accounts and keys, every account and every pooled key that is not revoked. Admins in a browser session.",
+			Tables:      namedPoolTables, Read: authorization.CanManageNamedPools(), Load: c.namedPoolSettings,
+		}),
+		livewire.NewMutation("createNamedPool", http.MethodPost, "/pools", &livewire.MutationOptions[livewire.NoParameters, api.CreateNamedPoolRequest, api.NamedPoolSettingItem]{
+			Description: "Makes a named pool. 409 for a name taken. Admins in a browser session.",
+			Check:       authorization.CanManageNamedPools(), Status: http.StatusCreated, Handle: c.createNamedPool,
+		}),
+		livewire.NewMutation("renameNamedPool", http.MethodPut, "/pools/{name}", &livewire.MutationOptions[api.NamedPoolParameters, api.NamedPoolTitleRequest, api.NamedPoolSettingItem]{
+			Description: "Sets a named pool's title. Admins in a browser session.",
+			Check:       authorization.CanManageNamedPools(), Handle: c.renameNamedPool,
+		}),
+		livewire.NewMutation("deleteNamedPool", http.MethodDelete, "/pools/{name}", &livewire.MutationOptions[api.NamedPoolParameters, livewire.NoBody, livewire.NoContent]{
+			Description: "Deletes a named pool: its keys and leases reach it no more. Admins in a browser session.",
+			Check:       authorization.CanManageNamedPools(), Handle: c.deleteNamedPool,
+		}),
+		livewire.NewMutation("addNamedPoolAccount", http.MethodPut, "/pools/{name}/accounts/{id}", &livewire.MutationOptions[api.NamedPoolMemberParameters, livewire.NoBody, livewire.NoContent]{
+			Description: "Puts an account, by its filing id, into a named pool. 404 when no account has this id any more. Admins in a browser session.",
+			Check:       authorization.CanManageNamedPools(), Handle: c.addNamedPoolAccount,
+		}),
+		livewire.NewMutation("removeNamedPoolAccount", http.MethodDelete, "/pools/{name}/accounts/{id}", &livewire.MutationOptions[api.NamedPoolMemberParameters, livewire.NoBody, livewire.NoContent]{
+			Description: "Takes an account out of a named pool. Admins in a browser session.",
+			Check:       authorization.CanManageNamedPools(), Handle: c.removeNamedPoolAccount,
+		}),
+		livewire.NewMutation("addNamedPoolKey", http.MethodPut, "/pools/{name}/keys/{id}", &livewire.MutationOptions[api.NamedPoolMemberParameters, livewire.NoBody, livewire.NoContent]{
+			Description: "Opens a named pool to a pooled key. 400 for a key made without pools or revoked. Admins in a browser session.",
+			Check:       authorization.CanManageNamedPools(), Handle: c.addNamedPoolKey,
+		}),
+		livewire.NewMutation("removeNamedPoolKey", http.MethodDelete, "/pools/{name}/keys/{id}", &livewire.MutationOptions[api.NamedPoolMemberParameters, livewire.NoBody, livewire.NoContent]{
+			Description: "Withdraws a named pool from a key. Admins in a browser session.",
+			Check:       authorization.CanManageNamedPools(), Handle: c.removeNamedPoolKey,
 		}),
 		// The lease tokens (docs/plan/impl/lease-tokens.md): the scope lease opens these four and /pools, and
 		// nothing else. Each has one 409, so a plain Conflict needs no reason.
@@ -285,6 +322,10 @@ func (c *controllers) refresh(ctx context.Context, _ *livewire.NoParameters, _ *
 }
 
 func (c *controllers) createKey(ctx context.Context, _ *livewire.NoParameters, body *api.CreateKeyRequest) (*api.CreatedKeyItem, error) {
+	// There are no named pools yet. A key asked for with pools must not come out as one without.
+	if len(body.Pools) > 0 {
+		return nil, livewire.Invalid(map[string]string{"request": "there is no such pool"})
+	}
 	scopes := make([]model.Scope, 0, len(body.Scopes))
 	for _, scope := range body.Scopes {
 		scopes = append(scopes, model.Scope(scope))
@@ -314,11 +355,6 @@ func (c *controllers) setActive(ctx context.Context, parameters *api.UserParamet
 		return nil, responseError(err)
 	}
 	return new(toUserItem(*user)), nil
-}
-
-// namedPools: there are no named pools yet, so no key is pooled.
-func (c *controllers) namedPools(context.Context, *livewire.NoParameters) (*api.NamedPoolsItem, error) {
-	return &api.NamedPoolsItem{Items: []api.NamedPoolItem{}}, nil
 }
 
 func (c *controllers) mintToken(ctx context.Context, _ *livewire.NoParameters, body *api.MintTokenRequest) (*api.MintedTokenItem, error) {
