@@ -108,7 +108,9 @@ func TestAThrottledRefreshWithoutADatabaseIsClosedBeforeTheProcessEnds(t *testin
 	held.Release()
 	<-victim
 	c.awaitActive(holder)
-	if within(drain+40*time.Second, holder.ended) {
+	// Longer than the drain and than the 60 s an exit may wait for usage that is not written, which the
+	// cut database keeps open too.
+	if within(drain+80*time.Second, holder.ended) {
 		t.Error("the process ended while its attempt is open")
 	}
 	holder.proxy.restore()
@@ -132,7 +134,8 @@ func polls(r *replica) (n int) {
 }
 
 // A process stopped in the middle of a poll, and woken after another one is active, calls the provider
-// no more.
+// no more. It does not prove the check before a send by itself (the unit test does): it shows that the
+// whole holds together.
 func TestAWokenProcessPollsNoMore(t *testing.T) {
 	scenario(t)
 	c := newCluster(t, 3, "", "a", "b")
@@ -236,7 +239,8 @@ func TestStalledUploadsLeaveAStandbyItsSlots(t *testing.T) {
 }
 
 // A replica that cannot open the stored state is never ready and never active, also when the active one
-// dies and it is the only other one: a healthy one that comes later takes over.
+// dies and it is the only other one: a healthy one that comes later takes over. It does not prove the
+// check before an election by itself (the unit test does): it shows that the whole holds together.
 func TestAReplicaWithoutTheKeyNeverTakesOver(t *testing.T) {
 	scenario(t)
 	c := newCluster(t, 1, "")
