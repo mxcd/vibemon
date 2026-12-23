@@ -2,21 +2,28 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/url"
+	"os"
+	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	livewireclient "github.com/govengers/livewire/client"
 
 	"github.com/mxcd/vibemon/internal/controller"
 	"github.com/mxcd/vibemon/internal/core"
 	"github.com/mxcd/vibemon/internal/model"
+	"github.com/mxcd/vibemon/internal/testdatabase"
 )
 
 // The accounts of the fake pool that the tests put into named pools.
@@ -419,18 +426,33 @@ func TestDatabaseAwayIsNot401(t *testing.T) {
 	}
 }
 
-// settingsSocket subscribes the browser session to the settings page's live read and answers a wait
-// for a push of which holds is true. The Go client of livewire takes API keys only, which may not read
-// this, so the frames are spoken here.
-func settingsSocket(t *testing.T, c *caller) func(t *testing.T, holds func(s settings) bool) {
+// socketFrame is what the server sends: the answer to a request (ID) or a push (Kind).
+type socketFrame struct {
+	ID      string          `json:"id"`
+	OK      bool            `json:"ok"`
+	Status  int             `json:"status"`
+	Kind    string          `json:"kind"`
+	Payload json.RawMessage `json:"payload"`
+	Error   json.RawMessage `json:"error"`
+}
+
+// dialSocket opens the live socket as the caller: with its API key, or as a browser with its session
+// and the dashboard's origin. The Go client of livewire takes API keys only, so the frames are spoken
+// here.
+func dialSocket(t *testing.T, c *caller) *websocket.Conn {
 	t.Helper()
 	address, err := url.Parse(c.app.server.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	header := http.Header{"Origin": {c.app.server.URL}}
-	for _, cookie := range c.client.Jar.Cookies(address) {
-		header.Add("Cookie", cookie.String())
+	header := http.Header{}
+	if c.key != "" {
+		header.Set("Authorization", "Bearer "+c.key)
+	} else {
+		header.Set("Origin", c.app.server.URL)
+		for _, cookie := range c.client.Jar.Cookies(address) {
+			header.Add("Cookie", cookie.String())
+		}
 	}
 	connection, response, err := websocket.DefaultDialer.DialContext(t.Context(), "ws://"+address.Host+controller.BasePath+"/socket", header)
 	if err != nil {
@@ -438,6 +460,15 @@ func settingsSocket(t *testing.T, c *caller) func(t *testing.T, holds func(s set
 	}
 	_ = response.Body.Close()
 	t.Cleanup(func() { _ = connection.Close() })
+	_ = connection.SetReadDeadline(time.Now().Add(30 * time.Second))
+	return connection
+}
+
+// settingsSocket subscribes the browser session to the settings page's live read and answers a wait
+// for a push of which holds is true.
+func settingsSocket(t *testing.T, c *caller) func(t *testing.T, holds func(s settings) bool) {
+	t.Helper()
+	connection := dialSocket(t, c)
 	if err := connection.WriteJSON(map[string]string{"id": "1", "op": "subscribe", "target": "namedPoolSettings"}); err != nil {
 		t.Fatal(err)
 	}
@@ -446,11 +477,7 @@ func settingsSocket(t *testing.T, c *caller) func(t *testing.T, holds func(s set
 		last := ""
 		_ = connection.SetReadDeadline(time.Now().Add(15 * time.Second))
 		for {
-			var frame struct {
-				Kind    string          `json:"kind"`
-				Payload json.RawMessage `json:"payload"`
-				Error   json.RawMessage `json:"error"`
-			}
+			var frame socketFrame
 			if err := connection.ReadJSON(&frame); err != nil {
 				t.Fatalf("no push showed the change (%v); the last one: %s", err, last)
 			}
@@ -469,6 +496,149 @@ func settingsSocket(t *testing.T, c *caller) func(t *testing.T, holds func(s set
 				return
 			}
 		}
+	}
+}
+
+// The socket opens the managing of named pools to the same caller as REST: an admin in a browser
+// session, not a user and not an admin's key.
+func TestOnlyAdminsInASessionManagePoolsOverTheSocket(t *testing.T) {
+	app := startTestApplication(t, "")
+	ada, bob := app.signIn(t, "ada"), app.signIn(t, "bob")
+	ada.makePool("fast", "team@example.com")
+	filing := ada.filingOf("team@example.com")
+	_, keyID := ada.pooledKey("fast")
+	member := func(id string) map[string]string { return map[string]string{"name": "fast", "id": id} }
+	named := map[string]string{"name": "fast"}
+	requests := []map[string]any{
+		{"op": "query", "target": "namedPoolSettings"},
+		{"op": "subscribe", "target": "namedPoolSettings"},
+		{"op": "call", "target": "createNamedPool", "body": map[string]any{"name": "large", "title": "Large"}},
+		{"op": "call", "target": "renameNamedPool", "params": named, "body": map[string]any{"title": "Other"}},
+		{"op": "call", "target": "removeNamedPoolAccount", "params": member(filing)},
+		{"op": "call", "target": "addNamedPoolAccount", "params": member(filing)},
+		{"op": "call", "target": "removeNamedPoolKey", "params": member(keyID)},
+		{"op": "call", "target": "addNamedPoolKey", "params": member(keyID)},
+		{"op": "call", "target": "deleteNamedPool", "params": named},
+	}
+	answers := func(who *caller) (statuses []int) {
+		connection := dialSocket(t, who)
+		for i, request := range requests {
+			id := strconv.Itoa(i + 1)
+			frame := maps.Clone(request)
+			frame["id"] = id
+			if frame["op"] == "call" {
+				frame["idempotencyKey"] = uuid.NewString()
+			}
+			if err := connection.WriteJSON(frame); err != nil {
+				t.Fatal(err)
+			}
+			for {
+				var answer socketFrame
+				if err := connection.ReadJSON(&answer); err != nil {
+					t.Fatal(err)
+				}
+				if answer.ID == id {
+					statuses = append(statuses, answer.Status)
+					break
+				}
+			}
+		}
+		return statuses
+	}
+	before := ada.settings()
+	for name, who := range map[string]*caller{"a user": bob, "an admin's write key": ada.withKey("write"), "a user's write key": bob.withKey("write")} {
+		for i, status := range answers(who) {
+			if status != http.StatusForbidden {
+				t.Errorf("%s, %v: %d, want 403", name, requests[i]["target"], status)
+			}
+		}
+	}
+	if after := ada.settings(); !reflect.DeepEqual(before.Pools, after.Pools) {
+		t.Errorf("a refused request changed the pools: %+v, %+v", before.Pools, after.Pools)
+	}
+	want := []int{200, 200, 201, 200, 204, 204, 204, 204, 204}
+	if got := answers(ada); !slices.Equal(got, want) {
+		t.Errorf("an admin's session: %v, want %v", got, want)
+	}
+}
+
+// The README's way back to a version without named pools, as it is written there: every pooled key
+// and every lease of a pool is revoked, lapsed ones too, nothing else is, and the count says 0.
+func TestReadmeWayBack(t *testing.T) {
+	readme, err := os.ReadFile("../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, after, found := strings.Cut(string(readme), "#### Going back to a version without named pools")
+	_, block, opened := strings.Cut(after, "```sql\n")
+	block, _, closed := strings.Cut(block, "```")
+	if !found || !opened || !closed {
+		t.Fatal("the README has no SQL for the way back")
+	}
+	var statements []string
+	for _, statement := range strings.Split(block, ";") {
+		if statement = strings.TrimSpace(statement); statement != "" {
+			statements = append(statements, statement)
+		}
+	}
+	for _, dialect := range []string{"sqlite", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			databaseURL, driver := "", "sqlite"
+			if dialect == "postgres" {
+				databaseURL, driver = testdatabase.PostgresURL(t), "pgx"
+			}
+			app := startTestApplication(t, databaseURL)
+			ada := app.signIn(t, "ada")
+			ada.makePool("fast")
+			plain := ada.withKey("inference", "lease")
+			pooled, _ := ada.pooledKey("fast")
+			kept, live, lapsed := plain.mint("kept", 0), pooled.mint("live", 0), pooled.mint("lapsed", 0)
+			lapse(t, app, lapsed.ID)
+
+			source := databaseURL
+			if dialect == "sqlite" {
+				source = app.sqlitePath
+			}
+			db, err := sql.Open(driver, source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			connection, err := db.Conn(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer connection.Close()
+			last := len(statements) - 1
+			for _, statement := range statements[:last] {
+				if _, err := connection.ExecContext(t.Context(), statement); err != nil {
+					t.Fatalf("%s: %v", statement, err)
+				}
+			}
+			var left int
+			if err := connection.QueryRowContext(t.Context(), statements[last]).Scan(&left); err != nil {
+				t.Fatalf("%s: %v", statements[last], err)
+			}
+			if left != 0 {
+				t.Errorf("the count says %d", left)
+			}
+
+			admission := keyAdmission(app.services)
+			if _, err := admission.Resolve(t.Context(), pooled.key); !errors.Is(err, core.ErrKeyRefused) {
+				t.Errorf("the pooled key: %v", err)
+			}
+			for name, token := range map[string]mintedToken{"live": live, "lapsed": lapsed} {
+				if _, err := admission.ResolveLease(t.Context(), token.Token); !errors.Is(err, core.ErrKeyRefused) {
+					t.Errorf("the %s lease of a pool: %v", name, err)
+				}
+			}
+			if _, err := admission.Resolve(t.Context(), plain.key); err != nil {
+				t.Errorf("the key without pools: %v", err)
+			}
+			if _, err := admission.ResolveLease(t.Context(), kept.Token); err != nil {
+				t.Errorf("the lease without a pool: %v", err)
+			}
+		})
 	}
 }
 
