@@ -234,7 +234,6 @@ type server struct {
 	spend          map[string]monthSpend    // by vault key of a key account
 	unpricedSeen   map[string]bool          // models logged as unpriced since the start
 	standingAt     map[string]time.Time     // by vault key: when headers last wrote its windows
-	promptedAt     map[string]time.Time     // by vault key: when its window's test prompt was last sent (spread.go)
 	scrapeMu       sync.Mutex               // one /metrics at a time (collect, then render)
 	inflightOf     map[string]*atomic.Int64 // by harness, for the gauge; fixed keys, so read without a lock
 	// app serves every path of the public listener the harnesses do not use: the dashboard and its
@@ -256,7 +255,7 @@ type server struct {
 func newServer(cfg *serverConfig) *server {
 	s := &server{cfg: cfg, metrics: newMetrics(), now: time.Now, runStore: &fileStore{}, sent: map[string]bool{}, dispatched: map[string]bool{}, unstruck: map[string]requestResult{}, earlier: map[string]state.Request{}, savedRuns: map[string][]byte{}, upstream: defaultUpstream, next: http.DefaultTransport,
 		runs: map[string]*run{}, rankings: map[string]rankView{}, benchedHere: map[string]time.Time{},
-		spend: map[string]monthSpend{}, unpricedSeen: map[string]bool{}, standingAt: map[string]time.Time{}, promptedAt: map[string]time.Time{},
+		spend: map[string]monthSpend{}, unpricedSeen: map[string]bool{}, standingAt: map[string]time.Time{},
 		usable: map[string]usableAccounts{}, userInflight: map[string]int{}, bodyWait: time.Duration(cfg.BodySeconds) * time.Second}
 	s.backend = s.proxyHandler()
 	s.inflightOf = map[string]*atomic.Int64{kindClaude: {}, kindCodex: {}}

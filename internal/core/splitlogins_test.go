@@ -73,19 +73,29 @@ func TestLoginsStoredApartStayOutOfTheDocument(t *testing.T) {
 		t.Errorf("read: %+v %+v", got["u"], got["k"])
 	}
 
-	// A new login: the flag was the old one's, and a write of the old pair is refused.
+	// A login changed and not filed is refused.
+	changed := Vault{"u": {UUID: "u", Email: "a@x.io", LoginGeneration: 1, OAuth: OAuth{AccessToken: "secret-9"}}}
+	if err := saveVault(changed); !errors.Is(err, state.ErrChanged) {
+		t.Errorf("a login nobody filed was dropped unsaid: %v", err)
+	}
+
+	// A new login: the flag was the old one's, and a write of what was read before leaves it in place.
 	next, _ := json.Marshal(OAuth{AccessToken: "secret-3", RefreshToken: "secret-4"})
 	if err := store.FileLogin("u", next, "secret-4"); err != nil {
 		t.Fatal(err)
 	}
-	if err := saveVault(got); !errors.Is(err, state.ErrChanged) {
-		t.Errorf("an older pair was written: %v", err)
+	got["u"].Plan = "max"
+	if err := saveVault(got); err != nil {
+		t.Errorf("a vault read before the new login was not written: %v", err)
+	}
+	if strings.Contains(string(apart.document), "secret-") {
+		t.Errorf("the document holds a login: %s", apart.document)
 	}
 	got, err = loadVault()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got["u"].NeedsReauth || got["u"].OAuth.AccessToken != "secret-3" {
+	if got["u"].NeedsReauth || got["u"].OAuth.AccessToken != "secret-3" || got["u"].Plan != "max" {
 		t.Errorf("after a new login: %+v", got["u"])
 	}
 	l := apart.logins["u"]

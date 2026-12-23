@@ -146,8 +146,14 @@ func TestSpreadStartsAWindowThatIsDue(t *testing.T) {
 		t.Errorf("%v prompts counted, want 1", n)
 	}
 
-	// The poll has not seen the window yet: the next look sends nothing more.
+	// The poll has not seen the window yet: neither the next look nor another process sends more.
 	s.spreadWindows(context.Background())
+	other := newServer(s.cfg)
+	other.upstream, other.next = s.upstream, s.next
+	other.spreadWindows(context.Background())
+	if at := readFleet().Prompted["codex:idle@x.io"]; at.IsZero() {
+		t.Error("the prompt's time is not in the ledger")
+	}
 	if n := len(stub.requests()); n != 2 {
 		t.Errorf("%d requests after a second look, want 2", n)
 	}

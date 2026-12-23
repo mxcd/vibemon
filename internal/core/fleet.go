@@ -51,7 +51,10 @@ type fleetState struct {
 	// WindowStart is, by vault key, when vibemon serve starts the next weekly window of a ChatGPT login
 	// on which none runs (spread.go): until then the account is held. Written by serve alone.
 	WindowStart map[string]time.Time `json:"windowStart,omitempty"`
-	Updated     time.Time            `json:"updated"`
+	// Prompted is, by vault key, when the window's test prompt was last sent, written before it is: no
+	// restart and no other replica sends it again within promptRetry.
+	Prompted map[string]time.Time `json:"prompted,omitempty"`
+	Updated  time.Time            `json:"updated"`
 }
 
 // reserveEntry is the moment a window's usage reached the reserve, and which window it was: the one

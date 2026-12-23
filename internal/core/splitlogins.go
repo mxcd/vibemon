@@ -12,8 +12,10 @@ import (
 
 // splitLogins is a store that keeps every login apart from the vault document, as the engine sees it:
 // Read puts each login into its entry and Write takes it out again. A login reaches the store through
-// FileLogin and Refresh only, so a Write with one that differs from the stored one is ErrChanged and
-// cannot put an older pair back. A store that holds the Claude logins in the document (fileStore)
+// FileLogin and Refresh only, and Write never writes one, so no older pair comes back. A Write with a
+// login that differs from the stored one of the same generation is ErrChanged: the engine changed it
+// without filing it. One of an earlier generation was renewed meanwhile (by the process that was
+// active before, ending its refresh) and is left out, so that the rest of the vault is still written. A store that holds the Claude logins in the document (fileStore)
 // does without it.
 type splitLogins struct{ state.Store }
 
@@ -76,7 +78,7 @@ func (s splitLogins) Write(name string, body []byte) error {
 		}
 		mine, _ := json.Marshal(a.OAuth)
 		theirs, _ := json.Marshal(held)
-		if !bytes.Equal(mine, theirs) {
+		if a.LoginGeneration == login.Generation && !bytes.Equal(mine, theirs) {
 			return fmt.Errorf("the login of %s: %w", a.Email, state.ErrChanged)
 		}
 		a.OAuth = OAuth{}

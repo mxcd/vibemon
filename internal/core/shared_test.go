@@ -278,3 +278,66 @@ func TestEarlierRequestsCountUntilTakenIn(t *testing.T) {
 		t.Errorf("given up: %+v, rows %v", r, m.earlier)
 	}
 }
+
+// deafStore takes no write, as the database of a process that is not active.
+type deafStore struct{ *memStore }
+
+func (deafStore) Write(string, []byte) error { return state.ErrNotActive }
+
+// One test prompt an hour and account, and none whose time cannot be written down.
+func TestAPromptsTimeIsWrittenBeforeIt(t *testing.T) {
+	m := sharedStore(t)
+	now := time.Now()
+	note := func(at time.Time) (bool, error) { return notePrompt("codex:a@x.io", at) }
+	if due, err := note(now); !due || err != nil {
+		t.Fatalf("the first: %v %v", due, err)
+	}
+	if due, err := note(now.Add(promptRetry - time.Second)); due || err != nil {
+		t.Errorf("within the retry: %v %v", due, err)
+	}
+	if due, err := note(now.Add(promptRetry)); !due || err != nil {
+		t.Errorf("after it: %v %v", due, err)
+	}
+	store = deafStore{m}
+	if _, err := note(now.Add(3 * promptRetry)); !errors.Is(err, state.ErrNotActive) {
+		t.Errorf("a ledger that takes no write: %v", err)
+	}
+}
+
+// renewedStore renews the login once while the engine is about to have it sent.
+type renewedStore struct {
+	*memStore
+	renewed []byte
+}
+
+func (r *renewedStore) Refresh(key string, send func([]byte) ([]byte, string, error)) error {
+	if r.renewed != nil {
+		if err := r.FileLogin(key, r.renewed, "rt-2"); err != nil {
+			return err
+		}
+		r.renewed = nil
+		return state.ErrChanged
+	}
+	return r.memStore.Refresh(key, send)
+}
+
+// A login renewed meanwhile is read again, and its refresh token is not spent once more.
+func TestALoginRenewedMeanwhileIsUsed(t *testing.T) {
+	m := sharedStore(t)
+	claudeRefreshServer(t, http.StatusInternalServerError, `{}`) // nothing is to be sent
+	v := Vault{"u": {UUID: "u", Email: "a@x.io", OAuth: OAuth{AccessToken: "A1", RefreshToken: "R1"}}}
+	if err := fileClaudeLogin("u", v["u"].OAuth); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveVault(v); err != nil {
+		t.Fatal(err)
+	}
+	renewed, err := json.Marshal(OAuth{AccessToken: "A2", RefreshToken: "R2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store = splitLogins{&renewedStore{memStore: m, renewed: renewed}}
+	if err := refreshLogin(v, v["u"]); err != nil || v["u"].OAuth.AccessToken != "A2" {
+		t.Fatalf("renewed meanwhile: %v %+v", err, v["u"].OAuth)
+	}
+}

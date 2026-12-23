@@ -67,10 +67,20 @@ func removeCodexLogin(home string) error {
 	return nil
 }
 
+// refreshStored renews the login of key through send. ErrChanged says the login was renewed while
+// the store was about to send it: it is read again, once.
+func refreshStored(key string, send func([]byte) ([]byte, string, error)) error {
+	err := store.Refresh(key, send)
+	if errors.Is(err, state.ErrChanged) {
+		err = store.Refresh(key, send)
+	}
+	return err
+}
+
 // refreshCodexLogin renews the login of a home through send.
 func refreshCodexLogin(home string, send func([]byte) ([]byte, string, error)) error {
 	if key, ok := accountOfHome(home); ok {
-		return store.Refresh(key, send)
+		return refreshStored(key, send)
 	}
 	return refreshFile(codexAuthPath(home), send)
 }

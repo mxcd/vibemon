@@ -1022,10 +1022,14 @@ func refreshParked(v Vault, a *Account) error {
 // (refreshForSession); never for the active account (rule 3).
 func refreshLogin(v Vault, a *Account) error {
 	var refreshed OAuth
-	err := store.Refresh(a.UUID, func(body []byte) ([]byte, string, error) {
+	err := refreshStored(a.UUID, func(body []byte) ([]byte, string, error) {
 		var held OAuth
 		if err := json.Unmarshal(body, &held); err != nil {
 			return nil, "", fmt.Errorf("the stored login of %s does not parse: %w", a.Email, err)
+		}
+		if held.AccessToken != a.OAuth.AccessToken {
+			refreshed = held // renewed meanwhile: its result is used
+			return body, "", nil
 		}
 		if held.RefreshToken == "" {
 			return nil, "", refusedLogin{fmt.Errorf("%s has no refresh token: %w", a.Email, errNeedsReauth)}

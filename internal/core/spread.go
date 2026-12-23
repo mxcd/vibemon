@@ -225,13 +225,12 @@ func (s *server) spreadWindows(ctx context.Context) {
 		if plan[key].After(now) || ctx.Err() != nil {
 			continue
 		}
-		s.mu.Lock()
-		waits := now.Sub(s.promptedAt[key]) < promptRetry
-		if !waits {
-			s.promptedAt[key] = now
+		due, err := notePrompt(key, now)
+		if err != nil {
+			log.Printf("vibemon serve: the test prompt's time was not written, none is sent: %v", err)
+			return
 		}
-		s.mu.Unlock()
-		if waits {
+		if !due {
 			continue
 		}
 		a := v[key]
@@ -244,6 +243,22 @@ func (s *server) spreadWindows(ctx context.Context) {
 		}
 		s.metrics.inc("vibemon_window_prompts_total", "harness", kindCodex, "account", a.Email, "outcome", outcome)
 	}
+}
+
+// notePrompt writes down that the account's test prompt goes out now; false when one went out less
+// than promptRetry ago.
+func notePrompt(key string, now time.Time) (due bool, err error) {
+	_, err = updateFleet(func(st *fleetState) {
+		if due = now.Sub(st.Prompted[key]) >= promptRetry; !due {
+			return
+		}
+		maps.DeleteFunc(st.Prompted, func(_ string, at time.Time) bool { return now.Sub(at) >= promptRetry })
+		if st.Prompted == nil {
+			st.Prompted = map[string]time.Time{}
+		}
+		st.Prompted[key] = now
+	})
+	return due, err
 }
 
 // windowPrompt is the request that starts a window: the least a ChatGPT login's Responses endpoint
