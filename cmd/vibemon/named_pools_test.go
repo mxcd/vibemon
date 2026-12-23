@@ -34,6 +34,7 @@ const (
 
 type settings struct {
 	Pools []struct {
+		ID       string   `json:"id"`
 		Name     string   `json:"name"`
 		Title    string   `json:"title"`
 		Accounts []string `json:"accounts"`
@@ -61,6 +62,24 @@ func (c *caller) settings() (s settings) {
 	return s
 }
 
+// idOf is the id of the named pool with the name.
+func (c *caller) idOf(name string) string {
+	c.t.Helper()
+	for _, pool := range c.settings().Pools {
+		if pool.Name == name {
+			return pool.ID
+		}
+	}
+	c.t.Fatalf("no pool %s", name)
+	return ""
+}
+
+// poolPath is the admin route of the named pool with the name.
+func (c *caller) poolPath(name string) string {
+	c.t.Helper()
+	return "/api/v1/pools/" + c.idOf(name)
+}
+
 // filingOf is the filing id of the account with the name, as the settings page shows it.
 func (c *caller) filingOf(name string) string {
 	c.t.Helper()
@@ -78,7 +97,7 @@ func (c *caller) makePool(name string, accounts ...string) {
 	c.t.Helper()
 	c.must(http.MethodPost, "/api/v1/pools", map[string]any{"name": name, "title": strings.ToUpper(name)}, http.StatusCreated, nil)
 	for _, account := range accounts {
-		c.must(http.MethodPut, "/api/v1/pools/"+name+"/accounts/"+c.filingOf(account), nil, http.StatusNoContent, nil)
+		c.must(http.MethodPut, c.poolPath(name)+"/accounts/"+c.filingOf(account), nil, http.StatusNoContent, nil)
 	}
 }
 
@@ -122,9 +141,9 @@ func TestNamedPoolsAreManaged(t *testing.T) {
 		for _, name := range []string{"Fast", "-a", "a-", "a_b", strings.Repeat("a", 64)} {
 			ada.expect(http.MethodPost, "/api/v1/pools", map[string]any{"name": name, "title": "x"}, http.StatusBadRequest)
 		}
-		ada.expect(http.MethodPut, "/api/v1/pools/fast", map[string]any{"title": "Faster"}, http.StatusOK, `"title":"Faster"`, `"name":"fast"`)
-		ada.expect(http.MethodPut, "/api/v1/pools/fast/accounts/22222222-2222-4222-8222-222222222222", nil, http.StatusNotFound)
-		ada.expect(http.MethodPut, "/api/v1/pools/fast/accounts/"+ada.filingOf("ops@example.com"), nil, http.StatusNoContent)
+		ada.expect(http.MethodPut, ada.poolPath("fast"), map[string]any{"title": "Faster"}, http.StatusOK, `"title":"Faster"`, `"name":"fast"`)
+		ada.expect(http.MethodPut, ada.poolPath("fast")+"/accounts/22222222-2222-4222-8222-222222222222", nil, http.StatusNotFound)
+		ada.expect(http.MethodPut, ada.poolPath("fast")+"/accounts/"+ada.filingOf("ops@example.com"), nil, http.StatusNoContent)
 
 		s := ada.settings()
 		if len(s.Pools) != 1 || len(s.Pools[0].Accounts) != 2 || s.Pools[0].Kinds[0].Accounts != 1 || s.Pools[0].Kinds[0].Ready != 1 ||
@@ -132,13 +151,13 @@ func TestNamedPoolsAreManaged(t *testing.T) {
 			t.Fatalf("settings: %+v", s)
 		}
 		ada.expect(http.MethodGet, "/api/v1/overview", nil, http.StatusOK, `"pools":["fast"]`)
-		ada.expect(http.MethodDelete, "/api/v1/pools/fast/accounts/"+ada.filingOf("ops@example.com"), nil, http.StatusNoContent)
-		ada.expect(http.MethodDelete, "/api/v1/pools/fast/accounts/22222222-2222-4222-8222-222222222222", nil, http.StatusNoContent)
+		ada.expect(http.MethodDelete, ada.poolPath("fast")+"/accounts/"+ada.filingOf("ops@example.com"), nil, http.StatusNoContent)
+		ada.expect(http.MethodDelete, ada.poolPath("fast")+"/accounts/22222222-2222-4222-8222-222222222222", nil, http.StatusNoContent)
 
 		add := map[string]any{"kind": "claude", "method": "key", "credential": "sk-ant-api-x", "name": "ci"}
 		ada.must(http.MethodPost, "/api/v1/accounts", add, http.StatusCreated, nil)
 		first := ada.filingOf("ci")
-		ada.expect(http.MethodPut, "/api/v1/pools/fast/accounts/"+first, nil, http.StatusNoContent)
+		ada.expect(http.MethodPut, ada.poolPath("fast")+"/accounts/"+first, nil, http.StatusNoContent)
 		ada.expect(http.MethodDelete, "/api/v1/accounts/key:ci", nil, http.StatusNoContent)
 		var rows int
 		if err := app.database.Executor(t.Context()).QueryRowContext(t.Context(), "SELECT count(*) FROM pool_accounts").Scan(&rows); err != nil {
@@ -151,8 +170,30 @@ func TestNamedPoolsAreManaged(t *testing.T) {
 		if again := ada.filingOf("ci"); again == first || slices.Contains(ada.settings().Pools[0].Accounts, again) {
 			t.Error("an account filed again is in the pool")
 		}
-		ada.expect(http.MethodDelete, "/api/v1/pools/fast", nil, http.StatusNoContent)
-		ada.expect(http.MethodDelete, "/api/v1/pools/fast", nil, http.StatusNotFound)
+		// A pool made again under the name is another one: what still holds the old id reaches nothing.
+		old := ada.poolPath("fast")
+		ada.expect(http.MethodDelete, old, nil, http.StatusNoContent)
+		ada.makePool("fast", "ops@example.com")
+		_, keyID := ada.pooledKey("fast")
+		filing := ada.filingOf("ops@example.com")
+		for _, stale := range []struct {
+			method, path string
+			body         any
+		}{
+			{http.MethodPut, old, map[string]any{"title": "stale"}},
+			{http.MethodDelete, old, nil},
+			{http.MethodPut, old + "/accounts/" + ada.filingOf("team@example.com"), nil},
+			{http.MethodDelete, old + "/accounts/" + filing, nil},
+			{http.MethodPut, old + "/keys/" + keyID, nil},
+			{http.MethodDelete, old + "/keys/" + keyID, nil},
+		} {
+			ada.expect(stale.method, stale.path, stale.body, http.StatusNotFound)
+		}
+		if pools := ada.settings().Pools; len(pools) != 1 || pools[0].Title != "FAST" || !slices.Equal(pools[0].Accounts, []string{filing}) ||
+			!slices.Equal(pools[0].Keys, []string{keyID}) {
+			t.Errorf("the pool made again: %+v", pools)
+		}
+		ada.expect(http.MethodDelete, ada.poolPath("fast"), nil, http.StatusNoContent)
 		ada.expect(http.MethodGet, "/api/v1/audit", nil, http.StatusOK, "made the named pool fast", "into the named pool fast",
 			"deleted the named pool fast")
 	})
@@ -182,7 +223,7 @@ func TestPooledKeys(t *testing.T) {
 			} `json:"items"`
 		}
 		ada.must(http.MethodGet, "/api/v1/keys", nil, http.StatusOK, &keys)
-		ada.expect(http.MethodPut, "/api/v1/pools/fast/keys/"+keys.Items[0].ID, nil, http.StatusBadRequest, "never gets one")
+		ada.expect(http.MethodPut, ada.poolPath("fast")+"/keys/"+keys.Items[0].ID, nil, http.StatusBadRequest, "never gets one")
 		plain.expect(http.MethodGet, "/api/v1/pools", nil, http.StatusOK, `"pooled":false`, `"items":[]`)
 
 		key, id := ada.pooledKey("fast", "fast")
@@ -204,9 +245,9 @@ func TestPooledKeys(t *testing.T) {
 			t.Errorf("settings: %+v", s)
 		}
 
-		ada.expect(http.MethodPut, "/api/v1/pools/large/keys/"+id, nil, http.StatusNoContent)
-		ada.expect(http.MethodPut, "/api/v1/pools/large/keys/"+id, nil, http.StatusNoContent)
-		ada.expect(http.MethodPut, "/api/v1/pools/large/keys/00000000000000000000000000000000", nil, http.StatusNotFound)
+		ada.expect(http.MethodPut, ada.poolPath("large")+"/keys/"+id, nil, http.StatusNoContent)
+		ada.expect(http.MethodPut, ada.poolPath("large")+"/keys/"+id, nil, http.StatusNoContent)
+		ada.expect(http.MethodPut, ada.poolPath("large")+"/keys/00000000000000000000000000000000", nil, http.StatusNotFound)
 		// Several pools need a name, on a mint as on the proxy; an unknown and a foreign pool look alike.
 		key.expect(http.MethodPost, "/api/v1/tokens", map[string]any{"label": "r"}, http.StatusBadRequest,
 			"the key may use several pools, name one: fast, large")
@@ -219,9 +260,9 @@ func TestPooledKeys(t *testing.T) {
 			t.Errorf("a foreign and an unknown pool differ: %s, %s", foreign, unknown)
 		}
 
-		ada.expect(http.MethodDelete, "/api/v1/pools/large/keys/"+id, nil, http.StatusNoContent)
+		ada.expect(http.MethodDelete, ada.poolPath("large")+"/keys/"+id, nil, http.StatusNoContent)
 		key.expect(http.MethodPost, "/api/v1/tokens", map[string]any{"label": "r"}, http.StatusCreated, `"pool":"fast"`)
-		ada.expect(http.MethodDelete, "/api/v1/pools/fast", nil, http.StatusNoContent)
+		ada.expect(http.MethodDelete, ada.poolPath("fast"), nil, http.StatusNoContent)
 		key.expect(http.MethodGet, "/api/v1/pools", nil, http.StatusOK, `"pooled":true`, `"items":[]`)
 		key.expect(http.MethodPost, "/api/v1/tokens", map[string]any{"label": "r"}, http.StatusForbidden)
 		if grant, err := keyAdmission(app.services).Resolve(t.Context(), key.key); err != nil || !grant.Pooled || len(grant.Pools) != 0 {
@@ -324,9 +365,9 @@ func TestLeaseFollowsItsPool(t *testing.T) {
 		if err := resolve(); !errors.Is(err, core.ErrLeaseLapsed) {
 			t.Errorf("a lapsed lease of an open pool: %v", err)
 		}
-		ada.expect(http.MethodDelete, "/api/v1/pools/fast", nil, http.StatusNoContent)
+		ada.expect(http.MethodDelete, ada.poolPath("fast"), nil, http.StatusNoContent)
 		ada.makePool("fast")
-		ada.expect(http.MethodPut, "/api/v1/pools/fast/keys/"+thirdID, nil, http.StatusNoContent)
+		ada.expect(http.MethodPut, ada.poolPath("fast")+"/keys/"+thirdID, nil, http.StatusNoContent)
 		if err := resolve(); !errors.Is(err, core.ErrLeasePool) {
 			t.Errorf("a pool made again under the name: %v", err)
 		}
@@ -398,7 +439,7 @@ func TestPoolsOverTheSocket(t *testing.T) {
 		t.Fatalf("no push with %d pools", pools)
 	}
 	until(1)
-	ada.expect(http.MethodDelete, "/api/v1/pools/fast/keys/"+id, nil, http.StatusNoContent)
+	ada.expect(http.MethodDelete, ada.poolPath("fast")+"/keys/"+id, nil, http.StatusNoContent)
 	until(0)
 }
 
@@ -507,17 +548,19 @@ func TestOnlyAdminsInASessionManagePoolsOverTheSocket(t *testing.T) {
 	ada.makePool("fast", "team@example.com")
 	filing := ada.filingOf("team@example.com")
 	_, keyID := ada.pooledKey("fast")
-	member := func(id string) map[string]string { return map[string]string{"name": "fast", "id": id} }
-	named := map[string]string{"name": "fast"}
+	fast := ada.idOf("fast")
+	account := map[string]string{"id": fast, "accountId": filing}
+	key := map[string]string{"id": fast, "keyId": keyID}
+	named := map[string]string{"id": fast}
 	requests := []map[string]any{
 		{"op": "query", "target": "namedPoolSettings"},
 		{"op": "subscribe", "target": "namedPoolSettings"},
 		{"op": "call", "target": "createNamedPool", "body": map[string]any{"name": "large", "title": "Large"}},
 		{"op": "call", "target": "renameNamedPool", "params": named, "body": map[string]any{"title": "Other"}},
-		{"op": "call", "target": "removeNamedPoolAccount", "params": member(filing)},
-		{"op": "call", "target": "addNamedPoolAccount", "params": member(filing)},
-		{"op": "call", "target": "removeNamedPoolKey", "params": member(keyID)},
-		{"op": "call", "target": "addNamedPoolKey", "params": member(keyID)},
+		{"op": "call", "target": "removeNamedPoolAccount", "params": account},
+		{"op": "call", "target": "addNamedPoolAccount", "params": account},
+		{"op": "call", "target": "removeNamedPoolKey", "params": key},
+		{"op": "call", "target": "addNamedPoolKey", "params": key},
 		{"op": "call", "target": "deleteNamedPool", "params": named},
 	}
 	answers := func(who *caller) (statuses []int) {
@@ -668,13 +711,13 @@ func TestPoolSettingsFollowEveryChange(t *testing.T) {
 		{"a pool made", func(t *testing.T) { ada.makePool("fast") },
 			func(s settings) bool { return len(s.Pools) == 1 }},
 		{"a pool renamed", func(t *testing.T) {
-			ada.expect(http.MethodPut, "/api/v1/pools/fast", map[string]any{"title": "Faster"}, http.StatusOK)
+			ada.expect(http.MethodPut, ada.poolPath("fast"), map[string]any{"title": "Faster"}, http.StatusOK)
 		}, func(s settings) bool { return len(s.Pools) == 1 && s.Pools[0].Title == "Faster" }},
 		{"an account added to the vault", func(t *testing.T) {
 			ada.must(http.MethodPost, "/api/v1/accounts", add, http.StatusCreated, nil)
 		}, func(s settings) bool { filing = filed(s); return filing != "" }},
 		{"an account put into a pool", func(t *testing.T) {
-			ada.expect(http.MethodPut, "/api/v1/pools/fast/accounts/"+filing, nil, http.StatusNoContent)
+			ada.expect(http.MethodPut, ada.poolPath("fast")+"/accounts/"+filing, nil, http.StatusNoContent)
 		}, func(s settings) bool { return len(s.Pools) == 1 && len(s.Pools[0].Accounts) == 1 }},
 		{"an account that is ready no more", func(t *testing.T) {
 			until := time.Now().Add(time.Hour)
@@ -688,7 +731,7 @@ func TestPoolSettingsFollowEveryChange(t *testing.T) {
 			return len(s.Pools) == 1 && s.Pools[0].Kinds[0].Accounts == 1 && s.Pools[0].Kinds[0].Ready == 0
 		}},
 		{"an account taken out of a pool", func(t *testing.T) {
-			ada.expect(http.MethodDelete, "/api/v1/pools/fast/accounts/"+filing, nil, http.StatusNoContent)
+			ada.expect(http.MethodDelete, ada.poolPath("fast")+"/accounts/"+filing, nil, http.StatusNoContent)
 		}, func(s settings) bool { return len(s.Pools) == 1 && len(s.Pools[0].Accounts) == 0 }},
 		{"an account removed", func(t *testing.T) {
 			ada.expect(http.MethodDelete, "/api/v1/accounts/key:ci", nil, http.StatusNoContent)
@@ -705,16 +748,16 @@ func TestPoolSettingsFollowEveryChange(t *testing.T) {
 		{"a pooled key made", func(t *testing.T) { _, keyID = ada.pooledKey("fast") },
 			func(s settings) bool { return len(s.Keys) == 1 && len(s.Pools) == 1 && len(s.Pools[0].Keys) == 1 }},
 		{"a pool withdrawn from a key", func(t *testing.T) {
-			ada.expect(http.MethodDelete, "/api/v1/pools/fast/keys/"+keyID, nil, http.StatusNoContent)
+			ada.expect(http.MethodDelete, ada.poolPath("fast")+"/keys/"+keyID, nil, http.StatusNoContent)
 		}, func(s settings) bool { return len(s.Keys) == 1 && len(s.Keys[0].Pools) == 0 }},
 		{"a pool opened to a key", func(t *testing.T) {
-			ada.expect(http.MethodPut, "/api/v1/pools/fast/keys/"+keyID, nil, http.StatusNoContent)
+			ada.expect(http.MethodPut, ada.poolPath("fast")+"/keys/"+keyID, nil, http.StatusNoContent)
 		}, func(s settings) bool { return len(s.Keys) == 1 && len(s.Keys[0].Pools) == 1 }},
 		{"a key revoked", func(t *testing.T) {
 			ada.expect(http.MethodDelete, "/api/v1/keys/"+keyID, nil, http.StatusNoContent)
 		}, func(s settings) bool { return len(s.Keys) == 0 }},
 		{"a pool deleted", func(t *testing.T) {
-			ada.expect(http.MethodDelete, "/api/v1/pools/fast", nil, http.StatusNoContent)
+			ada.expect(http.MethodDelete, ada.poolPath("fast"), nil, http.StatusNoContent)
 		}, func(s settings) bool { return len(s.Pools) == 0 }},
 	} {
 		t.Run(step.name, func(t *testing.T) {

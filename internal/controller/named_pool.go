@@ -38,27 +38,27 @@ func (c *controllers) createNamedPool(ctx context.Context, _ *livewire.NoParamet
 }
 
 func (c *controllers) renameNamedPool(ctx context.Context, parameters *api.NamedPoolParameters, body *api.NamedPoolTitleRequest) (*api.NamedPoolSettingItem, error) {
-	return namedPoolAnswer(c.named.Rename(ctx, parameters.Name, body.Title))
+	return namedPoolAnswer(c.named.Rename(ctx, parameters.ID, body.Title))
 }
 
 func (c *controllers) deleteNamedPool(ctx context.Context, parameters *api.NamedPoolParameters, _ *livewire.NoBody) (*livewire.NoContent, error) {
-	return noContent(c.named.Delete(ctx, parameters.Name))
+	return noContent(c.named.Delete(ctx, parameters.ID))
 }
 
-func (c *controllers) addNamedPoolAccount(ctx context.Context, parameters *api.NamedPoolMemberParameters, _ *livewire.NoBody) (*livewire.NoContent, error) {
-	return noContent(c.named.AddAccount(ctx, parameters.Name, parameters.ID))
+func (c *controllers) addNamedPoolAccount(ctx context.Context, parameters *api.NamedPoolAccountParameters, _ *livewire.NoBody) (*livewire.NoContent, error) {
+	return noContent(c.named.AddAccount(ctx, parameters.ID, parameters.AccountID))
 }
 
-func (c *controllers) removeNamedPoolAccount(ctx context.Context, parameters *api.NamedPoolMemberParameters, _ *livewire.NoBody) (*livewire.NoContent, error) {
-	return noContent(c.named.RemoveAccount(ctx, parameters.Name, parameters.ID))
+func (c *controllers) removeNamedPoolAccount(ctx context.Context, parameters *api.NamedPoolAccountParameters, _ *livewire.NoBody) (*livewire.NoContent, error) {
+	return noContent(c.named.RemoveAccount(ctx, parameters.ID, parameters.AccountID))
 }
 
-func (c *controllers) addNamedPoolKey(ctx context.Context, parameters *api.NamedPoolMemberParameters, _ *livewire.NoBody) (*livewire.NoContent, error) {
-	return noContent(c.named.AddKey(ctx, parameters.Name, parameters.ID))
+func (c *controllers) addNamedPoolKey(ctx context.Context, parameters *api.NamedPoolKeyParameters, _ *livewire.NoBody) (*livewire.NoContent, error) {
+	return noContent(c.named.AddKey(ctx, parameters.ID, parameters.KeyID))
 }
 
-func (c *controllers) removeNamedPoolKey(ctx context.Context, parameters *api.NamedPoolMemberParameters, _ *livewire.NoBody) (*livewire.NoContent, error) {
-	return noContent(c.named.RemoveKey(ctx, parameters.Name, parameters.ID))
+func (c *controllers) removeNamedPoolKey(ctx context.Context, parameters *api.NamedPoolKeyParameters, _ *livewire.NoBody) (*livewire.NoContent, error) {
+	return noContent(c.named.RemoveKey(ctx, parameters.ID, parameters.KeyID))
 }
 
 func namedPoolAnswer(state *model.NamedPoolState, err error) (*api.NamedPoolSettingItem, error) {
@@ -77,6 +77,6 @@ func toNamedPoolItem(state model.NamedPoolState) api.NamedPoolItem {
 }
 
 func toNamedPoolSettingItem(state model.NamedPoolState) api.NamedPoolSettingItem {
-	return api.NamedPoolSettingItem{Name: state.Pool.Name, Title: state.Pool.Title, Kinds: mapItems(state.Kinds, toNamedPoolKindItem),
+	return api.NamedPoolSettingItem{ID: state.Pool.ID, Name: state.Pool.Name, Title: state.Pool.Title, Kinds: mapItems(state.Kinds, toNamedPoolKindItem),
 		Accounts: orEmpty(state.Accounts), Keys: orEmpty(state.Keys)}
 }
