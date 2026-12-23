@@ -2,6 +2,7 @@ package replicas_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -16,8 +17,8 @@ import (
 	"github.com/mxcd/vibemon/test/provider"
 )
 
-// dbProxy stands between one replica and PostgreSQL. It can cut the replica off, and hold it at two
-// places of a refresh, which it knows by the statements' names.
+// dbProxy stands between one replica and PostgreSQL. It can cut the replica off, hold it before a
+// statement, which it knows by its name, and lose the answer to a win of the leadership.
 type dbProxy struct {
 	listener         net.Listener
 	network, address string // of PostgreSQL
@@ -27,7 +28,10 @@ type dbProxy struct {
 	cutOff      bool
 	connections []net.Conn
 	beforeSend  *provider.Barrier // the attempt is committed, the replica does not know it yet
-	beforeStore *provider.Barrier // the new pair has not reached the database
+	held        string            // the statement beforeStatement waits for
+	before      *provider.Barrier // the statement has not reached the database
+	loseWin     bool              // the answer that makes this replica active never arrives
+	lost        bool
 }
 
 func newDBProxy(t *testing.T, databaseURL string) *dbProxy {
@@ -56,7 +60,7 @@ func newDBProxy(t *testing.T, databaseURL string) *dbProxy {
 		p.cut()
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		for _, b := range []*provider.Barrier{p.beforeSend, p.beforeStore} {
+		for _, b := range []*provider.Barrier{p.beforeSend, p.before} {
 			if b != nil {
 				b.Release()
 			}
@@ -92,6 +96,7 @@ func (p *dbProxy) accept() {
 func (p *dbProxy) join(client, server net.Conn) {
 	var mu sync.Mutex
 	var holdAnswer *provider.Barrier // the next answer of the server waits at it
+	asked, deaf := false, false      // for the leadership; nothing of the server arrives any more
 	go func() {
 		defer func() { _ = client.Close() }()
 		buffer := make([]byte, 64<<10)
@@ -101,7 +106,18 @@ func (p *dbProxy) join(client, server net.Conn) {
 				mu.Lock()
 				b := holdAnswer
 				holdAnswer = nil
+				if asked && hasRow(buffer[:n]) {
+					deaf = true
+					p.mu.Lock()
+					p.loseWin, p.lost = false, true
+					p.mu.Unlock()
+				}
+				asked = false
+				swallow := deaf
 				mu.Unlock()
+				if swallow {
+					continue
+				}
 				if b != nil {
 					b.Wait()
 				}
@@ -122,6 +138,11 @@ func (p *dbProxy) join(client, server net.Conn) {
 		if n > 0 {
 			chunk := buffer[:n]
 			p.mu.Lock()
+			if p.loseWin && bytes.Contains(chunk, []byte("name: BecomeActive")) {
+				mu.Lock()
+				asked = true
+				mu.Unlock()
+			}
 			if p.beforeSend != nil {
 				attempting = attempting || bytes.Contains(chunk, []byte("name: BeginAttempt"))
 				if attempting && bytes.Contains(chunk, []byte("commit\x00")) {
@@ -132,8 +153,8 @@ func (p *dbProxy) join(client, server net.Conn) {
 				}
 			}
 			var held *provider.Barrier
-			if p.beforeStore != nil && bytes.Contains(chunk, []byte("name: StoreLogin")) {
-				held, p.beforeStore = p.beforeStore, nil
+			if p.before != nil && bytes.Contains(chunk, []byte("name: "+p.held)) {
+				held, p.before = p.before, nil
 			}
 			p.mu.Unlock()
 			if held != nil {
@@ -159,11 +180,43 @@ func (p *dbProxy) holdBeforeSend() *provider.Barrier {
 	return p.beforeSend
 }
 
-func (p *dbProxy) holdBeforeStore() *provider.Barrier {
+func (p *dbProxy) holdBeforeStore() *provider.Barrier { return p.holdBefore("StoreLogin") }
+
+// holdBefore holds the replica's next send of the statement of that name.
+func (p *dbProxy) holdBefore(statement string) *provider.Barrier {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.beforeStore = provider.NewBarrier()
-	return p.beforeStore
+	p.held, p.before = statement, provider.NewBarrier()
+	return p.before
+}
+
+// loseTheWin lets the database answer that this replica is active, and loses that answer; the
+// connection stays open.
+func (p *dbProxy) loseTheWin() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.loseWin = true
+}
+
+func (p *dbProxy) wasLost() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lost
+}
+
+// hasRow says whether the messages of the server in chunk hold a row of a result.
+func hasRow(chunk []byte) bool {
+	for len(chunk) >= 5 {
+		if chunk[0] == 'D' {
+			return true
+		}
+		length := 1 + int(binary.BigEndian.Uint32(chunk[1:5]))
+		if length > len(chunk) {
+			break
+		}
+		chunk = chunk[length:]
+	}
+	return false
 }
 
 // cut closes every connection and takes no new one until restore.

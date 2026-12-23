@@ -6,6 +6,7 @@ package provider
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -37,10 +38,12 @@ func (b *Barrier) Reached() <-chan struct{} { return b.reached }
 // Release lets go of everyone who waits and of everyone who arrives later.
 func (b *Barrier) Release() { b.releasing.Do(func() { close(b.released) }) }
 
-// The places at which the provider holds a refresh.
+// The places at which the provider holds a call.
 const (
 	Accepted = "accepted" // the login is received and will be used
 	Rotated  = "rotated"  // the new pair exists, the answer is not sent
+	Usage    = "usage"    // a Claude usage poll, of any account: Hold(Usage, "")
+	Models   = "models"   // the model list of ChatGPT, of any account: Hold(Models, "")
 )
 
 type made struct {
@@ -68,10 +71,13 @@ type Provider struct {
 	faults   []string
 	secrets  []string // every token that exists: none may show up in a log
 	nextID   int
+	redirect map[string]string // by account: where its next token call is sent on to
+	throttle map[string]bool   // by account: its next token call is answered 429
 }
 
 func New() *Provider {
-	return &Provider{accounts: map[string]*made{}, uses: map[string]int{}, served: map[string]string{}, holds: map[string]*Barrier{}}
+	return &Provider{accounts: map[string]*made{}, uses: map[string]int{}, served: map[string]string{}, holds: map[string]*Barrier{},
+		redirect: map[string]string{}, throttle: map[string]bool{}}
 }
 
 // Close releases every barrier, so that no call waits for ever.
@@ -132,6 +138,40 @@ func (p *Provider) renewLocked(name string, a *made) {
 	a.refresh = fmt.Sprintf("made-up-refresh-%s-%d", name, p.nextID)
 	a.revoked = false
 	p.secrets = append(p.secrets, a.access, a.refresh)
+}
+
+// SignInCodex gives name a new ChatGPT login and returns its auth.json.
+func (p *Provider) SignInCodex(name string) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	a := p.accounts[name]
+	if a == nil {
+		a = &made{}
+		p.accounts[name] = a
+	}
+	p.renewLocked(name, a)
+	// An access token of ChatGPT is a JWT: vibemon reads its expiry, which lies far away here.
+	claims, _ := json.Marshal(map[string]any{"exp": time.Now().Add(24 * time.Hour).Unix()})
+	a.access = "made-up-access-" + name + "-" + fmt.Sprint(p.nextID) + "." + base64.RawURLEncoding.EncodeToString(claims) + ".made-up"
+	p.secrets = append(p.secrets, a.access)
+	blob, _ := json.Marshal(map[string]any{"tokens": map[string]any{
+		"id_token": "made-up-id", "access_token": a.access, "refresh_token": a.refresh, "account_id": "made-up-" + name,
+	}})
+	return string(blob)
+}
+
+// Redirect answers name's next token call with a 307 to location.
+func (p *Provider) Redirect(name, location string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.redirect[name] = location
+}
+
+// Throttle answers name's next token call with a 429: the login is not used, and may be brought again.
+func (p *Provider) Throttle(name string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.throttle[name] = true
 }
 
 // Revoke ends name's access token: the next request with it is answered 401, and only a refresh helps.
@@ -255,10 +295,26 @@ func (p *Provider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"organization": map[string]any{"rate_limit_tier": "default_claude_max_5x", "organization_type": "claude_max"},
 		})
 	case "/claude/usage":
+		p.holding(Usage, "")
 		window := map[string]any{"utilization": 1, "resets_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339)}
 		answer(w, http.StatusOK, map[string]any{"five_hour": window, "seven_day": window})
 	case "/v1/messages":
 		p.message(w, r)
+	case "/codex/usage":
+		p.mu.Lock()
+		name, _ := p.byAccessLocked(r)
+		p.mu.Unlock()
+		// A weekly window that has not started: nothing used, and the whole week ahead.
+		week := int64(7 * 24 * 60 * 60)
+		answer(w, http.StatusOK, map[string]any{"email": name + "@example.com", "plan_type": "plus", "rate_limit": map[string]any{
+			"allowed": true, "primary_window": map[string]any{"used_percent": 0, "limit_window_seconds": week, "reset_after_seconds": week},
+		}})
+	case "/backend-api/codex/models":
+		p.holding(Models, "")
+		answer(w, http.StatusOK, map[string]any{"models": []any{map[string]any{"slug": "made-up-model"}}})
+	case "/backend-api/codex/responses":
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"type\":\"response.completed\"}\n\n"))
 	default:
 		http.NotFound(w, r)
 	}
@@ -289,6 +345,19 @@ func (p *Provider) token(w http.ResponseWriter, r *http.Request) {
 	}
 	p.holding(Accepted, name)
 	p.mu.Lock()
+	if location := p.redirect[name]; location != "" {
+		delete(p.redirect, name)
+		p.mu.Unlock()
+		http.Redirect(w, r, location, http.StatusTemporaryRedirect)
+		return
+	}
+	if p.throttle[name] {
+		delete(p.throttle, name)
+		p.uses[token]--
+		p.mu.Unlock()
+		refused(w, http.StatusTooManyRequests, "rate_limit_error")
+		return
+	}
 	a := p.accounts[name]
 	if a.refresh != token { // a person signed in anew meanwhile
 		p.mu.Unlock()
@@ -305,6 +374,14 @@ func (p *Provider) token(w http.ResponseWriter, r *http.Request) {
 // message answers a request that brings the access token that works. As a long answer does, it sends
 // its headers first and then waits: at the barrier X-Test-Hold names, or for the time X-Test-Delay gives.
 func (p *Provider) message(w http.ResponseWriter, r *http.Request) {
+	// An API key of the tests says by its last part who it belongs to.
+	if owner, isKey := strings.CutPrefix(r.Header.Get("X-Api-Key"), "sk-ant-api03-made-up-"); isKey {
+		p.mu.Lock()
+		p.served[r.Header.Get("X-Test-Id")] = "key:" + owner
+		p.mu.Unlock()
+		answer(w, http.StatusOK, map[string]any{"type": "message", "model": "claude-sonnet-5-5", "usage": map[string]any{"input_tokens": 10, "output_tokens": 5}})
+		return
+	}
 	p.mu.Lock()
 	name, a := p.byAccessLocked(r)
 	works := a != nil && !a.revoked && r.Header.Get("Authorization") == "Bearer "+a.access
