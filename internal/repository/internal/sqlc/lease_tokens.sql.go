@@ -141,7 +141,7 @@ func (q *Queries) ExtendLeaseToken(ctx context.Context, arg ExtendLeaseTokenPara
 }
 
 const getLeaseToken = `-- name: GetLeaseToken :one
-SELECT id, user_id, label, secret_hash, created_at, lease_until, revoked_at, unmetered FROM lease_tokens WHERE id = ?1
+SELECT id, user_id, label, secret_hash, created_at, lease_until, revoked_at, unmetered, pool_id FROM lease_tokens WHERE id = ?1
 `
 
 func (q *Queries) GetLeaseToken(ctx context.Context, id string) (LeaseToken, error) {
@@ -156,6 +156,7 @@ func (q *Queries) GetLeaseToken(ctx context.Context, id string) (LeaseToken, err
 		&i.LeaseUntil,
 		&i.RevokedAt,
 		&i.Unmetered,
+		&i.PoolID,
 	)
 	return i, err
 }
@@ -178,8 +179,8 @@ func (q *Queries) InsertLeaseBatch(ctx context.Context, arg InsertLeaseBatchPara
 }
 
 const insertLeaseToken = `-- name: InsertLeaseToken :exec
-INSERT INTO lease_tokens (id, user_id, label, secret_hash, created_at, lease_until)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+INSERT INTO lease_tokens (id, user_id, label, secret_hash, created_at, lease_until, pool_id)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
 `
 
 type InsertLeaseTokenParams struct {
@@ -189,6 +190,7 @@ type InsertLeaseTokenParams struct {
 	SecretHash string
 	CreatedAt  time.Time
 	LeaseUntil time.Time
+	PoolID     sql.NullString
 }
 
 func (q *Queries) InsertLeaseToken(ctx context.Context, arg InsertLeaseTokenParams) error {
@@ -199,12 +201,13 @@ func (q *Queries) InsertLeaseToken(ctx context.Context, arg InsertLeaseTokenPara
 		arg.SecretHash,
 		arg.CreatedAt,
 		arg.LeaseUntil,
+		arg.PoolID,
 	)
 	return err
 }
 
 const listLeaseTokensOfLabel = `-- name: ListLeaseTokensOfLabel :many
-SELECT id, user_id, label, secret_hash, created_at, lease_until, revoked_at, unmetered FROM lease_tokens WHERE user_id = ?1 AND label = ?2 ORDER BY id
+SELECT id, user_id, label, secret_hash, created_at, lease_until, revoked_at, unmetered, pool_id FROM lease_tokens WHERE user_id = ?1 AND label = ?2 ORDER BY id
 `
 
 type ListLeaseTokensOfLabelParams struct {
@@ -230,6 +233,7 @@ func (q *Queries) ListLeaseTokensOfLabel(ctx context.Context, arg ListLeaseToken
 			&i.LeaseUntil,
 			&i.RevokedAt,
 			&i.Unmetered,
+			&i.PoolID,
 		); err != nil {
 			return nil, err
 		}

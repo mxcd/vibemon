@@ -144,6 +144,8 @@ type APIKey struct {
 	ExpiresAt  *time.Time
 	LastUsedAt *time.Time
 	RevokedAt  *time.Time
+	// Pooled keys reach the accounts of their pools and no others; set when the key is made, for good.
+	Pooled bool
 }
 
 // Usable reports whether the key may act at now: not revoked, not expired.

@@ -24,6 +24,9 @@ const (
 	TableAccountOwners  = "account_owners"
 	TableAccountShares  = "account_shares"
 	TableAuditLog       = "audit_log"
+	TableNamedPools     = "pools"
+	TablePoolAccounts   = "pool_accounts"
+	TableAPIKeyPools    = "api_key_pools"
 	maximumListedRows   = 1000
 	errNoDatabaseOption = "repository: Options.Database is required"
 )

@@ -36,7 +36,8 @@ func utc(t time.Time) time.Time { return t.UTC().Truncate(time.Microsecond) }
 // Create inserts the token.
 func (r *LeaseRepository) Create(ctx context.Context, token *model.LeaseToken) error {
 	err := r.queries(ctx).InsertLeaseToken(ctx, sqlc.InsertLeaseTokenParams{ID: token.ID, UserID: token.UserID, Label: token.Label,
-		SecretHash: token.SecretHash, CreatedAt: utc(token.CreatedAt), LeaseUntil: utc(token.LeaseUntil)})
+		SecretHash: token.SecretHash, CreatedAt: utc(token.CreatedAt), LeaseUntil: utc(token.LeaseUntil),
+		PoolID: nullString(token.PoolID)})
 	if err != nil {
 		return mapError(err)
 	}
@@ -174,5 +175,5 @@ func (r *LeaseRepository) DeleteBefore(ctx context.Context, before time.Time) (i
 
 func toLeaseToken(row sqlc.LeaseToken) *model.LeaseToken {
 	return &model.LeaseToken{ID: row.ID, UserID: row.UserID, Label: row.Label, SecretHash: row.SecretHash,
-		CreatedAt: row.CreatedAt.UTC(), LeaseUntil: row.LeaseUntil.UTC(), RevokedAt: timeOf(row.RevokedAt), Unmetered: row.Unmetered}
+		CreatedAt: row.CreatedAt.UTC(), LeaseUntil: row.LeaseUntil.UTC(), RevokedAt: timeOf(row.RevokedAt), Unmetered: row.Unmetered, PoolID: row.PoolID.String}
 }

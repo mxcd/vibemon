@@ -32,6 +32,14 @@ type ApiKey struct {
 	ExpiresAt  sql.NullTime
 	LastUsedAt sql.NullTime
 	RevokedAt  sql.NullTime
+	Pooled     bool
+}
+
+type ApiKeyPool struct {
+	ApiKeyID  string
+	PoolID    string
+	CreatedBy string
+	CreatedAt time.Time
 }
 
 type AuditLog struct {
@@ -62,6 +70,7 @@ type LeaseToken struct {
 	LeaseUntil time.Time
 	RevokedAt  sql.NullTime
 	Unmetered  int64
+	PoolID     sql.NullString
 }
 
 type LeaseUsage struct {
@@ -77,6 +86,21 @@ type LeaseUsage struct {
 type LocalLogin struct {
 	UserID       string
 	PasswordHash string
+}
+
+type Pool struct {
+	ID        string
+	Name      string
+	Title     string
+	CreatedBy string
+	CreatedAt time.Time
+}
+
+type PoolAccount struct {
+	PoolID    string
+	AccountID string
+	CreatedBy string
+	CreatedAt time.Time
 }
 
 type UsageSample struct {

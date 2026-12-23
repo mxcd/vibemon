@@ -12,7 +12,7 @@ import (
 )
 
 const getAPIKey = `-- name: GetAPIKey :one
-SELECT id, user_id, name, scopes, secret_hash, created_at, expires_at, last_used_at, revoked_at FROM api_keys WHERE id = ?1
+SELECT id, user_id, name, scopes, secret_hash, created_at, expires_at, last_used_at, revoked_at, pooled FROM api_keys WHERE id = ?1
 `
 
 func (q *Queries) GetAPIKey(ctx context.Context, id string) (ApiKey, error) {
@@ -28,14 +28,15 @@ func (q *Queries) GetAPIKey(ctx context.Context, id string) (ApiKey, error) {
 		&i.ExpiresAt,
 		&i.LastUsedAt,
 		&i.RevokedAt,
+		&i.Pooled,
 	)
 	return i, err
 }
 
 const insertAPIKey = `-- name: InsertAPIKey :exec
-INSERT INTO api_keys (id, user_id, name, scopes, secret_hash, created_at, expires_at)
+INSERT INTO api_keys (id, user_id, name, scopes, secret_hash, created_at, expires_at, pooled)
 VALUES (?1, ?2, ?3, ?4, ?5, ?6,
-        ?7)
+        ?7, ?8)
 `
 
 type InsertAPIKeyParams struct {
@@ -46,6 +47,7 @@ type InsertAPIKeyParams struct {
 	SecretHash string
 	CreatedAt  time.Time
 	ExpiresAt  sql.NullTime
+	Pooled     bool
 }
 
 func (q *Queries) InsertAPIKey(ctx context.Context, arg InsertAPIKeyParams) error {
@@ -57,12 +59,13 @@ func (q *Queries) InsertAPIKey(ctx context.Context, arg InsertAPIKeyParams) erro
 		arg.SecretHash,
 		arg.CreatedAt,
 		arg.ExpiresAt,
+		arg.Pooled,
 	)
 	return err
 }
 
 const listAPIKeysOfUser = `-- name: ListAPIKeysOfUser :many
-SELECT id, user_id, name, scopes, secret_hash, created_at, expires_at, last_used_at, revoked_at FROM api_keys WHERE user_id = ?1 ORDER BY created_at DESC, id LIMIT ?2
+SELECT id, user_id, name, scopes, secret_hash, created_at, expires_at, last_used_at, revoked_at, pooled FROM api_keys WHERE user_id = ?1 ORDER BY created_at DESC, id LIMIT ?2
 `
 
 type ListAPIKeysOfUserParams struct {
@@ -89,6 +92,45 @@ func (q *Queries) ListAPIKeysOfUser(ctx context.Context, arg ListAPIKeysOfUserPa
 			&i.ExpiresAt,
 			&i.LastUsedAt,
 			&i.RevokedAt,
+			&i.Pooled,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listPooledAPIKeys = `-- name: ListPooledAPIKeys :many
+SELECT id, user_id, name, scopes, secret_hash, created_at, expires_at, last_used_at, revoked_at, pooled FROM api_keys WHERE pooled AND revoked_at IS NULL ORDER BY created_at DESC, id LIMIT ?1
+`
+
+func (q *Queries) ListPooledAPIKeys(ctx context.Context, pageLimit int64) ([]ApiKey, error) {
+	rows, err := q.db.QueryContext(ctx, listPooledAPIKeys, pageLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ApiKey{}
+	for rows.Next() {
+		var i ApiKey
+		if err := rows.Scan(
+			&i.ID,
+			&i.UserID,
+			&i.Name,
+			&i.Scopes,
+			&i.SecretHash,
+			&i.CreatedAt,
+			&i.ExpiresAt,
+			&i.LastUsedAt,
+			&i.RevokedAt,
+			&i.Pooled,
 		); err != nil {
 			return nil, err
 		}

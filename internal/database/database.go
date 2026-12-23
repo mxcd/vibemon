@@ -214,9 +214,21 @@ func (d *Database) Close() error {
 // Migrate runs every migration of the dialect that has not run yet. On PostgreSQL a session lock
 // keeps two servers starting together from migrating at once (DAT-005).
 func (d *Database) Migrate(ctx context.Context) error {
-	directory, err := fs.Sub(migrations, "migrations/"+string(d.dialect))
+	provider, err := d.migrations()
 	if err != nil {
 		return err
+	}
+	if _, err := provider.Up(ctx); err != nil {
+		return fmt.Errorf("database: migrate: %w", err)
+	}
+	return nil
+}
+
+// migrations are the dialect's, ready to run.
+func (d *Database) migrations() (*goose.Provider, error) {
+	directory, err := fs.Sub(migrations, "migrations/"+string(d.dialect))
+	if err != nil {
+		return nil, err
 	}
 	dialect := goose.DialectSQLite3
 	options := []goose.ProviderOption{}
@@ -224,7 +236,7 @@ func (d *Database) Migrate(ctx context.Context) error {
 		dialect = goose.DialectPostgres
 		locker, err := lock.NewPostgresSessionLocker()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		options = append(options, goose.WithSessionLocker(locker), goose.WithGoMigrations(
 			// The dashboard's sessions (govengers/auth's PostgreSQL backend), after the SQL files 1 to 3.
@@ -236,12 +248,9 @@ func (d *Database) Migrate(ctx context.Context) error {
 	}
 	provider, err := goose.NewProvider(dialect, d.db, directory, options...)
 	if err != nil {
-		return fmt.Errorf("database: migrations: %w", err)
+		return nil, fmt.Errorf("database: migrations: %w", err)
 	}
-	if _, err := provider.Up(ctx); err != nil {
-		return fmt.Errorf("database: migrate: %w", err)
-	}
-	return nil
+	return provider, nil
 }
 
 // Executor runs statements: the sqlc DBTX method set.

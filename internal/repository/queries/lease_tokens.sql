@@ -1,6 +1,6 @@
 -- name: InsertLeaseToken :exec
-INSERT INTO lease_tokens (id, user_id, label, secret_hash, created_at, lease_until)
-VALUES (sqlc.arg(id), sqlc.arg(user_id), sqlc.arg(label), sqlc.arg(secret_hash), sqlc.arg(created_at), sqlc.arg(lease_until));
+INSERT INTO lease_tokens (id, user_id, label, secret_hash, created_at, lease_until, pool_id)
+VALUES (sqlc.arg(id), sqlc.arg(user_id), sqlc.arg(label), sqlc.arg(secret_hash), sqlc.arg(created_at), sqlc.arg(lease_until), sqlc.arg(pool_id));
 
 -- name: GetLeaseToken :one
 SELECT * FROM lease_tokens WHERE id = sqlc.arg(id);

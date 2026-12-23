@@ -13,6 +13,8 @@ type LeaseToken struct {
 	CreatedAt  time.Time
 	LeaseUntil time.Time
 	RevokedAt  *time.Time
+	// PoolID is the named pool the token was minted for; "" for none. The pool may be gone since.
+	PoolID string
 	// Unmetered is how many of its requests' usage was not complete, as written so far.
 	Unmetered int64
 }

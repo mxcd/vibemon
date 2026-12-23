@@ -32,6 +32,7 @@ func (r *APIKeyRepository) Create(ctx context.Context, key *model.APIKey) error 
 	err := r.queries(ctx).InsertAPIKey(ctx, sqlc.InsertAPIKeyParams{
 		ID: key.ID, UserID: key.UserID, Name: key.Name, Scopes: model.JoinScopes(key.Scopes),
 		SecretHash: key.SecretHash, CreatedAt: key.CreatedAt, ExpiresAt: nullTime(key.ExpiresAt),
+		Pooled: key.Pooled,
 	})
 	if err != nil {
 		return mapError(err)
@@ -52,6 +53,19 @@ func (r *APIKeyRepository) Get(ctx context.Context, id string) (*model.APIKey, e
 // ListOfUser returns the user's keys, newest first, revoked and expired ones included.
 func (r *APIKeyRepository) ListOfUser(ctx context.Context, userID string) ([]model.APIKey, error) {
 	rows, err := r.queries(ctx).ListAPIKeysOfUser(ctx, sqlc.ListAPIKeysOfUserParams{UserID: userID, PageLimit: maximumListedRows})
+	if err != nil {
+		return nil, mapError(err)
+	}
+	keys := make([]model.APIKey, 0, len(rows))
+	for _, row := range rows {
+		keys = append(keys, *toAPIKey(row))
+	}
+	return keys, nil
+}
+
+// ListPooled returns the pooled keys of all users that are not revoked, newest first.
+func (r *APIKeyRepository) ListPooled(ctx context.Context) ([]model.APIKey, error) {
+	rows, err := r.queries(ctx).ListPooledAPIKeys(ctx, maximumListedRows)
 	if err != nil {
 		return nil, mapError(err)
 	}
@@ -86,6 +100,6 @@ func toAPIKey(row sqlc.ApiKey) *model.APIKey {
 	return &model.APIKey{
 		ID: row.ID, UserID: row.UserID, Name: row.Name, Scopes: model.SplitScopes(row.Scopes), SecretHash: row.SecretHash,
 		CreatedAt: row.CreatedAt.UTC(), ExpiresAt: timeOf(row.ExpiresAt), LastUsedAt: timeOf(row.LastUsedAt),
-		RevokedAt: timeOf(row.RevokedAt),
+		RevokedAt: timeOf(row.RevokedAt), Pooled: row.Pooled,
 	}
 }
