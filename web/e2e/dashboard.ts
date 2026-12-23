@@ -219,6 +219,27 @@ try {
   await form.getByRole('checkbox', { name: /scrap/i }).click() // it leaves the list once unchecked
   check(await gone(form.locator('[data-pools-gone]')) && await form.getByRole('button', { name: /create/i }).isEnabled(), 'taking it out lets the key be made')
   await form.getByRole('button', { name: 'Cancel' }).click()
+  // A pool deleted and made again under its name, while it is chosen for a new key, does not take the chosen one's place.
+  const old = await asAdmin('POST', '/pools', { name: 'swap', title: 'Swap' })
+  await page.goto(`${base}/keys`)
+  await page.getByRole('button', { name: /new api key/i }).click()
+  await page.fill('input[name="name"]', 'swapped')
+  await form.getByRole('checkbox', { name: 'Swap (swap)' }).check()
+  await form.getByRole('checkbox', { name: /inference/i }).check()
+  await asAdmin('DELETE', `/pools/${old.id}`)
+  const fresh = await asAdmin('POST', '/pools', { name: 'swap', title: 'Swap' })
+  // by label alone: the gone one and the new one read the same, the chosen one is the gone one
+  const replacement = form.getByRole('checkbox', { name: 'Swap (swap)', checked: false })
+  check(await seen(replacement) && await form.getByRole('button', { name: /create/i }).isDisabled(), 'a pool made again under the name is not the chosen one')
+  check(await seen(form.locator('[data-pools-gone]', { hasText: 'Swap (swap)' })), 'the chosen pool that is gone is still named, not by its id')
+  await form.getByRole('checkbox', { name: 'Swap (swap)', checked: true }).click() // it leaves the list once unchecked
+  await form.getByRole('checkbox', { name: 'Swap (swap)' }).check()
+  await form.getByRole('button', { name: /create/i }).click()
+  await form.getByRole('button', { name: 'Done' }).click()
+  await form.waitFor({ state: 'hidden' })
+  check(await seen(page.locator('tr', { hasText: 'swapped' }).getByText('swap', { exact: true })), 'choosing the new one makes the key')
+  await asAdmin('DELETE', `/pools/${fresh.id}`)
+
   // A dialog is about the pool it was opened for: one deleted and made again under its name is another.
   await page.goto(`${base}/pools`)
   // a toast of a failure stays, so the second one is the second
@@ -235,7 +256,7 @@ try {
     await twice.waitFor({ state: 'hidden' })
   }
   const held = await asAdmin('POST', '/pools', { name: 'held', title: 'Held' })
-  check((await asAdmin('POST', '/keys', { name: 'held-runner', scopes: ['inference'], expiresAt: null, pools: ['held'] })).status === 201, 'a key is made for a pool that will go')
+  check((await asAdmin('POST', '/keys', { name: 'held-runner', scopes: ['inference'], expiresAt: null, pools: [held.id] })).status === 201, 'a key is made for a pool that will go')
   await page.locator('[data-pool-card="held"] [data-action="removePoolKey"]').click()
   await page.getByRole('dialog').waitFor()
   check((await asAdmin('DELETE', `/pools/${held.id}`)).status === 204, 'removePoolKey: the pool is deleted while the dialog is open')

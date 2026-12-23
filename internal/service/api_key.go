@@ -69,7 +69,7 @@ func secretHash(secret string) string {
 }
 
 // CreateAPIKeyInput is a key to issue: a name, its scopes, when it expires (nil: never) and, for a
-// pooled key, the names of its named pools.
+// pooled key, the ids of its named pools: a pool made again under a name is another one.
 type CreateAPIKeyInput struct {
 	Name      string
 	Scopes    []model.Scope
@@ -128,10 +128,10 @@ func (s *APIKeyService) Create(ctx context.Context, input CreateAPIKeyInput) (*C
 	return &CreatedAPIKey{Key: key, Text: APIKeyPrefix + key.ID + "." + encodedSecret}, nil
 }
 
-// poolsForNewKey is the pools of the names, by name, for a new key of who: admins only, and a pooled key
-// lists and changes no accounts, so it takes neither read nor write. nil for no names.
-func (s *APIKeyService) poolsForNewKey(ctx context.Context, who actor.Actor, scopes []model.Scope, names []string) ([]model.NamedPool, error) {
-	if len(names) == 0 {
+// poolsForNewKey is the pools of the ids, by name, for a new key of who: admins only, and a pooled key
+// lists and changes no accounts, so it takes neither read nor write. nil for no ids.
+func (s *APIKeyService) poolsForNewKey(ctx context.Context, who actor.Actor, scopes []model.Scope, ids []string) ([]model.NamedPool, error) {
+	if len(ids) == 0 {
 		return nil, nil
 	}
 	// the identity was read before the request's body: a demotion may lie between
@@ -145,8 +145,8 @@ func (s *APIKeyService) poolsForNewKey(ctx context.Context, who actor.Actor, sco
 		return nil, model.Invalid("a key with pools has no scope but inference and lease")
 	}
 	var pools []model.NamedPool
-	for _, name := range slices.Compact(slices.Sorted(slices.Values(names))) {
-		pool, err := s.pools.GetByName(ctx, name)
+	for _, id := range slices.Compact(slices.Sorted(slices.Values(ids))) {
+		pool, err := s.pools.Get(ctx, id)
 		if errors.Is(err, model.ErrNotFound) {
 			return nil, model.Invalid("there is no such pool")
 		}
@@ -155,6 +155,7 @@ func (s *APIKeyService) poolsForNewKey(ctx context.Context, who actor.Actor, sco
 		}
 		pools = append(pools, *pool)
 	}
+	slices.SortFunc(pools, func(a, b model.NamedPool) int { return strings.Compare(a.Name, b.Name) })
 	return pools, nil
 }
 

@@ -74,6 +74,23 @@ func (c *caller) idOf(name string) string {
 	return ""
 }
 
+// idsOf are the ids of the named pools with the names; a name of no pool stands for an id of none.
+func (c *caller) idsOf(names ...string) []string {
+	c.t.Helper()
+	ids := make([]string, 0, len(names))
+	pools := c.settings().Pools
+	for _, name := range names {
+		id := name
+		for _, pool := range pools {
+			if pool.Name == name {
+				id = pool.ID
+			}
+		}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
 // poolPath is the admin route of the named pool with the name.
 func (c *caller) poolPath(name string) string {
 	c.t.Helper()
@@ -110,7 +127,7 @@ func (c *caller) pooledKey(pools ...string) (*caller, string) {
 		Pooled bool     `json:"pooled"`
 		Pools  []string `json:"pools"`
 	}
-	c.must(http.MethodPost, "/api/v1/keys", map[string]any{"name": "pooled", "scopes": []string{"inference", "lease"}, "pools": pools},
+	c.must(http.MethodPost, "/api/v1/keys", map[string]any{"name": "pooled", "scopes": []string{"inference", "lease"}, "pools": c.idsOf(pools...)},
 		http.StatusCreated, &created)
 	if !created.Pooled || !slices.Equal(created.Pools, slices.Compact(slices.Sorted(slices.Values(pools)))) {
 		c.t.Fatalf("a key of %v: %+v", pools, created)
@@ -207,7 +224,7 @@ func TestPooledKeys(t *testing.T) {
 		ada.makePool("fast", "team@example.com")
 		ada.makePool("large")
 		create := func(scopes []string, pools ...string) map[string]any {
-			return map[string]any{"name": "k", "scopes": scopes, "pools": pools}
+			return map[string]any{"name": "k", "scopes": scopes, "pools": ada.idsOf(pools...)}
 		}
 		bob.expect(http.MethodPost, "/api/v1/keys", create([]string{"inference"}, "fast"), http.StatusForbidden)
 		for _, scope := range []string{"read", "write"} {
@@ -351,7 +368,7 @@ func TestLeaseFollowsItsPool(t *testing.T) {
 		var inference struct {
 			ID string `json:"id"`
 		}
-		ada.must(http.MethodPost, "/api/v1/keys", map[string]any{"name": "i", "scopes": []string{"inference"}, "pools": []string{"fast"}},
+		ada.must(http.MethodPost, "/api/v1/keys", map[string]any{"name": "i", "scopes": []string{"inference"}, "pools": ada.idsOf("fast")},
 			http.StatusCreated, &inference)
 		ada.expect(http.MethodDelete, "/api/v1/keys/"+secondID, nil, http.StatusNoContent)
 		if err := resolve(); !errors.Is(err, core.ErrLeasePool) {
@@ -488,7 +505,7 @@ func TestPoolAccountsAreAuthorizedInTheirRead(t *testing.T) {
 		t.Fatalf("%+v, %v", lease, err)
 	}
 	// Another key stays on the pool: that somebody may use it opens it to nobody else.
-	ada.expect(http.MethodPost, "/api/v1/keys", map[string]any{"name": "stays", "scopes": []string{"inference"}, "pools": []string{"fast"}},
+	ada.expect(http.MethodPost, "/api/v1/keys", map[string]any{"name": "stays", "scopes": []string{"inference"}, "pools": ada.idsOf("fast")},
 		http.StatusCreated)
 	ada.expect(http.MethodDelete, ada.poolPath("fast")+"/keys/"+id, nil, http.StatusNoContent)
 	ada.expect(http.MethodPut, ada.poolPath("fast")+"/accounts/"+ada.filingOf("team@example.com"), nil, http.StatusNoContent)

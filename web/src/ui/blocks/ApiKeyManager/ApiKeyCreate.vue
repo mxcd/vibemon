@@ -36,7 +36,13 @@ const offered = computed(() => scopesFor(props.scopes, form.pools.length > 0, pr
 // A pool deleted while it is chosen stays chosen and in the list until the user takes it out: dropped
 // silently, a key whose last pool went would be made without pools, for good.
 const gone = computed(() => goneFrom(form.pools, props.pools?.options ?? []))
-const poolOptions = computed(() => [...(props.pools?.options ?? []), ...gone.value.map((value) => ({ value, label: value }))])
+// A value is an id: a gone pool is named by the label it had while it was on offer.
+const labels = new Map<string, string>()
+watch(() => props.pools?.options, (options) => {
+  for (const option of options ?? []) labels.set(option.value, option.label)
+}, { immediate: true })
+const labelOf = (value: string) => labels.get(value) ?? value
+const poolOptions = computed(() => [...(props.pools?.options ?? []), ...gone.value.map((value) => ({ value, label: labelOf(value) }))])
 const errors = ref<Record<string, string>>({})
 const failure = ref<string>()
 const saving = ref(false)
@@ -144,7 +150,7 @@ onScopeDispose(forgetCopies)
       <Field :label="t('ui.keyName')" :error="errors['name']" required>
         <Input v-model="form.name" name="name" autocomplete="off" maxlength="100" />
       </Field>
-      <Banner v-if="pools && gone.length > 0" variant="danger" data-pools-gone>{{ pools.gone(gone) }}</Banner>
+      <Banner v-if="pools && gone.length > 0" variant="danger" data-pools-gone>{{ pools.gone(gone.map(labelOf)) }}</Banner>
       <Field v-if="pools && poolOptions.length > 0" :label="pools.label" :hint="pools.hint" :error="errors['pools']" group>
         <Checkbox v-for="pool in poolOptions" :key="pool.value" v-model="form.pools" name="pools" :value="pool.value" :label="pool.label" />
       </Field>
