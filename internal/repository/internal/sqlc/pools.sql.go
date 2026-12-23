@@ -265,21 +265,24 @@ const listPoolAccountsForKey = `-- name: ListPoolAccountsForKey :many
 
 SELECT pool_accounts.account_id FROM api_key_pools
 JOIN api_keys ON api_keys.id = api_key_pools.api_key_id
+JOIN users ON users.id = api_keys.user_id
 LEFT JOIN pool_accounts ON pool_accounts.pool_id = api_key_pools.pool_id
 WHERE api_key_pools.pool_id = ?1 AND api_key_pools.api_key_id = ?2
-  AND api_keys.revoked_at IS NULL
+  AND users.active AND api_keys.revoked_at IS NULL
+  AND (api_keys.expires_at IS NULL OR api_keys.expires_at > ?3)
 `
 
 type ListPoolAccountsForKeyParams struct {
 	PoolID   string
 	ApiKeyID string
+	Now      sql.NullTime
 }
 
-// The accounts of a pool for who is authorized on it, in ONE statement: a withdrawal and a new
-// account between two reads would open that account to a key that could never use it. No row is "not
-// authorized", one row with NULL an empty pool.
+// The accounts of a pool for who may use it, in ONE statement that asks the credential itself: a
+// revocation and a new account between two reads would open that account to a key or lease that could
+// never use it. No row is "not authorized", one row with NULL an empty pool.
 func (q *Queries) ListPoolAccountsForKey(ctx context.Context, arg ListPoolAccountsForKeyParams) ([]sql.NullString, error) {
-	rows, err := q.db.QueryContext(ctx, listPoolAccountsForKey, arg.PoolID, arg.ApiKeyID)
+	rows, err := q.db.QueryContext(ctx, listPoolAccountsForKey, arg.PoolID, arg.ApiKeyID, arg.Now)
 	if err != nil {
 		return nil, err
 	}
@@ -302,20 +305,27 @@ func (q *Queries) ListPoolAccountsForKey(ctx context.Context, arg ListPoolAccoun
 }
 
 const listPoolAccountsForLease = `-- name: ListPoolAccountsForLease :many
-SELECT pool_accounts.account_id FROM api_key_pools
-JOIN api_keys ON api_keys.id = api_key_pools.api_key_id
+
+SELECT pool_accounts.account_id FROM lease_tokens
+JOIN users ON users.id = lease_tokens.user_id
+JOIN api_keys ON api_keys.user_id = lease_tokens.user_id
+JOIN api_key_pools ON api_key_pools.api_key_id = api_keys.id AND api_key_pools.pool_id = lease_tokens.pool_id
 LEFT JOIN pool_accounts ON pool_accounts.pool_id = api_key_pools.pool_id
-WHERE api_key_pools.pool_id = ?1 AND api_keys.user_id = ?2
+WHERE lease_tokens.id = ?1 AND lease_tokens.revoked_at IS NULL
+  AND api_key_pools.pool_id = ?2 AND users.active
   AND api_keys.revoked_at IS NULL AND (',' || api_keys.scopes || ',') LIKE '%,lease,%'
 `
 
 type ListPoolAccountsForLeaseParams struct {
-	PoolID string
-	UserID string
+	LeaseID string
+	PoolID  string
 }
 
+// lease_until is not asked for on purpose: a refusal here is a 401 that ends the run, and a lapsed
+// lease can be extended (its next request gets the 503 that says so). A key of the user that opens the
+// pool to the lease still does so after it expired.
 func (q *Queries) ListPoolAccountsForLease(ctx context.Context, arg ListPoolAccountsForLeaseParams) ([]sql.NullString, error) {
-	rows, err := q.db.QueryContext(ctx, listPoolAccountsForLease, arg.PoolID, arg.UserID)
+	rows, err := q.db.QueryContext(ctx, listPoolAccountsForLease, arg.LeaseID, arg.PoolID)
 	if err != nil {
 		return nil, err
 	}

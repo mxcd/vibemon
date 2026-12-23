@@ -495,7 +495,7 @@ func TestPoolAccountsAreAuthorizedInTheirRead(t *testing.T) {
 	if accounts, err := admission.KeyPoolAccounts(t.Context(), grant.Pools[0].ID, grant.KeyID); !errors.Is(err, core.ErrPoolClosed) || accounts != nil {
 		t.Errorf("a key: %v, %v", accounts, err)
 	}
-	if accounts, err := admission.LeasePoolAccounts(t.Context(), lease.Pool.ID, lease.UserID); !errors.Is(err, core.ErrLeasePool) || accounts != nil {
+	if accounts, err := admission.LeasePoolAccounts(t.Context(), lease.Pool.ID, lease.TokenID); !errors.Is(err, core.ErrLeasePool) || accounts != nil {
 		t.Errorf("a lease: %v, %v", accounts, err)
 	}
 }

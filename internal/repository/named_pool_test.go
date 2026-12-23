@@ -43,6 +43,21 @@ func newKey(t *testing.T, r repositories, userID string, number int, pooled bool
 	return key
 }
 
+// newLease mints a lease token of the user in the pool whose lease lapsed before at.
+func newLease(t *testing.T, db *database.Database, userID, poolID string) *model.LeaseToken {
+	t.Helper()
+	leases, err := NewLeaseRepository(&Options{Database: db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := &model.LeaseToken{ID: strings.ReplaceAll(uuid.NewString(), "-", ""), UserID: userID, Label: "run", SecretHash: "h",
+		CreatedAt: at.Add(-2 * time.Hour), LeaseUntil: at.Add(-time.Hour), PoolID: poolID}
+	if err := leases.Create(context.Background(), token); err != nil {
+		t.Fatal(err)
+	}
+	return token
+}
+
 func names(pools []model.NamedPool) []string {
 	var result []string
 	for _, pool := range pools {
@@ -168,12 +183,12 @@ func TestNamedPoolMembersAndKeys(t *testing.T) {
 		}
 
 		// a pool's accounts are answered only to who is authorized on it, in the same read
-		if accounts, err := pools.AccountsForKey(ctx, fast.ID, key.ID); err != nil || accounts == nil || len(accounts) != 0 {
+		if accounts, err := pools.AccountsForKey(ctx, fast.ID, key.ID, at); err != nil || accounts == nil || len(accounts) != 0 {
 			t.Fatalf("an empty pool is an empty map: %v, %v", accounts, err)
 		}
 		for what, get := range map[string]func() (map[string]bool, error){
-			"a withdrawn key":   func() (map[string]bool, error) { return pools.AccountsForKey(ctx, large.ID, key.ID) },
-			"a key without it":  func() (map[string]bool, error) { return pools.AccountsForKey(ctx, fast.ID, plain.ID) },
+			"a withdrawn key":   func() (map[string]bool, error) { return pools.AccountsForKey(ctx, large.ID, key.ID, at) },
+			"a key without it":  func() (map[string]bool, error) { return pools.AccountsForKey(ctx, fast.ID, plain.ID, at) },
 			"a lease of nobody": func() (map[string]bool, error) { return pools.AccountsForLease(ctx, fast.ID, uuid.NewString()) },
 		} {
 			if accounts, err := get(); !errors.Is(err, model.ErrNotFound) {
@@ -185,7 +200,7 @@ func TestNamedPoolMembersAndKeys(t *testing.T) {
 		if _, err := pools.AddAccount(ctx, member(fast, one)); err != nil {
 			t.Fatal(err)
 		}
-		if accounts, err := pools.AccountsForKey(ctx, fast.ID, key.ID); err != nil || len(accounts) != 1 || !accounts[one] {
+		if accounts, err := pools.AccountsForKey(ctx, fast.ID, key.ID, at); err != nil || len(accounts) != 1 || !accounts[one] {
 			t.Fatalf("AccountsForKey = %v, %v", accounts, err)
 		}
 		other := newKey(t, r, ada.ID, 4, true, model.ScopeInference)
@@ -195,7 +210,7 @@ func TestNamedPoolMembersAndKeys(t *testing.T) {
 		if err := r.keys.Revoke(ctx, ada.ID, other.ID, at); err != nil {
 			t.Fatal(err)
 		}
-		if accounts, err := pools.AccountsForKey(ctx, fast.ID, other.ID); !errors.Is(err, model.ErrNotFound) {
+		if accounts, err := pools.AccountsForKey(ctx, fast.ID, other.ID, at); !errors.Is(err, model.ErrNotFound) {
 			t.Fatalf("a revoked key: %v, %v", accounts, err)
 		}
 		if err := pools.Delete(ctx, fast.ID); err != nil {
@@ -232,13 +247,14 @@ func TestPoolOpenToUser(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		lease := newLease(t, db, ada.ID, fast.ID)
 		open := func(want bool, when string) {
 			t.Helper()
 			if got, err := pools.OpenToUser(ctx, fast.ID, ada.ID); err != nil || got != want {
 				t.Fatalf("%s: open %v, %v; want %v", when, got, err, want)
 			}
 			// The read of the pool's accounts for a lease is authorized the same way.
-			accounts, err := pools.AccountsForLease(ctx, fast.ID, ada.ID)
+			accounts, err := pools.AccountsForLease(ctx, fast.ID, lease.ID)
 			if want != (err == nil && accounts != nil) || !want && !errors.Is(err, model.ErrNotFound) {
 				t.Fatalf("%s: accounts %v, %v; want open %v", when, accounts, err, want)
 			}
@@ -278,5 +294,66 @@ func TestLeaseTokenKeepsItsPool(t *testing.T) {
 				t.Fatalf("Get = %+v, %v; want pool %q", got, err, pool)
 			}
 		}
+	})
+}
+
+// The read of a pool's accounts asks the credential itself: whatever ends between its check and this
+// read opens nothing that is put into the pool meanwhile.
+func TestPoolAccountsAskTheCredential(t *testing.T) {
+	testdatabase.ForEachDialect(t, func(t *testing.T, db *database.Database) {
+		ctx, r, pools := context.Background(), newRepositories(t, db), newNamedPools(t, db)
+		ada := newUser(t, r, "ada", model.RoleAdmin)
+		fast, large := newNamedPool(t, pools, ada.ID, "fast"), newNamedPool(t, pools, ada.ID, "large")
+		account := uuid.NewString()
+		if _, err := pools.AddAccount(ctx, &model.PoolMember{PoolID: fast.ID, AccountID: account, CreatedBy: ada.ID, CreatedAt: at}); err != nil {
+			t.Fatal(err)
+		}
+		expires := at.Add(time.Hour)
+		key := &model.APIKey{ID: fmt.Sprintf("%032d", 1), UserID: ada.ID, Name: "key", Scopes: []model.Scope{model.ScopeLease},
+			SecretHash: "h", CreatedAt: at, ExpiresAt: &expires, Pooled: true}
+		if err := r.keys.Create(ctx, key); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pools.AddKey(ctx, &model.PoolKey{PoolID: fast.ID, APIKeyID: key.ID, CreatedBy: ada.ID, CreatedAt: at}); err != nil {
+			t.Fatal(err)
+		}
+		lease := newLease(t, db, ada.ID, fast.ID) // lapsed, not revoked
+		read := func(when string, want bool, get func() (map[string]bool, error)) {
+			t.Helper()
+			accounts, err := get()
+			if want && (err != nil || !accounts[account]) || !want && !errors.Is(err, model.ErrNotFound) {
+				t.Errorf("%s: %v, %v; want the accounts %v", when, accounts, err, want)
+			}
+		}
+		ofKey := func(now time.Time) func() (map[string]bool, error) {
+			return func() (map[string]bool, error) { return pools.AccountsForKey(ctx, fast.ID, key.ID, now) }
+		}
+		ofLease := func(pool *model.NamedPool) func() (map[string]bool, error) {
+			return func() (map[string]bool, error) { return pools.AccountsForLease(ctx, pool.ID, lease.ID) }
+		}
+		read("a key before its expiry", true, ofKey(expires.Add(-time.Second)))
+		read("a key at its expiry", false, ofKey(expires))
+		read("a key after its expiry", false, ofKey(expires.Add(time.Second)))
+		// The lease lapsed, and the key that opens the pool to it is long expired: both still read.
+		read("a lapsed lease with an expired sponsor", true, ofLease(fast))
+		read("a lease asked for another pool", false, ofLease(large))
+
+		if err := r.users.SetActive(ctx, ada.ID, false, at); err != nil {
+			t.Fatal(err)
+		}
+		read("a key of a deactivated user", false, ofKey(at))
+		read("a lease of a deactivated user", false, ofLease(fast))
+		if err := r.users.SetActive(ctx, ada.ID, true, at); err != nil {
+			t.Fatal(err)
+		}
+		leases, err := NewLeaseRepository(&Options{Database: db})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := leases.Revoke(ctx, ada.ID, lease.ID, at); err != nil {
+			t.Fatal(err)
+		}
+		read("a revoked lease whose sponsor is on the pool", false, ofLease(fast))
+		read("the key beside it", true, ofKey(at))
 	})
 }

@@ -249,7 +249,7 @@ token's opaque label and never calls one. Its rules on top of the six above:
   proxy compares it again wherever it takes something by name (the ranking is cached): under the lock
   before a refresh, after the credential is read and before it is sent, before a bench or a standing is
   written (`mustBeFiled`). Keys, pools and members are read from the database on every request, never
-  cached, a pool's accounts and the authorization on it in one statement.
+  cached, a pool's accounts and whether the key or lease may still use them in one statement.
   An exhausted pool answers 503, never the provider's 429 or 401, on which a harness drops its key; a
   database that is away is 503 too, only a refused key is 401. A deleted pool leaves its id on its
   lease tokens (no foreign key), so that they are refused and never read as "no pool".
