@@ -16,7 +16,7 @@ import Icon from '../../Icon/Icon.vue'
 import Input from '../../Input/Input.vue'
 import Select from '../../Select/Select.vue'
 import { toast } from '../../Toast/toast'
-import { attempts, expiresAtFor, forgetWhenGone, scopesFor, type ApiKeyPools, type ApiKeyRequest, type ApiKeyScope } from './apiKeys'
+import { attempts, expiresAtFor, forgetWhenGone, goneFrom, scopesFor, unshown, type ApiKeyPools, type ApiKeyRequest, type ApiKeyScope } from './apiKeys'
 
 const props = defineProps<{
   create: MutationTarget<NoParameters, ApiKeyRequest, { secret: string }>
@@ -33,6 +33,10 @@ const formId = useId()
 
 const form = reactive({ name: '', scopes: [] as string[], days: props.expiryDays[0] ?? 0, pools: [] as string[] })
 const offered = computed(() => scopesFor(props.scopes, form.pools.length > 0, props.pools?.scopes ?? []))
+// A pool deleted while it is chosen stays chosen and in the list until the user takes it out: dropped
+// silently, a key whose last pool went would be made without pools, for good.
+const gone = computed(() => goneFrom(form.pools, props.pools?.options ?? []))
+const poolOptions = computed(() => [...(props.pools?.options ?? []), ...gone.value.map((value) => ({ value, label: value }))])
 const errors = ref<Record<string, string>>({})
 const failure = ref<string>()
 const saving = ref(false)
@@ -55,6 +59,7 @@ let copiedTimer: ReturnType<typeof setTimeout> | undefined
 const expiryOptions = props.expiryDays.map((days) => ({ value: days, label: days === 0 ? t('ui.never') : t('ui.inDays', { n: days }) }))
 
 async function submit(): Promise<void> {
+  if (gone.value.length > 0) return
   errors.value = {}
   failure.value = undefined
   saving.value = true
@@ -69,8 +74,11 @@ async function submit(): Promise<void> {
     }
   } catch (error) {
     if (!current()) return
-    if (error instanceof ApiError && Object.keys(error.fields).length > 0) errors.value = { ...error.fields }
-    else failure.value = error instanceof Error ? error.message : String(error)
+    if (error instanceof ApiError && Object.keys(error.fields).length > 0) {
+      errors.value = { ...error.fields }
+      const shown = ['name', 'scopes', 'expiresAt', ...(poolOptions.value.length > 0 ? ['pools'] : [])]
+      failure.value = unshown(error.fields, shown) || undefined
+    } else failure.value = error instanceof Error ? error.message : String(error)
   } finally {
     if (current()) saving.value = false
   }
@@ -136,8 +144,9 @@ onScopeDispose(forgetCopies)
       <Field :label="t('ui.keyName')" :error="errors['name']" required>
         <Input v-model="form.name" name="name" autocomplete="off" maxlength="100" />
       </Field>
-      <Field v-if="pools && pools.options.length > 0" :label="pools.label" :hint="pools.hint" :error="errors['pools']" group>
-        <Checkbox v-for="pool in pools.options" :key="pool.value" v-model="form.pools" name="pools" :value="pool.value" :label="pool.label" />
+      <Banner v-if="pools && gone.length > 0" variant="danger" data-pools-gone>{{ pools.gone(gone) }}</Banner>
+      <Field v-if="pools && poolOptions.length > 0" :label="pools.label" :hint="pools.hint" :error="errors['pools']" group>
+        <Checkbox v-for="pool in poolOptions" :key="pool.value" v-model="form.pools" name="pools" :value="pool.value" :label="pool.label" />
       </Field>
       <Field :label="t('ui.scopes')" :error="errors['scopes']" group>
         <Checkbox
@@ -161,7 +170,7 @@ onScopeDispose(forgetCopies)
       </template>
       <template v-else>
         <Button @click="open = false">{{ t('ui.cancel') }}</Button>
-        <Button type="submit" :form="formId" variant="primary" :data-action="create.name" :loading="saving">{{ t('ui.create') }}</Button>
+        <Button type="submit" :form="formId" variant="primary" :data-action="create.name" :loading="saving" :disabled="gone.length > 0">{{ t('ui.create') }}</Button>
       </template>
     </template>
   </Dialog>

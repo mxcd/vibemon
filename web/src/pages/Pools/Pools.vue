@@ -43,7 +43,7 @@ async function attempt(action: () => Promise<unknown>): Promise<boolean> {
 const accountOptions = (pool: NamedPoolSettingItem) => candidatesOf(accounts.value, pool.accounts)
   .map((account) => ({ value: account.id, label: `${account.name} (${account.kind})` }))
 const keyOptions = (pool: NamedPoolSettingItem) => candidatesOf(keys.value, pool.keys)
-  .map((key) => ({ value: key.id, label: `${key.name} (${key.user})` }))
+  .map((key) => ({ value: key.id, label: `${key.name} ${key.prefix} (${key.user})` }))
 
 // What each card's two selects hold, by pool id.
 const accountToAdd = reactive<Record<string, string | null>>({})
@@ -197,7 +197,7 @@ async function save(): Promise<void> {
       </template>
     </Dialog>
 
-    <Dialog :model-value="withdrawing !== undefined" :title="t('app.pools.withdrawTitle', { name: withdrawing?.key.name ?? '' })" :description="t('app.pools.withdrawText')" variant="danger" size="sm"
+    <Dialog :model-value="withdrawing !== undefined" :title="t('app.pools.withdrawTitle', { name: withdrawing?.key.name ?? '', prefix: withdrawing?.key.prefix ?? '' })" :description="t('app.pools.withdrawText')" variant="danger" size="sm"
       @update:model-value="(open: boolean) => { if (!open) withdrawing = undefined }">
       <template #actions>
         <Button @click="withdrawing = undefined">{{ t('ui.cancel') }}</Button>
