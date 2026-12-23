@@ -11,8 +11,10 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"html/template"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -48,6 +50,32 @@ type pendingCode struct {
 
 // Start starts an issuer on a loopback port for the client id; Close stops it.
 func Start(clientID string, users ...User) (*Issuer, error) {
+	issuer, err := newIssuer(clientID, users)
+	if err != nil {
+		return nil, err
+	}
+	issuer.server.Start()
+	return issuer, nil
+}
+
+// StartAt starts an issuer that listens on address and calls itself url: for one that other hosts reach.
+func StartAt(address, url, clientID string, users ...User) (*Issuer, error) {
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		return nil, err
+	}
+	issuer, err := newIssuer(clientID, users)
+	if err != nil {
+		return nil, errors.Join(err, listener.Close())
+	}
+	_ = issuer.server.Listener.Close()
+	issuer.server.Listener = listener
+	issuer.server.Start()
+	issuer.server.URL = url
+	return issuer, nil
+}
+
+func newIssuer(clientID string, users []User) (*Issuer, error) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		return nil, err
@@ -60,7 +88,7 @@ func Start(clientID string, users ...User) (*Issuer, error) {
 	mux.HandleFunc("POST /authorize", issuer.approve)
 	mux.HandleFunc("POST /token", issuer.token)
 	mux.HandleFunc("GET /end_session", issuer.endSession)
-	issuer.server = httptest.NewServer(mux)
+	issuer.server = httptest.NewUnstartedServer(mux)
 	return issuer, nil
 }
 

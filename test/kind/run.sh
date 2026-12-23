@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# deploy/kubernetes-ha on a kind cluster of this run's own: a random name, its own Docker network and kubeconfig, no
-# host port chosen here. Everything it makes is removed however the script ends (a SIGKILL aside); the node image that
-# kind pulls stays in Docker's cache. Needs Linux with Docker, kind and kubectl.
+# deploy/kubernetes-ha on a kind cluster of this run's own: an installation with files is set up, imported
+# and switched over, then the replicas are deleted, drained, stopped and rolled out while requests keep
+# coming. It prints what a client saw each time.
 #
-# As yet it checks what needs no running program: the manifests against the API server of the cluster. The scenarios
-# (delete, drain and stop a node, a rollout under load and one with a missing sealing key) need shared mode.
+# A random name, its own Docker network, image builder and kubeconfig, no host port chosen here (kind binds
+# the API server to a loopback port). Everything it makes is removed however the script ends (a SIGKILL
+# aside); the node image and the builder's image that are pulled stay in Docker's cache. Needs Linux with
+# Docker (with buildx), kind and kubectl. The identity provider, the provider and PostgreSQL are
+# stand-ins with made-up data; vibemon is built with the tag replicatest, which lets it call them.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
-for tool in docker kind kubectl; do
+for tool in docker kind kubectl openssl; do
   command -v "$tool" >/dev/null || { echo "test/kind: $tool is not installed" >&2; exit 2; }
 done
 
@@ -27,6 +30,14 @@ cleanup() {
   if docker network inspect "$name" >/dev/null 2>&1; then
     docker network rm "$name" >/dev/null || status=1
   fi
+  for image in "vibemon:$name" "standin:$name"; do
+    if docker image inspect "$image" >/dev/null 2>&1; then
+      docker image rm "$image" >/dev/null || status=1
+    fi
+  done
+  if docker buildx inspect "$name" >/dev/null 2>&1; then
+    docker buildx rm "$name" >/dev/null || status=1
+  fi
   rm -rf -- "${work:?}"
   exit "$status"
 }
@@ -35,7 +46,34 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Two workers: the replicas spread over nodes, and one can be drained.
+say() { echo "test/kind: $*"; }
+k() { kubectl --context "kind-$name" "$@"; }
+now() { date +%s%3N; }
+
+# eventually <seconds> <what> <command...>
+eventually() {
+  local end=$((SECONDS + $1)) what=$2
+  shift 2
+  until "$@"; do
+    if ((SECONDS >= end)); then
+      say "never: $what" >&2
+      k get pods -A -o wide >&2 || true
+      k -n vibemon logs -l app.kubernetes.io/name=vibemon --tail=50 >&2 || true
+      return 1
+    fi
+    sleep 1
+  done
+}
+
+# --- images and cluster -------------------------------------------------------------------------------
+
+docker buildx create --name "$name" >/dev/null
+docker buildx build --builder "$name" --load -q -t "vibemon:$name" \
+  -f "$root/docker/vibemon.Dockerfile" --build-arg GOTAGS=replicatest --build-arg "VERSION=$name" "$root"
+docker buildx build --builder "$name" --load -q -t "standin:$name" -f "$root/test/kind/Dockerfile" "$root"
+
+# Two workers: the replicas spread over nodes, and one can be drained or stopped. Everything that is not
+# vibemon stays on the control plane, so that only vibemon is disturbed.
 cat >"$work/cluster.yaml" <<'EOF'
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
@@ -45,12 +83,211 @@ nodes:
   - role: worker
 EOF
 kind create cluster --name "$name" --config "$work/cluster.yaml" --kubeconfig "$KUBECONFIG" --wait 3m
+kind load docker-image --name "$name" "vibemon:$name" "standin:$name"
 
-k() { kubectl --context "kind-$name" "$@"; }
-k create namespace vibemon
-# The API server's own validation and defaults: nothing is started.
-k apply --dry-run=server -k "$root/deploy/kubernetes-ha"
-k apply --dry-run=server -f "$root/deploy/kubernetes-ha/secret.example.yaml" -f "$root/deploy/kubernetes-ha/import-job.yaml"
+for namespace in vibemon standins traefik monitoring; do
+  k create namespace "$namespace"
+done
 
-echo "test/kind: the API server accepts the manifests"
-echo "test/kind: NOT run: anything that needs the program (scenarios with shared mode)"
+# --- stand-ins ----------------------------------------------------------------------------------------
+
+issuer=http://oidc.standins.svc:8080
+provider=http://provider.standins.svc:8080
+public=http://vibemon.vibemon.svc:6661
+database="postgres://vibemon:made-up@postgres.standins.svc:5432/vibemon?sslmode=disable"
+# The variable a build with the tag replicatest reads the provider's address from.
+provider_variable=VIBEMON_TEST_PROVIDER
+
+on_control_plane='"nodeSelector":{"node-role.kubernetes.io/control-plane":""},"tolerations":[{"operator":"Exists","effect":"NoSchedule"}]'
+
+# standing <namespace> <name> <port> <image> <container fields as JSON>
+standing() {
+  k -n "$1" apply -f - <<EOF
+{"apiVersion":"v1","kind":"List","items":[
+ {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"$2"},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"$2"}},
+  "template":{"metadata":{"labels":{"app":"$2"}},"spec":{$on_control_plane,
+   "containers":[{"name":"$2","image":"$4",$5}]}}}},
+ {"apiVersion":"v1","kind":"Service","metadata":{"name":"$2"},"spec":{"selector":{"app":"$2"},"ports":[{"port":$3}]}}]}
+EOF
+}
+
+standing standins postgres 5432 postgres:18 '"env":[{"name":"POSTGRES_USER","value":"vibemon"},{"name":"POSTGRES_PASSWORD","value":"made-up"}],"readinessProbe":{"exec":{"command":["pg_isready","-h","127.0.0.1","-U","vibemon"]}}'
+standing standins oidc 8080 "standin:$name" "\"args\":[\"oidc\",\"-issuer\",\"$issuer\"],\"readinessProbe\":{\"httpGet\":{\"path\":\"/.well-known/openid-configuration\",\"port\":8080}}"
+standing standins provider 8080 "standin:$name" '"args":["provider"]'
+standing monitoring probe 8080 "standin:$name" "\"args\":[\"oidc\",\"-issuer\",\"$issuer\"]"
+for one in standins/postgres standins/oidc standins/provider monitoring/probe; do
+  k -n "${one%/*}" rollout status "deployment/${one#*/}" --timeout=5m
+done
+
+# --- the installation with files ----------------------------------------------------------------------
+
+session_key=$(openssl rand -base64 32)
+seal_key=$(openssl rand -base64 32)
+
+# secret [VIBEMON_SEAL_KEYS]: the environment of serve; with sealing keys it runs as replicas.
+secret() {
+  local seal=()
+  if [ $# -gt 0 ]; then seal=("--from-literal=VIBEMON_SEAL_KEYS=$1"); fi
+  k -n vibemon create secret generic vibemon-env --dry-run=client -o yaml \
+    "--from-literal=VIBEMON_PUBLIC_URL=$public" "--from-literal=VIBEMON_INSECURE_COOKIE=true" \
+    "--from-literal=VIBEMON_OIDC_ISSUER=$issuer" --from-literal=VIBEMON_OIDC_CLIENT_ID=vibemon \
+    --from-literal=VIBEMON_OIDC_CLIENT_SECRET=made-up "--from-literal=VIBEMON_SESSION_KEY=$session_key" \
+    --from-literal=VIBEMON_ADMIN_EMAILS=ada@example.com "--from-literal=DATABASE_URL=$database" \
+    "--from-literal=$provider_variable=$provider" "${seal[@]}" | k -n vibemon apply -f -
+}
+
+# The manifests as they are in the repository, with the image of this run.
+mkdir "$work/manifests"
+cp -R "$root/deploy/kubernetes" "$root/deploy/kubernetes-ha" "$work/manifests/"
+for directory in kubernetes kubernetes-ha; do
+  cat >>"$work/manifests/$directory/kustomization.yaml" <<EOF
+images:
+  - name: ghcr.io/mxcd/vibemon
+    newName: vibemon
+    newTag: $name
+EOF
+done
+
+secret
+k apply -k "$work/manifests/kubernetes"
+k -n vibemon rollout status deployment/vibemon --timeout=5m
+
+# in_traefik <pod> <args...>: a pod of the client's side; the policy admits the public port from there.
+in_traefik() {
+  local pod=$1
+  shift
+  k -n traefik run "$pod" --image="standin:$name" --restart=Never \
+    --overrides="{\"spec\":{$on_control_plane}}" -- "$@" >/dev/null
+}
+
+in_traefik setup key -server "$public"
+eventually 120 "the accounts and the key are made" \
+  sh -c "kubectl --context kind-$name -n traefik get pod setup -o jsonpath='{.status.phase}' | grep -qE 'Succeeded|Failed'"
+key=$(k -n traefik logs setup | tail -1)
+case $key in
+  "" | *" "*) say "no API key: $(k -n traefik logs setup)" >&2; exit 1 ;;
+esac
+in_traefik load load -server "$public" -key "$key"
+
+requests() { k -n traefik logs load | grep '^request '; }
+answered_now() { requests | tail -1 | awk '{exit !($4 == 200)}'; }
+eventually 60 "a request is answered" answered_now
+
+# report <what> <from in ms>: of the requests begun since then.
+report() {
+  requests | awk -v what="$1" -v from="$2" -v until="$(now)" '
+    $2 >= from {
+      n++; if ($4 != 200) { failed++; status[$4]++ }
+      if ($3 > slowest) slowest = $3
+      if ($4 == 200) { done = $2 + $3; if (done - (last ? last : from) > gap) gap = done - (last ? last : from); last = done }
+    }
+    END {
+      if (!last) gap = until - from
+      others = ""; for (s in status) others = others " " status[s] "x" s
+      printf "test/kind: RESULT %s: %d requests, %d not answered with 200 (%s ), longest without an answer %.1f s, slowest request %.1f s\n",
+        what, n, failed, others, gap / 1000, slowest / 1000
+    }'
+}
+
+# --- the import ---------------------------------------------------------------------------------------
+
+from=$(now)
+k -n vibemon scale deployment/vibemon --replicas 0
+k -n vibemon wait --for=delete pod -l app.kubernetes.io/name=vibemon --timeout=5m
+secret "one:$seal_key"
+sed "s|ghcr.io/mxcd/vibemon:set-a-release|vibemon:$name|" "$work/manifests/kubernetes-ha/import-job.yaml" >"$work/import-job.yaml"
+# The dry run first, as the Job's comment says.
+sed 's|/data/codex\]|/data/codex, --check]|' "$work/import-job.yaml" >"$work/check-job.yaml"
+for job in check-job import-job; do
+  k -n vibemon apply -f "$work/$job.yaml"
+  if ! k -n vibemon wait --for=condition=complete job/vibemon-import --timeout=5m; then
+    k -n vibemon logs job/vibemon-import >&2
+    exit 1
+  fi
+  k -n vibemon logs job/vibemon-import
+  k -n vibemon delete job vibemon-import
+done
+k apply -k "$work/manifests/kubernetes-ha"
+
+# --- the replicas -------------------------------------------------------------------------------------
+
+# The pods of the replicas that are not on their way out, as "name ip node".
+replicas() {
+  k -n vibemon get pods -l app.kubernetes.io/name=vibemon \
+    -o go-template='{{range .items}}{{if not .metadata.deletionTimestamp}}{{.metadata.name}} {{.status.podIP}} {{.spec.nodeName}}{{"\n"}}{{end}}{{end}}'
+}
+metrics() { k -n monitoring exec deployment/probe -- /standin get "http://$1:6663/metrics" 2>/dev/null; }
+# The replica that says it is active, as "name ip node".
+active() {
+  local pod ip node
+  while read -r pod ip node; do
+    if [ -n "$ip" ] && metrics "$ip" | grep -q '^vibemon_active 1$'; then
+      echo "$pod $ip $node"
+    fi
+  done < <(replicas)
+}
+two_ready() { [ "$(k -n vibemon get deployment vibemon -o jsonpath='{.status.readyReplicas}')" = 2 ]; }
+settled() { two_ready && [ "$(active | wc -l)" -eq 1 ] && answered_now; }
+other_active() { local now_active; now_active=$(active); [ -n "$now_active" ] && [ "${now_active%% *}" != "$1" ]; }
+
+eventually 300 "two replicas, one active, requests answered" settled
+report "the switch from files to replicas (the server stopped)" "$from"
+k -n vibemon get pods -o wide
+
+read -r pod ip node <<<"$(active)"
+from=$(now)
+k -n vibemon delete pod "$pod" --wait=false
+eventually 300 "another replica is active" other_active "$pod"
+eventually 300 "settled after the deletion" settled
+sleep 5
+report "the active pod deleted" "$from"
+
+read -r pod ip node <<<"$(active)"
+from=$(now)
+k drain "$node" --ignore-daemonsets --delete-emptydir-data --timeout=10m
+eventually 300 "another replica is active" other_active "$pod"
+eventually 300 "settled after the drain" settled
+sleep 5
+report "the active node drained" "$from"
+k uncordon "$node"
+
+read -r pod ip node <<<"$(active)"
+from=$(now)
+docker stop "$node" >/dev/null
+# The node is found lost after about 40 s; its pods stay listed for minutes, so ask for the other only.
+eventually 300 "another replica is active" other_active "$pod"
+sleep 90
+report "the active node stopped" "$from"
+docker start "$node" >/dev/null
+k wait --for=condition=Ready "node/$node" --timeout=5m
+eventually 600 "settled after the node came back" settled
+
+from=$(now)
+k -n vibemon rollout restart deployment/vibemon
+k -n vibemon rollout status deployment/vibemon --timeout=10m
+eventually 300 "settled after the rollout" settled
+sleep 5
+report "a rollout under load" "$from"
+
+read -r pod ip node <<<"$(active)"
+before=$(replicas | cut -d' ' -f1 | sort)
+from=$(now)
+secret "two:$(openssl rand -base64 32)"
+k -n vibemon rollout restart deployment/vibemon
+if k -n vibemon rollout status deployment/vibemon --timeout=90s; then
+  say "RED: a rollout without the sealing key went through" >&2
+  exit 1
+fi
+read -r still _ <<<"$(active)"
+if [ "$still" != "$pod" ] || ! two_ready || [ "$(comm -12 <(echo "$before") <(replicas | cut -d' ' -f1 | sort) | wc -l)" -ne 2 ]; then
+  say "RED: a rollout without the sealing key disturbed the working replicas" >&2
+  k -n vibemon get pods -o wide >&2
+  exit 1
+fi
+report "a rollout with a missing sealing key, which stays stuck" "$from"
+secret "one:$seal_key"
+k -n vibemon rollout undo deployment/vibemon
+k -n vibemon rollout status deployment/vibemon --timeout=10m
+eventually 300 "settled after the way back" settled
+
+say "all scenarios ran"

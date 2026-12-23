@@ -1,0 +1,196 @@
+// Command standin is what test/kind puts around vibemon serve on its cluster: the identity provider,
+// the model provider, and the client that signs in, adds made-up accounts and sends requests without a pause. Everything it
+// holds is made up. Never for production.
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/cookiejar"
+	"net/url"
+	"os"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/mxcd/vibemon/internal/oidctest"
+)
+
+const usage = "usage: standin oidc|provider|key|load|get [flags]"
+
+const admin = "ada"
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "standin:", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	if len(args) == 0 {
+		return errors.New(usage)
+	}
+	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
+	listen := flags.String("listen", ":8080", "oidc, provider: the address to listen on")
+	issuer := flags.String("issuer", "", "oidc: the URL the issuer calls itself")
+	server := flags.String("server", "", "key, load: vibemon's public URL")
+	key := flags.String("key", "", "load: the API key to send with")
+	every := flags.Duration("every", 500*time.Millisecond, "load: the time between two requests")
+	if err := flags.Parse(args[1:]); err != nil {
+		return err
+	}
+	switch args[0] {
+	case "oidc":
+		_, err := oidctest.StartAt(*listen, *issuer, "vibemon",
+			oidctest.User{Subject: admin, Email: admin + "@example.com", EmailVerified: true, Name: "Ada Lovelace"})
+		if err != nil {
+			return err
+		}
+		select {}
+	case "provider":
+		return provider(*listen)
+	case "key":
+		return setUp(*server)
+	case "load":
+		load(*server, *key, *every)
+		return nil
+	case "get":
+		if flags.NArg() != 1 {
+			return errors.New("usage: standin get <url>")
+		}
+		status, body, err := send(&http.Client{Timeout: 10 * time.Second}, http.MethodGet, flags.Arg(0), nil, nil)
+		if err != nil {
+			return err
+		}
+		fmt.Print(string(body))
+		if status != http.StatusOK {
+			return fmt.Errorf("status %d", status)
+		}
+		return nil
+	}
+	return errors.New(usage)
+}
+
+func send(client *http.Client, method, address string, header http.Header, body []byte) (int, []byte, error) {
+	request, err := http.NewRequest(method, address, bytes.NewReader(body))
+	if err != nil {
+		return 0, nil, err
+	}
+	for name, values := range header {
+		request.Header[name] = values
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() { _ = response.Body.Close() }()
+	answer, err := io.ReadAll(response.Body)
+	return response.StatusCode, answer, err
+}
+
+// signIn goes through the dashboard's sign-in as a browser does: to the issuer's page, one user chosen,
+// back with a code.
+func signIn(server string) (*http.Client, error) {
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		return nil, err
+	}
+	client := &http.Client{Jar: jar, Timeout: 30 * time.Second}
+	response, err := client.Get(server + "/auth/login?return_to=/api/v1/me")
+	if err != nil {
+		return nil, err
+	}
+	_ = response.Body.Close()
+	authorize := response.Request.URL
+	form := url.Values{"subject": {admin}}
+	for _, name := range []string{"redirect_uri", "state", "nonce"} {
+		form.Set(name, authorize.Query().Get(name))
+	}
+	authorize.RawQuery = ""
+	response, err = client.PostForm(authorize.String(), form)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = response.Body.Close() }()
+	body, err := io.ReadAll(response.Body)
+	if err != nil || response.StatusCode != http.StatusOK || !strings.Contains(string(body), `"email"`) {
+		return nil, errors.Join(err, fmt.Errorf("sign-in: %d %s", response.StatusCode, body))
+	}
+	return client, nil
+}
+
+// setUp adds the made-up accounts as an admin and prints a new API key with the inference scope.
+func setUp(server string) error {
+	client, err := signIn(server)
+	if err != nil {
+		return err
+	}
+	post := func(path string, body, answer any) error {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		header := http.Header{"Content-Type": {"application/json"}, "Origin": {server},
+			"Idempotency-Key": {fmt.Sprintf("standin-%d", time.Now().UnixNano())}}
+		status, got, err := send(client, http.MethodPost, server+path, header, raw)
+		if err != nil {
+			return err
+		}
+		if status != http.StatusCreated {
+			return fmt.Errorf("POST %s: %d %s", path, status, got)
+		}
+		if answer == nil {
+			return nil
+		}
+		return json.Unmarshal(got, answer)
+	}
+	login := fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"made-up-access","refreshToken":"made-up-refresh",`+
+		`"expiresAt":%d,"scopes":["user:inference","user:profile"]}}`, time.Now().Add(8*time.Hour).UnixMilli())
+	for _, account := range []map[string]any{
+		{"kind": "claude", "method": "key", "name": "made-up-key", "credential": "sk-ant-api03-made-up"},
+		{"kind": "claude", "method": "login", "credential": login},
+	} {
+		if err := post("/api/v1/accounts", account, nil); err != nil {
+			return err
+		}
+	}
+	var created struct {
+		Secret string `json:"secret"`
+	}
+	if err := post("/api/v1/keys", map[string]any{"name": "kind", "scopes": []string{"inference"}}, &created); err != nil {
+		return err
+	}
+	fmt.Println(created.Secret)
+	return nil
+}
+
+// load starts a request each every, whether the earlier ones are answered or not, and writes a line for
+// each as it ends: when it began (ms), how long it took (ms), the status (0: no answer).
+func load(server, key string, every time.Duration) {
+	client := &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	header := http.Header{"Content-Type": {"application/json"}, "Authorization": {"Bearer " + key},
+		"Anthropic-Version": {"2023-06-01"}}
+	body := []byte(`{"model":"claude-sonnet-4-5","max_tokens":16,"messages":[{"role":"user","content":"hello"}]}`)
+	var open atomic.Int64
+	for range time.Tick(every) {
+		if open.Load() >= 10 {
+			continue // below the bound per user (userInflight 16): held requests must not turn into 429s
+		}
+		open.Add(1)
+		go func() {
+			defer open.Add(-1)
+			began := time.Now()
+			status, _, err := send(client, http.MethodPost, server+"/v1/messages", header, body)
+			if err != nil {
+				status = 0
+			}
+			fmt.Printf("request %d %d %d\n", began.UnixMilli(), time.Since(began).Milliseconds(), status)
+		}()
+	}
+}
