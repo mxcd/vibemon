@@ -8,7 +8,9 @@
 # aside); the node image and the builder's image that are pulled stay in Docker's cache. Needs Linux with
 # Docker (with buildx), kind and kubectl. The identity provider, the provider and PostgreSQL are
 # stand-ins with made-up data; vibemon is built with the tag replicatest, which lets it call them.
-set -euo pipefail
+set -Eeuo pipefail
+# A red run says why: the line and the command that failed, also in a function or a substitution.
+trap 'status=$?; echo "test/kind: RED: line $LINENO ended with status $status: $BASH_COMMAND" >&2' ERR
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 for tool in docker kind kubectl openssl; do
@@ -25,6 +27,7 @@ export KIND_EXPERIMENTAL_DOCKER_NETWORK="$name"
 cleanup() {
   status=$?
   trap '' INT TERM HUP
+  trap - ERR
   set +e
   # What the cluster knows about a failed run, before it is gone.
   if [ "$status" -ne 0 ]; then
@@ -265,6 +268,7 @@ for job in check-job import-job; do
   k -n vibemon apply -f "$work/$job.yaml"
   if ! k -n vibemon wait --for=condition=complete job/vibemon-import --timeout=5m; then
     k -n vibemon logs job/vibemon-import >&2
+    say "RED: the job $job did not complete" >&2
     exit 1
   fi
   k -n vibemon logs job/vibemon-import
@@ -408,11 +412,14 @@ planned "the way back from the stuck rollout" "$from"
 # Without a refresh in the run there was nothing to count, so the number of token calls is said beside them.
 answer=$(k -n monitoring exec deployment/probe -- /standin get "$provider/test/report")
 faults=$(grep -o '"faults":[^]]*]*' <<<"$answer")
-calls=$(grep -o '"path":"/[a-z]*/token"' <<<"$answer" | wc -l)
+calls=$({ grep -o '"path":"/[a-z]*/token"' <<<"$answer" || true; } | wc -l) # none is a count too
 say "the provider over the whole run: $calls token calls, $faults"
 case $faults in
   '"faults":null'*) ;;
-  *) exit 1 ;;
+  *) say "RED: the provider saw a login used in a way that signs a person out" >&2; exit 1 ;;
 esac
 say "all scenarios ran"
-[ "$red" -eq 0 ]
+if [ "$red" -ne 0 ]; then
+  say "RED: a planned stop lost requests, see the RED lines above" >&2
+  exit 1
+fi
