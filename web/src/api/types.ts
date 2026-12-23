@@ -26,6 +26,7 @@ export interface AccountItem {
   liveRuns: number
   ownerId?: string
   sharedWith: string[] | null
+  pools: string[] | null
 }
 
 /** github.com/mxcd/vibemon/internal/api.ActiveRequest */
@@ -121,6 +122,7 @@ export interface CreateKeyRequest {
   name: string
   scopes: string[] | null
   expiresAt: string | null
+  pools?: string[]
 }
 
 /** github.com/mxcd/vibemon/internal/api.CreateLocalUserRequest */
@@ -129,6 +131,12 @@ export interface CreateLocalUserRequest {
   name: string
   email: string
   role: string
+}
+
+/** github.com/mxcd/vibemon/internal/api.CreateNamedPoolRequest */
+export interface CreateNamedPoolRequest {
+  name: string
+  title: string
 }
 
 /** github.com/mxcd/vibemon/internal/api.CreatedKeyItem */
@@ -141,6 +149,8 @@ export interface CreatedKeyItem {
   expiresAt: string | null
   lastUsedAt: string | null
   revokedAt: string | null
+  pooled: boolean
+  pools: string[] | null
   secret: string
 }
 
@@ -183,6 +193,8 @@ export interface KeyItem {
   expiresAt: string | null
   lastUsedAt: string | null
   revokedAt: string | null
+  pooled: boolean
+  pools: string[] | null
 }
 
 /** github.com/mxcd/vibemon/internal/api.LabelUsageItem */
@@ -221,6 +233,13 @@ export interface MintedTokenItem {
   pool: string
 }
 
+/** github.com/mxcd/vibemon/internal/api.NamedPoolAccountItem */
+export interface NamedPoolAccountItem {
+  id: string
+  kind: 'claude' | 'codex'
+  name: string
+}
+
 /** github.com/mxcd/vibemon/internal/api.NamedPoolItem */
 export interface NamedPoolItem {
   name: string
@@ -228,11 +247,41 @@ export interface NamedPoolItem {
   kinds: NamedPoolKindItem[] | null
 }
 
+/** github.com/mxcd/vibemon/internal/api.NamedPoolKeyItem */
+export interface NamedPoolKeyItem {
+  id: string
+  name: string
+  prefix: string
+  user: string
+  pools: string[] | null
+}
+
 /** github.com/mxcd/vibemon/internal/api.NamedPoolKindItem */
 export interface NamedPoolKindItem {
   kind: 'claude' | 'codex'
   accounts: number
   ready: number
+}
+
+/** github.com/mxcd/vibemon/internal/api.NamedPoolSettingItem */
+export interface NamedPoolSettingItem {
+  name: string
+  title: string
+  kinds: NamedPoolKindItem[] | null
+  accounts: string[] | null
+  keys: string[] | null
+}
+
+/** github.com/mxcd/vibemon/internal/api.NamedPoolSettingsItem */
+export interface NamedPoolSettingsItem {
+  pools: NamedPoolSettingItem[] | null
+  accounts: NamedPoolAccountItem[] | null
+  keys: NamedPoolKeyItem[] | null
+}
+
+/** github.com/mxcd/vibemon/internal/api.NamedPoolTitleRequest */
+export interface NamedPoolTitleRequest {
+  title: string
 }
 
 /** github.com/mxcd/vibemon/internal/api.NamedPoolsItem */
@@ -328,6 +377,7 @@ export interface RunItem {
   inFlight: number
   live: boolean
   usage: RunUsageItem[] | null
+  pool?: string
 }
 
 /** github.com/mxcd/vibemon/internal/api.RunUsageItem */

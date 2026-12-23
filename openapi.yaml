@@ -67,6 +67,13 @@
           "plan": {
             "type": "string"
           },
+          "pools": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
           "rank": {
             "format": "int64",
             "type": "integer"
@@ -102,7 +109,8 @@
           "reserveMin",
           "rank",
           "liveRuns",
-          "sharedWith"
+          "sharedWith",
+          "pools"
         ],
         "type": "object"
       },
@@ -496,6 +504,12 @@
           "name": {
             "type": "string"
           },
+          "pools": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "scopes": {
             "items": {
               "type": "string"
@@ -534,6 +548,21 @@
         ],
         "type": "object"
       },
+      "CreateNamedPoolRequest": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "title"
+        ],
+        "type": "object"
+      },
       "CreatedKeyItem": {
         "properties": {
           "createdAt": {
@@ -555,6 +584,16 @@
           },
           "name": {
             "type": "string"
+          },
+          "pooled": {
+            "type": "boolean"
+          },
+          "pools": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
           },
           "prefix": {
             "type": "string"
@@ -584,6 +623,8 @@
           "expiresAt",
           "lastUsedAt",
           "revokedAt",
+          "pooled",
+          "pools",
           "secret"
         ],
         "type": "object"
@@ -840,6 +881,16 @@
           "name": {
             "type": "string"
           },
+          "pooled": {
+            "type": "boolean"
+          },
+          "pools": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
           "prefix": {
             "type": "string"
           },
@@ -864,7 +915,9 @@
           "createdAt",
           "expiresAt",
           "lastUsedAt",
-          "revokedAt"
+          "revokedAt",
+          "pooled",
+          "pools"
         ],
         "type": "object"
       },
@@ -1021,6 +1074,29 @@
         ],
         "type": "object"
       },
+      "NamedPoolAccountItem": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "claude",
+              "codex"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "name"
+        ],
+        "type": "object"
+      },
       "NamedPoolItem": {
         "properties": {
           "kinds": {
@@ -1041,6 +1117,37 @@
           "name",
           "title",
           "kinds"
+        ],
+        "type": "object"
+      },
+      "NamedPoolKeyItem": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "pools": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "prefix": {
+            "type": "string"
+          },
+          "user": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "prefix",
+          "user",
+          "pools"
         ],
         "type": "object"
       },
@@ -1066,6 +1173,87 @@
           "kind",
           "accounts",
           "ready"
+        ],
+        "type": "object"
+      },
+      "NamedPoolSettingItem": {
+        "properties": {
+          "accounts": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "keys": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "kinds": {
+            "items": {
+              "$ref": "#/components/schemas/NamedPoolKindItem"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "title",
+          "kinds",
+          "accounts",
+          "keys"
+        ],
+        "type": "object"
+      },
+      "NamedPoolSettingsItem": {
+        "properties": {
+          "accounts": {
+            "items": {
+              "$ref": "#/components/schemas/NamedPoolAccountItem"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "keys": {
+            "items": {
+              "$ref": "#/components/schemas/NamedPoolKeyItem"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "pools": {
+            "items": {
+              "$ref": "#/components/schemas/NamedPoolSettingItem"
+            },
+            "nullable": true,
+            "type": "array"
+          }
+        },
+        "required": [
+          "pools",
+          "accounts",
+          "keys"
+        ],
+        "type": "object"
+      },
+      "NamedPoolTitleRequest": {
+        "properties": {
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "title"
         ],
         "type": "object"
       },
@@ -1430,6 +1618,9 @@
           },
           "live": {
             "type": "boolean"
+          },
+          "pool": {
+            "type": "string"
           },
           "usage": {
             "items": {
@@ -2320,7 +2511,7 @@
         }
       },
       "post": {
-        "description": "Issues an API key of the caller with the scopes read, write, inference and lease; the answer shows the key once.",
+        "description": "Issues an API key of the caller with the scopes read, write, inference and lease; the answer shows the key once. With pools (admins, scopes inference and lease only): a key that reaches their accounts and no others.",
         "operationId": "createApiKey",
         "parameters": [
           {
@@ -2700,6 +2891,499 @@
             "subscribe"
           ],
           "target": "pools"
+        }
+      },
+      "post": {
+        "description": "Makes a named pool. 409 for a name taken. Admins in a browser session.",
+        "operationId": "createNamedPool",
+        "parameters": [
+          {
+            "description": "Replays the recorded answer of the same key (D16); a UUID v7 by the generated clients.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateNamedPoolRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NamedPoolSettingItem"
+                }
+              }
+            },
+            "description": "The mutation's answer."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "tags": [
+          "createNamedPool"
+        ],
+        "x-websocket": {
+          "ops": [
+            "call"
+          ],
+          "target": "createNamedPool"
+        }
+      }
+    },
+    "/api/v1/pools/settings": {
+      "get": {
+        "description": "Every named pool with its accounts and keys, every account and every pooled key that is not revoked. Admins in a browser session.",
+        "operationId": "getNamedPoolSettings",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NamedPoolSettingsItem"
+                }
+              }
+            },
+            "description": "The object."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "tags": [
+          "namedPoolSettings"
+        ],
+        "x-websocket": {
+          "ops": [
+            "query",
+            "subscribe"
+          ],
+          "target": "namedPoolSettings"
+        }
+      }
+    },
+    "/api/v1/pools/{name}": {
+      "delete": {
+        "description": "Deletes a named pool: its keys and leases reach it no more. Admins in a browser session.",
+        "operationId": "deleteNamedPool",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Replays the recorded answer of the same key (D16); a UUID v7 by the generated clients.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The mutation's answer."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "tags": [
+          "deleteNamedPool"
+        ],
+        "x-websocket": {
+          "ops": [
+            "call"
+          ],
+          "target": "deleteNamedPool"
+        }
+      },
+      "put": {
+        "description": "Sets a named pool's title. Admins in a browser session.",
+        "operationId": "renameNamedPool",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Replays the recorded answer of the same key (D16); a UUID v7 by the generated clients.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NamedPoolTitleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NamedPoolSettingItem"
+                }
+              }
+            },
+            "description": "The mutation's answer."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "tags": [
+          "renameNamedPool"
+        ],
+        "x-websocket": {
+          "ops": [
+            "call"
+          ],
+          "target": "renameNamedPool"
+        }
+      }
+    },
+    "/api/v1/pools/{name}/accounts/{id}": {
+      "delete": {
+        "description": "Takes an account out of a named pool. Admins in a browser session.",
+        "operationId": "removeNamedPoolAccount",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Replays the recorded answer of the same key (D16); a UUID v7 by the generated clients.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The mutation's answer."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "tags": [
+          "removeNamedPoolAccount"
+        ],
+        "x-websocket": {
+          "ops": [
+            "call"
+          ],
+          "target": "removeNamedPoolAccount"
+        }
+      },
+      "put": {
+        "description": "Puts an account, by its filing id, into a named pool. 404 when no account has this id any more. Admins in a browser session.",
+        "operationId": "addNamedPoolAccount",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Replays the recorded answer of the same key (D16); a UUID v7 by the generated clients.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The mutation's answer."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "tags": [
+          "addNamedPoolAccount"
+        ],
+        "x-websocket": {
+          "ops": [
+            "call"
+          ],
+          "target": "addNamedPoolAccount"
+        }
+      }
+    },
+    "/api/v1/pools/{name}/keys/{id}": {
+      "delete": {
+        "description": "Withdraws a named pool from a key. Admins in a browser session.",
+        "operationId": "removeNamedPoolKey",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Replays the recorded answer of the same key (D16); a UUID v7 by the generated clients.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The mutation's answer."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "tags": [
+          "removeNamedPoolKey"
+        ],
+        "x-websocket": {
+          "ops": [
+            "call"
+          ],
+          "target": "removeNamedPoolKey"
+        }
+      },
+      "put": {
+        "description": "Opens a named pool to a pooled key. 400 for a key made without pools or revoked. Admins in a browser session.",
+        "operationId": "addNamedPoolKey",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Replays the recorded answer of the same key (D16); a UUID v7 by the generated clients.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The mutation's answer."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "tags": [
+          "addNamedPoolKey"
+        ],
+        "x-websocket": {
+          "ops": [
+            "call"
+          ],
+          "target": "addNamedPoolKey"
         }
       }
     },

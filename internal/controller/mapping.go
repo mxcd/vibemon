@@ -31,7 +31,7 @@ func toAccountItem(account model.PoolAccount) api.AccountItem {
 		Organization: account.Organization, APIKey: account.APIKey, HasLogin: account.HasLogin, HasToken: account.HasToken,
 		NeedsReauth: account.NeedsReauth, Error: account.Error, BenchedUntil: account.BenchedUntil, BenchReason: account.BenchReason,
 		Reserve: account.Reserve, ReserveMin: account.ReserveMin, Rank: account.Rank, LiveRuns: account.LiveRuns, OwnerID: account.OwnerID,
-		SharedWith: orEmpty(account.SharedWith)}
+		SharedWith: orEmpty(account.SharedWith), Pools: []string{}}
 	if usage := account.Usage; usage != nil {
 		item.Usage = &api.UsageItem{Session: toGaugeItem(usage.Session), Weekly: toGaugeItem(usage.Weekly),
 			Extra: mapItems(usage.Extra, toGaugeItem), FetchedAt: usage.FetchedAt}
@@ -95,7 +95,7 @@ func toKeyItem(key model.APIKey) api.KeyItem {
 		scopes = append(scopes, string(scope))
 	}
 	return api.KeyItem{ID: key.ID, Name: key.Name, Prefix: service.APIKeyPrefix + key.ID[:8], Scopes: scopes, CreatedAt: key.CreatedAt, ExpiresAt: key.ExpiresAt,
-		LastUsedAt: key.LastUsedAt, RevokedAt: key.RevokedAt}
+		LastUsedAt: key.LastUsedAt, RevokedAt: key.RevokedAt, Pooled: key.Pooled, Pools: []string{}}
 }
 
 func toAuditItem(entry model.AuditEntry) api.AuditItem {

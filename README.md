@@ -595,6 +595,11 @@ At the IdP, make a confidential client with the redirect URI `<VIBEMON_PUBLIC_UR
 (Keycloak: client authentication on, standard flow, that redirect URI, the web origin). Without an
 issuer `serve` refuses to start.
 
+On macOS `serve` never opens the login keychain. It keeps its vault in `$VIBEMON_STATE/vault.json`, as on Linux, and
+starts only with `VIBEMON_STATE` and `VIBEMON_CODEX_HOMES` both set, neither to the desktop app's own directory
+(`~/Library/Application Support/vibemon`, `~/.vibemon/codex`). So it shares no login with the app. It has no login of
+Claude Code, and the command line's verbs do not reach its vault: add accounts in the dashboard or through the API.
+
 ### Configuration: `server.json`
 
 The proxy's bounds. Read once at start from `--config`, else `VIBEMON_CONFIG` (the image sets

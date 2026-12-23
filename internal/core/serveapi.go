@@ -51,6 +51,9 @@ func OpenServe(options *ServeOptions) (*Serve, error) {
 	if options == nil {
 		options = &ServeOptions{}
 	}
+	if err := openServeStore(); err != nil { // before anything is loaded
+		return nil, err
+	}
 	cfg, err := loadServerConfig(serverConfigPath(options.ConfigPath))
 	if err != nil {
 		return nil, err

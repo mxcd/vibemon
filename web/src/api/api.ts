@@ -56,6 +56,13 @@ export function getPools(client: runtime.Client, options?: runtime.RequestOption
   return client.read(reads.pools, {}, options)
 }
 
+export type NamedPoolSettingsParameters = runtime.NoParameters
+
+/** GET /api/v1/pools/settings (socket target 'namedPoolSettings'). */
+export function getNamedPoolSettings(client: runtime.Client, options?: runtime.RequestOptions): Promise<types.NamedPoolSettingsItem> {
+  return client.read(reads.namedPoolSettings, {}, options)
+}
+
 export interface UsageParameters {
   label?: string
 }
@@ -74,6 +81,7 @@ export const reads = {
   apiKeys: runtime.liveRead<ApiKeysParameters, runtime.ListResponse<types.KeyItem>>({ target: 'apiKeys', path: '/keys', pathParameters: [], list: true }),
   auditLog: runtime.liveRead<AuditLogParameters, runtime.ListResponse<types.AuditItem>>({ target: 'auditLog', path: '/audit', pathParameters: [], list: true }),
   pools: runtime.liveRead<PoolsParameters, types.NamedPoolsItem>({ target: 'pools', path: '/pools', pathParameters: [], list: false }),
+  namedPoolSettings: runtime.liveRead<NamedPoolSettingsParameters, types.NamedPoolSettingsItem>({ target: 'namedPoolSettings', path: '/pools/settings', pathParameters: [], list: false }),
   usage: runtime.liveRead<UsageParameters, types.LabelUsageItem>({ target: 'usage', path: '/usage', pathParameters: [], list: false }),
 } as const
 
@@ -86,6 +94,7 @@ export const live = {
   apiKeys: reads.apiKeys,
   auditLog: reads.auditLog,
   pools: reads.pools,
+  namedPoolSettings: reads.namedPoolSettings,
   usage: reads.usage,
 } as const
 
@@ -165,6 +174,71 @@ export function revokeApiKey(client: runtime.Client, parameters: RevokeApiKeyPar
   return client.call(calls.revokeApiKey, parameters, undefined, options)
 }
 
+export type CreateNamedPoolParameters = runtime.NoParameters
+
+/** POST /api/v1/pools, answering 201. */
+export function createNamedPool(client: runtime.Client, body: types.CreateNamedPoolRequest, options?: runtime.CallOptions): Promise<types.NamedPoolSettingItem> {
+  return client.call(calls.createNamedPool, {}, body, options)
+}
+
+export interface RenameNamedPoolParameters {
+  name: string
+}
+
+/** PUT /api/v1/pools/{name}, answering 200. */
+export function renameNamedPool(client: runtime.Client, parameters: RenameNamedPoolParameters, body: types.NamedPoolTitleRequest, options?: runtime.CallOptions): Promise<types.NamedPoolSettingItem> {
+  return client.call(calls.renameNamedPool, parameters, body, options)
+}
+
+export interface DeleteNamedPoolParameters {
+  name: string
+}
+
+/** DELETE /api/v1/pools/{name}, answering 204. */
+export function deleteNamedPool(client: runtime.Client, parameters: DeleteNamedPoolParameters, options?: runtime.CallOptions): Promise<void> {
+  return client.call(calls.deleteNamedPool, parameters, undefined, options)
+}
+
+export interface AddNamedPoolAccountParameters {
+  name: string
+  id: string
+}
+
+/** PUT /api/v1/pools/{name}/accounts/{id}, answering 204. */
+export function addNamedPoolAccount(client: runtime.Client, parameters: AddNamedPoolAccountParameters, options?: runtime.CallOptions): Promise<void> {
+  return client.call(calls.addNamedPoolAccount, parameters, undefined, options)
+}
+
+export interface RemoveNamedPoolAccountParameters {
+  name: string
+  id: string
+}
+
+/** DELETE /api/v1/pools/{name}/accounts/{id}, answering 204. */
+export function removeNamedPoolAccount(client: runtime.Client, parameters: RemoveNamedPoolAccountParameters, options?: runtime.CallOptions): Promise<void> {
+  return client.call(calls.removeNamedPoolAccount, parameters, undefined, options)
+}
+
+export interface AddNamedPoolKeyParameters {
+  name: string
+  id: string
+}
+
+/** PUT /api/v1/pools/{name}/keys/{id}, answering 204. */
+export function addNamedPoolKey(client: runtime.Client, parameters: AddNamedPoolKeyParameters, options?: runtime.CallOptions): Promise<void> {
+  return client.call(calls.addNamedPoolKey, parameters, undefined, options)
+}
+
+export interface RemoveNamedPoolKeyParameters {
+  name: string
+  id: string
+}
+
+/** DELETE /api/v1/pools/{name}/keys/{id}, answering 204. */
+export function removeNamedPoolKey(client: runtime.Client, parameters: RemoveNamedPoolKeyParameters, options?: runtime.CallOptions): Promise<void> {
+  return client.call(calls.removeNamedPoolKey, parameters, undefined, options)
+}
+
 export type MintTokenParameters = runtime.NoParameters
 
 /** POST /api/v1/tokens, answering 201. */
@@ -242,6 +316,13 @@ export const calls = {
   refreshUsage: runtime.mutation<RefreshUsageParameters, undefined, void>({ name: 'refreshUsage', method: 'POST', path: '/refresh', pathParameters: [], body: false, content: false }),
   createApiKey: runtime.mutation<CreateApiKeyParameters, types.CreateKeyRequest, types.CreatedKeyItem>({ name: 'createApiKey', method: 'POST', path: '/keys', pathParameters: [], body: true, content: true }),
   revokeApiKey: runtime.mutation<RevokeApiKeyParameters, undefined, void>({ name: 'revokeApiKey', method: 'DELETE', path: '/keys/{id}', pathParameters: ['id'], body: false, content: false }),
+  createNamedPool: runtime.mutation<CreateNamedPoolParameters, types.CreateNamedPoolRequest, types.NamedPoolSettingItem>({ name: 'createNamedPool', method: 'POST', path: '/pools', pathParameters: [], body: true, content: true }),
+  renameNamedPool: runtime.mutation<RenameNamedPoolParameters, types.NamedPoolTitleRequest, types.NamedPoolSettingItem>({ name: 'renameNamedPool', method: 'PUT', path: '/pools/{name}', pathParameters: ['name'], body: true, content: true }),
+  deleteNamedPool: runtime.mutation<DeleteNamedPoolParameters, undefined, void>({ name: 'deleteNamedPool', method: 'DELETE', path: '/pools/{name}', pathParameters: ['name'], body: false, content: false }),
+  addNamedPoolAccount: runtime.mutation<AddNamedPoolAccountParameters, undefined, void>({ name: 'addNamedPoolAccount', method: 'PUT', path: '/pools/{name}/accounts/{id}', pathParameters: ['name', 'id'], body: false, content: false }),
+  removeNamedPoolAccount: runtime.mutation<RemoveNamedPoolAccountParameters, undefined, void>({ name: 'removeNamedPoolAccount', method: 'DELETE', path: '/pools/{name}/accounts/{id}', pathParameters: ['name', 'id'], body: false, content: false }),
+  addNamedPoolKey: runtime.mutation<AddNamedPoolKeyParameters, undefined, void>({ name: 'addNamedPoolKey', method: 'PUT', path: '/pools/{name}/keys/{id}', pathParameters: ['name', 'id'], body: false, content: false }),
+  removeNamedPoolKey: runtime.mutation<RemoveNamedPoolKeyParameters, undefined, void>({ name: 'removeNamedPoolKey', method: 'DELETE', path: '/pools/{name}/keys/{id}', pathParameters: ['name', 'id'], body: false, content: false }),
   mintToken: runtime.mutation<MintTokenParameters, types.MintTokenRequest, types.MintedTokenItem>({ name: 'mintToken', method: 'POST', path: '/tokens', pathParameters: [], body: true, content: true }),
   extendToken: runtime.mutation<ExtendTokenParameters, types.ExtendTokenRequest, types.TokenLeaseItem>({ name: 'extendToken', method: 'POST', path: '/tokens/{id}/extend', pathParameters: ['id'], body: true, content: true }),
   revokeToken: runtime.mutation<RevokeTokenParameters, undefined, void>({ name: 'revokeToken', method: 'DELETE', path: '/tokens/{id}', pathParameters: ['id'], body: false, content: false }),
