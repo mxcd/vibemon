@@ -210,7 +210,12 @@ eventually 60 "a request is answered" answered_now
 report() {
   requests | awk -v what="$1" -v from="$2" -v until="$(now)" '
     $2 >= from {
-      n++; if ($4 != 200) { failed++; status[$4]++ }
+      n++
+      if ($4 != 200) {
+        failed++; status[$4]++
+        line = $0; sub(/^request [0-9]+ [0-9]+ [0-9]+ ?/, "", line)
+        if (failed <= 3) why = why "\ntest/kind:   " (($2 - from) / 1000) " s in: " $4 " " line
+      }
       if ($3 > slowest) slowest = $3
       if ($4 == 200) { done = $2 + $3; if (done - (last ? last : from) > gap) gap = done - (last ? last : from); last = done }
     }
@@ -219,6 +224,7 @@ report() {
       others = ""; for (s in status) others = others " " status[s] "x" s
       printf "test/kind: RESULT %s: %d requests, %d not answered with 200 (%s ), longest without an answer %.1f s, slowest request %.1f s\n",
         what, n, failed, others, gap / 1000, slowest / 1000
+      if (why != "") print substr(why, 2)
     }'
 }
 

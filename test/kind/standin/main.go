@@ -189,7 +189,7 @@ func setUp(server, provider string) error {
 }
 
 // load starts a request each every, whether the earlier ones are answered or not, and writes a line for
-// each as it ends: when it began (ms), how long it took (ms), the status (0: no answer).
+// each as it ends: when it began (ms), how long it took (ms), the status (0: no answer, then why).
 func load(server, key string, every time.Duration) {
 	// A connection to a pod whose node is gone is never answered: give it up as a client behind an ingress
 	// would, or such requests fill the bound below and nothing new is sent.
@@ -209,10 +209,11 @@ func load(server, key string, every time.Duration) {
 			defer open.Add(-1)
 			began := time.Now()
 			status, _, err := send(client, http.MethodPost, server+"/v1/messages", header, body)
+			why := ""
 			if err != nil {
-				status = 0
+				status, why = 0, " "+err.Error()
 			}
-			fmt.Printf("request %d %d %d\n", began.UnixMilli(), time.Since(began).Milliseconds(), status)
+			fmt.Printf("request %d %d %d%s\n", began.UnixMilli(), time.Since(began).Milliseconds(), status, why)
 		}()
 	}
 }
