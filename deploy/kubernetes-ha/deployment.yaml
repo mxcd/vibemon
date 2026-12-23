@@ -1,0 +1,93 @@
+# Two replicas of vibemon serve: one is active, the other stands by and passes what reaches it on to the active one.
+# They share PostgreSQL and hold no volume. VIBEMON_SEAL_KEYS in the Secret vibemon-env turns this on; without it
+# serve works on files, and two such servers on the same logins end them: deploy/kubernetes is that installation.
+#
+# Accounts go in through the dashboard or the API. The command line's account verbs refuse here.
+#
+# Coming from deploy/kubernetes: there is no way back that keeps the logins. Stop the old server, import, then apply
+# this directory (import-job.yaml says how).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vibemon
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # An old pod goes only when a new one is ready. A replica is ready only when it can read the whole stored
+      # state with its own keys, so a wrong image or a missing sealing key stops the rollout.
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vibemon
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: vibemon
+    spec:
+      # vibemon never calls the Kubernetes API: no token in the pods that hold every login.
+      automountServiceAccountToken: false
+      # Above drainSeconds (100) plus what a replica still has to finish: a refresh call of 20 s, and up to 60 s to
+      # write the usage of ended answers. A pod that is killed during a refresh can lose that login.
+      terminationGracePeriodSeconds: 180
+      # One replica per node, or a lost node takes both. With a single node the second pod stays Pending.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          # A drained or lost node does not count, so the replacement can run next to the other replica.
+          nodeTaintsPolicy: Honor
+          # Each revision spreads by itself: after a rollout the new pods are on different nodes.
+          matchLabelKeys: [pod-template-hash]
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: vibemon
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: vibemon
+          # A release that has shared mode.
+          image: ghcr.io/mxcd/vibemon:set-a-release
+          args: [serve]
+          envFrom:
+            - secretRef:
+                name: vibemon-env
+          env:
+            # The peer port, and the address under which the other replica reaches it.
+            - {name: VIBEMON_PEER_LISTEN, value: ":6664"}
+            - name: VIBEMON_POD_IP
+              valueFrom:
+                fieldRef: {fieldPath: status.podIP}
+          ports:
+            - {name: public, containerPort: 6661}
+            - {name: ops, containerPort: 6663}
+            - {name: peer, containerPort: 6664}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          # /healthz never asks the database: an outage of PostgreSQL restarts nothing.
+          startupProbe:
+            httpGet: {path: /healthz, port: ops}
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet: {path: /healthz, port: ops}
+          # Ready is the active replica, and a standby that can read the state and take over.
+          readinessProbe:
+            httpGet: {path: /readyz, port: ops}
+            periodSeconds: 2
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              # Bodies are kept for a resend: maxInflight times the largest body is the bound.
+              memory: 1Gi

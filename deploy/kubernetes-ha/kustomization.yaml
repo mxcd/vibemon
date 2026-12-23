@@ -1,0 +1,16 @@
+# vibemon serve with several replicas on one PostgreSQL.
+# Not listed: the Secret (secret.example.yaml shows its shape; put the real one in place by your own means under the
+# name vibemon-env) and import-job.yaml, which runs once, by hand, before the first apply.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: vibemon
+resources:
+  - deployment.yaml
+  - service.yaml
+  - ingress.yaml
+  - networkpolicy.yaml
+  - pdb.yaml
+labels:
+  - pairs:
+      app.kubernetes.io/name: vibemon
+    includeSelectors: true

@@ -1,0 +1,55 @@
+# Moves the logins and the state of a deploy/kubernetes installation into PostgreSQL, once. The old server's
+# DATABASE_URL has to be this PostgreSQL already. After it there is no way back that keeps the logins.
+#
+#   kubectl -n vibemon scale deploy/vibemon --replicas 0       # the old server must not run
+#   kubectl -n vibemon apply -f <the Secret, with VIBEMON_SEAL_KEYS>
+#   kubectl -n vibemon apply -f import-job.yaml
+#   kubectl -n vibemon wait --for=condition=complete job/vibemon-import --timeout=5m
+#   kubectl -n vibemon logs job/vibemon-import
+#   kubectl apply -k .
+#
+# For a dry run add --check to the args: it reads and seals everything and writes nothing. A run that broke off is
+# repeated: delete the Job and apply it again. Keep the claim vibemon-data until the new installation has run for a
+# while (a GitOps tool that prunes would delete it with the old manifests).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: vibemon-import
+  namespace: vibemon
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      # Not the replicas' label: the Service, the budget and the policy must not select this pod.
+      labels:
+        app.kubernetes.io/name: vibemon-import
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: import
+          # The same release as the Deployment.
+          image: ghcr.io/mxcd/vibemon:set-a-release
+          args: [state, import, --state, /data/state, --codex-homes, /data/codex]
+          envFrom:
+            - secretRef:
+                name: vibemon-env
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            # Writable: the import renames the files it has read.
+            - {name: data, mountPath: /data}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: vibemon-data

@@ -1,0 +1,10 @@
+# A node drain takes one replica at a time: the other one takes over first.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: vibemon
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vibemon

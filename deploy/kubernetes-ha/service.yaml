@@ -1,0 +1,12 @@
+# 6661 for the ingress (the proxy, the dashboard and its API), 6663 for the scrape. Every ready replica is an
+# endpoint. Scrape each pod, not the Service's address: the metrics of the replicas differ (vibemon_active).
+apiVersion: v1
+kind: Service
+metadata:
+  name: vibemon
+spec:
+  selector:
+    app.kubernetes.io/name: vibemon
+  ports:
+    - {name: public, port: 6661, targetPort: public}
+    - {name: ops, port: 6663, targetPort: ops}

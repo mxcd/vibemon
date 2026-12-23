@@ -1,0 +1,45 @@
+# The public port from the ingress controller's namespace, the ops port from monitoring, the peer port between the
+# replicas and nothing else. Adjust the two namespace names to the cluster's. A Traefik on hostNetwork is not matched
+# by a namespace selector: allow its nodes' addresses with an ipBlock instead.
+#
+# The egress rules exist to close the peer port towards everything but the replicas. All other traffic goes out as
+# before (PostgreSQL, the identity provider, the providers, DNS), on whatever port.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vibemon
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: vibemon
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+      ports:
+        - {port: 6661}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - {port: 6663}
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: vibemon
+      ports:
+        - {port: 6664}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: vibemon
+      ports:
+        - {port: 6664}
+    - ports:
+        - {protocol: TCP, port: 1, endPort: 6663}
+        - {protocol: TCP, port: 6665, endPort: 65535}
+        - {protocol: UDP, port: 1, endPort: 65535}
