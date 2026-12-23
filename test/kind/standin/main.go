@@ -44,7 +44,7 @@ func run(args []string) error {
 	issuer := flags.String("issuer", "", "oidc: the URL the issuer calls itself")
 	server := flags.String("server", "", "key, load: vibemon's public URL")
 	key := flags.String("key", "", "load: the API key to send with")
-	every := flags.Duration("every", 500*time.Millisecond, "load: the time between two requests")
+	every := flags.Duration("every", 200*time.Millisecond, "load: the time between two requests")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -191,7 +191,7 @@ func load(server, key string, every time.Duration) {
 	body := []byte(`{"model":"claude-sonnet-4-5","max_tokens":16,"messages":[{"role":"user","content":"hello"}]}`)
 	var open atomic.Int64
 	for range time.Tick(every) {
-		if open.Load() >= 10 {
+		if open.Load() >= 14 {
 			continue // below the bound per user (userInflight 16): held requests must not turn into 429s
 		}
 		open.Add(1)

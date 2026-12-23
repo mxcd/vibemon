@@ -283,6 +283,15 @@ eventually 300 "settled after the drain" settled
 sleep 5
 report "the active node drained" "$from"
 k uncordon "$node"
+# The replacement had one node to go to, and nothing moves a pod back: a rollout spreads the two again.
+k -n vibemon rollout restart deployment/vibemon
+k -n vibemon rollout status deployment/vibemon --timeout=10m
+eventually 300 "settled after spreading again" settled
+spread() { [ "$(replicas | awk '{print $3}' | sort -u | wc -l)" -eq 2 ]; }
+if ! spread; then
+  say "RED: the two replicas share a node after a rollout" >&2
+  exit 1
+fi
 
 read -r pod ip node <<<"$(active)"
 from=$(now)
