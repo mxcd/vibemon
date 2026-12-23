@@ -740,7 +740,9 @@ manual order does not name as not ready, since it is not used, here as elsewhere
 
 Admins manage pools in a browser session only, never with a key: `GET /api/v1/pools/settings`,
 `POST /api/v1/pools` `{name, title}` (a name is 1 to 63 of a-z, 0-9 and `-`), `PUT` and `DELETE
-/api/v1/pools/{name}`, `PUT` and `DELETE /api/v1/pools/{name}/accounts/{id}` and `.../keys/{id}`.
+/api/v1/pools/{id}`, `PUT` and `DELETE /api/v1/pools/{id}/accounts/{accountId}` and
+`.../keys/{keyId}`. The ids are in the answer of `settings`: a pool made again under an old name is
+another pool.
 
 #### Going back to a version without named pools
 
