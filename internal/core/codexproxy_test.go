@@ -253,7 +253,7 @@ func TestCodexProxyLimitBenchesAndRetriesOnTheNextAccount(t *testing.T) {
 	if !ok || !b.Until.Equal(reset.Add(2*time.Minute)) {
 		t.Errorf("bench = %+v, want until the reset plus slack", b)
 	}
-	if !strings.Contains(logs.String(), "200 as b@x.io (a@x.io: The usage limit has been reached, benched until") ||
+	if !strings.Contains(logs.String(), "200 as b@x.io (a@x.io: usage limit, benched until") ||
 		!strings.Contains(logs.String(), "sent again") {
 		t.Errorf("log does not tell the story: %q", logs.String())
 	}

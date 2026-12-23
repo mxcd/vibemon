@@ -163,9 +163,12 @@ func doJSON(req *http.Request, into any) error {
 		return &rateLimitError{RetryAfter: retryAfter(resp)}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("%s: HTTP %d: %s", url, resp.StatusCode, truncate(string(body), 200))
+		return fmt.Errorf("%s: %s", url, statusAndCode(resp.StatusCode, body))
 	}
-	return json.Unmarshal(body, into)
+	if json.Unmarshal(body, into) != nil {
+		return fmt.Errorf("%s: the answer does not parse", url)
+	}
+	return nil
 }
 
 // rateLimitError means "ask again later", never "something is wrong with this account". Keeping it
@@ -290,12 +293,12 @@ func postToken(url string, grant map[string]string, into any) error {
 	case resp.StatusCode == http.StatusBadRequest,
 		resp.StatusCode == http.StatusUnauthorized,
 		resp.StatusCode == http.StatusForbidden:
-		return fmt.Errorf("refresh: %w (HTTP %d: %s)", errNeedsReauth, resp.StatusCode, truncate(string(body), 200))
+		return fmt.Errorf("refresh: %w (%s)", errNeedsReauth, statusAndCode(resp.StatusCode, body))
 	case resp.StatusCode != http.StatusOK:
-		return fmt.Errorf("refresh: HTTP %d: %s", resp.StatusCode, truncate(string(body), 200))
+		return fmt.Errorf("refresh: %s", statusAndCode(resp.StatusCode, body))
 	}
-	if err := json.Unmarshal(body, into); err != nil {
-		return fmt.Errorf("refresh: decode response: %w", err)
+	if json.Unmarshal(body, into) != nil {
+		return errors.New("refresh: the answer does not parse")
 	}
 	return nil
 }

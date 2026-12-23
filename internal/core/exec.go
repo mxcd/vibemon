@@ -401,7 +401,7 @@ func runHeadless(v Vault, p prefs, o execOptions) int {
 		}
 		switch kind {
 		case outLimit:
-			bench(benchFor(detail, time.Now()), detail)
+			bench(benchFor(detail, time.Now()), limitWindow(detail))
 		case outModelCap:
 			if next := nextModel(detail, o.Fallback); next == "" {
 				bench(benchFor(detail, time.Now()), "model cap: "+detail)

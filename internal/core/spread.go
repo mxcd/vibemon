@@ -10,7 +10,6 @@ import (
 	"maps"
 	"net/http"
 	"slices"
-	"strings"
 	"time"
 )
 
@@ -301,7 +300,7 @@ func (s *server) startWindow(ctx context.Context, a *Account) error {
 		defer resp.Body.Close()
 		answer, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		if resp.StatusCode/100 != 2 {
-			return nil, fmt.Errorf("%s %s: upstream answered %d: %s", method, path, resp.StatusCode, truncate(strings.TrimSpace(string(answer)), 200))
+			return nil, fmt.Errorf("%s %s: upstream answered %s", method, path, statusAndCode(resp.StatusCode, answer))
 		}
 		return answer, err
 	}
