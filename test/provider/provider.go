@@ -400,6 +400,12 @@ func (p *Provider) message(w http.ResponseWriter, r *http.Request) {
 		refused(w, http.StatusUnauthorized, "authentication_error")
 		return
 	}
+	think, _ := time.ParseDuration(r.Header.Get("X-Test-Think"))
+	select {
+	case <-time.After(think): // before the headers, as a provider that takes long to answer
+	case <-r.Context().Done():
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	delay, _ := time.ParseDuration(r.Header.Get("X-Test-Delay"))
