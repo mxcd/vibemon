@@ -200,21 +200,28 @@ key=$(k -n traefik logs setup | tail -1)
 case $key in
   "" | *" "*) say "no API key: $(k -n traefik logs setup)" >&2; exit 1 ;;
 esac
-in_traefik load load -server "$public" -key "$key"
+start_load() { in_traefik load load -server "$public" -key "$key"; }
+load_address() { k -n traefik get pod load -o jsonpath='{.status.podIP}'; }
+start_load
 
 requests() { k -n traefik logs load | grep '^request '; }
 answered_now() { requests | tail -1 | awk '{exit !($4 == 200)}'; }
 eventually 60 "a request is answered" answered_now
 
-# report <what> <from in ms>: of the requests begun since then.
+# report <what> <from in ms> [planned]: of the requests begun since then. With "planned" it fails unless
+# there were requests and every one was answered with 200.
 report() {
-  requests | awk -v what="$1" -v from="$2" -v until="$(now)" '
+  requests | awk -v what="$1" -v from="$2" -v planned="${3:-}" -v until="$(now)" '
     $2 >= from {
       n++
       if ($4 != 200) {
         failed++; status[$4]++
         if ($2 - from > latest) latest = $2 - from
         line = $0; sub(/^request [0-9]+ [0-9]+ [0-9]+ ?/, "", line)
+        if ($4 == 503) {
+          text = match($0, /"message":"[^"]*"/) ? substr($0, RSTART + 11, RLENGTH - 12) : "no message"
+          unavailable++; texts[text]++
+        }
         if (failed <= 3) why = why "\ntest/kind:   " (($2 - from) / 1000) " s in: " $4 " " line
       }
       if ($3 > slowest) slowest = $3
@@ -223,11 +230,22 @@ report() {
     END {
       if (!last) gap = until - from
       others = ""; for (s in status) others = others " " status[s] "x" s
-      printf "test/kind: RESULT %s: %d requests, %d not answered with 200 (%s ), longest without an answer %.1f s, slowest request %.1f s\n",
-        what, n, failed, others, gap / 1000, slowest / 1000
+      said = ""; for (t in texts) said = said " " texts[t] "x \"" t "\""
+      printf "test/kind: RESULT %s: %d requests, %d not answered with 200 (%s ), %d of them 503 (%s ), longest without an answer %.1f s, slowest request %.1f s\n",
+        what, n, failed, others, unavailable, said, gap / 1000, slowest / 1000
       if (failed) printf "test/kind:   the last of these began %.1f s in\n", latest / 1000
       if (why != "") print substr(why, 2)
+      if (planned && (failed || !n)) exit 1
     }'
+}
+
+# A planned stop loses nothing. The run goes on after a failure, so that one run shows them all.
+red=0
+planned() {
+  if ! report "$1" "$2" planned; then
+    say "RED: $1: not every request was answered with 200" >&2
+    red=1
+  fi
 }
 
 # --- the import ---------------------------------------------------------------------------------------
@@ -297,7 +315,7 @@ k -n vibemon delete pod "$pod" --wait=false
 eventually 300 "another replica is active" other_active "$pod"
 eventually 300 "settled after the deletion" settled
 sleep 5
-report "the active pod deleted" "$from"
+planned "the active pod deleted" "$from"
 
 read -r pod ip node <<<"$(active)"
 from=$(now)
@@ -305,12 +323,15 @@ k drain "$node" --ignore-daemonsets --delete-emptydir-data --timeout=10m
 eventually 300 "another replica is active" other_active "$pod"
 eventually 300 "settled after the drain" settled
 sleep 5
-report "the active node drained" "$from"
+planned "the active node drained" "$from"
 k uncordon "$node"
 # The replacement had one node to go to, and nothing moves a pod back: a rollout spreads the two again.
+from=$(now)
 k -n vibemon rollout restart deployment/vibemon
 k -n vibemon rollout status deployment/vibemon --timeout=10m
 eventually 300 "settled after spreading again" settled
+sleep 5
+planned "a rollout that spreads the replicas again" "$from"
 spread() { [ "$(replicas | awk '{print $3}' | sort -u | wc -l)" -eq 2 ]; }
 if ! spread; then
   say "RED: the two replicas share a node after a rollout" >&2
@@ -328,19 +349,18 @@ docker start "$node" >/dev/null
 k wait --for=condition=Ready "node/$node" --timeout=5m
 eventually 600 "settled after the node came back" settled
 
-# A SYN to a node that is off is never answered, and the client node's conntrack keeps its entry for 120 s.
-# A new connection that draws the same source port matches it and goes to the old pod's address, which the
-# next rollout leaves without a pod. That is the lost node, not the rollout: wait until those entries are
-# gone, with the load stopped, as a reused port would give its entry another 120 s.
-no_unanswered_syns() {
-  local entries
-  entries=$(docker exec "$name-control-plane" conntrack -L -p tcp --orig-port-dst 6661 --state SYN_SENT 2>/dev/null) &&
-    [ -z "$entries" ]
-}
-docker exec "$name-control-plane" pkill -STOP -f '^/standin load'
-eventually 150 "the entries of unanswered connections are gone" no_unanswered_syns
-docker exec "$name-control-plane" pkill -CONT -f '^/standin load'
-eventually 60 "a request is answered again" answered_now
+# A SYN to a node that is off is never answered, and the client's node keeps its conntrack entry for 120 s.
+# A new connection from the same source port matches it and goes to the old pod's address, which the next
+# rollout leaves without a pod. That loss belongs to the lost node, not to a rollout: a new load pod has
+# another address, which no old entry can match.
+old_address=$(load_address)
+k -n traefik delete pod load
+start_load
+eventually 120 "the new load pod is answered" answered_now
+if [ "$(load_address)" = "$old_address" ]; then
+  say "RED: the new load pod has the address of the old one" >&2
+  exit 1
+fi
 
 # Several in a row: one request that goes astray at a rollout is rare.
 from=$(now)
@@ -350,7 +370,7 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
   eventually 300 "settled after the rollout" settled
 done
 sleep 5
-report "ten rollouts under load" "$from"
+planned "ten rollouts under load" "$from"
 
 read -r pod ip node <<<"$(active)"
 before=$(replicas | cut -d' ' -f1 | sort)
@@ -367,15 +387,18 @@ if [ "$still" != "$pod" ] || ! two_ready || [ "$(comm -12 <(echo "$before") <(re
   k -n vibemon get pods -o wide >&2
   exit 1
 fi
-report "a rollout with a missing sealing key, which stays stuck" "$from"
+planned "a rollout with a missing sealing key, which stays stuck" "$from"
 # Why the new replica is not ready, in its own words.
 for new in $(comm -13 <(echo "$before") <(replicas | cut -d' ' -f1 | sort)); do
   k -n vibemon logs "$new" --tail=3 | cut -c1-300
 done
+from=$(now)
 secret "one:$seal_key"
 k -n vibemon rollout undo deployment/vibemon
 k -n vibemon rollout status deployment/vibemon --timeout=10m
 eventually 300 "settled after the way back" settled
+sleep 5
+planned "the way back from the stuck rollout" "$from"
 
 # The provider counts every use of a login: a second call with one signs a person out.
 # Without a refresh in the run there was nothing to count, so the number of token calls is said beside them.
@@ -388,3 +411,4 @@ case $faults in
   *) exit 1 ;;
 esac
 say "all scenarios ran"
+[ "$red" -eq 0 ]

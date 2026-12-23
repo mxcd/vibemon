@@ -218,7 +218,7 @@ func dialNotingPort(ctx context.Context, network, address string) (net.Conn, err
 
 // load starts a request each every, whether the earlier ones are answered or not, and writes a line for
 // each as it ends: when it began (ms), how long it took (ms), the status (0: no answer), its source port,
-// and, unless the status is 200, why: the error or the body of the answer.
+// and, unless the status is 200, why: the error or the first 200 characters of the answer.
 func load(server, key string, every time.Duration) {
 	// A connection to a pod whose node is gone is never answered: give it up as a client behind an ingress
 	// would, or such requests fill the bound below and nothing new is sent.
@@ -245,7 +245,7 @@ func load(server, key string, every time.Duration) {
 			case err != nil:
 				status, why = 0, " "+err.Error()
 			case status != http.StatusOK:
-				why = " " + strings.Join(strings.Fields(string(answer)), " ")
+				why = fmt.Sprintf(" %.200s", strings.Join(strings.Fields(string(answer)), " "))
 			}
 			fmt.Printf("request %d %d %d port=%d%s\n",
 				began.UnixMilli(), time.Since(began).Milliseconds(), status, port.Load(), why)
