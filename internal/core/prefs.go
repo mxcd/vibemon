@@ -180,10 +180,7 @@ func savePrefs(p prefs) error {
 // (the CLI, the settings window, a tray toggle) cannot lose each other's changes. When change fails
 // nothing is written. Every writer goes through here and sets only what it owns.
 func updatePrefs(change func(*prefs) error) error {
-	if err := os.MkdirAll(stateDir(), 0o700); err != nil {
-		return err
-	}
-	release, err := exclusiveLock(filepath.Join(stateDir(), "prefs.lock"))
+	release, err := documentLock("prefs.lock", true)
 	if err != nil {
 		return err
 	}

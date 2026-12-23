@@ -237,7 +237,7 @@ func refreshFile(path string, send func([]byte) ([]byte, string, error)) error {
 // lockLogin takes the lock a refresh of a Codex home takes. Only the files need one: a store that
 // refreshes by itself keeps its own.
 func lockLogin(home string) (release func(), err error) {
-	if _, ok := store.(*fileStore); !ok {
+	if !inFiles() {
 		return func() {}, nil
 	}
 	return lockFile(filepath.Join(home, codexRefreshLock))

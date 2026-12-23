@@ -358,11 +358,16 @@ func (r *codexUsageResponse) normalize(now time.Time) Usage {
 // access token: the poll runs every tick for every account, and each refresh is a rotation that a
 // codex running in that home could race. Only the Codex proxy refreshes, and only when it must.
 func fetchCodexUsage(home string) (codexUsageResponse, error) {
-	var r codexUsageResponse
 	auth, err := readCodexAuth(home)
 	if err != nil {
-		return r, err
+		return codexUsageResponse{}, err
 	}
+	return codexUsageOf(auth)
+}
+
+// codexUsageOf asks the usage endpoint with a login, which need not be stored anywhere.
+func codexUsageOf(auth codexAuth) (codexUsageResponse, error) {
+	var r codexUsageResponse
 	req, err := http.NewRequest(http.MethodGet, codexUsageURL, nil)
 	if err != nil {
 		return r, err
@@ -487,10 +492,10 @@ func registerCodex(v Vault, home string) (*Account, Usage, error) {
 }
 
 // adoptCodexAuth files the ChatGPT login of an auth.json read from stdin (vibemon codex add
-// --auth-stdin), made in a throwaway CODEX_HOME for a server. It is written into a temporary home and
-// the usage endpoint names it; asked, when given, must be that name. A new account's home is the
-// temporary one renamed into place. An account that has a home gets its auth.json replaced under
-// the home's lock, which is released before lockVault: the poll takes the two the other way round.
+// --auth-stdin), made in a throwaway CODEX_HOME for a server. The usage endpoint names it; asked,
+// when given, must be that name. The login is written to the account's home under the home's lock,
+// which is released before lockVault: the poll takes the two the other way round. With a store that is
+// not files the home is only the account's name for its login: no directory is made.
 // Filing lifts the "login rejected" bench the old login earned.
 func adoptCodexAuth(raw []byte, asked string) (home string, err error) {
 	return adoptCodexAuthAs(raw, asked, nil, nil)
@@ -511,21 +516,11 @@ func adoptCodexAuthAs(raw []byte, asked string, check Admit, replaced func(home 
 			return "", err
 		}
 	}
-	if _, err := parseCodexAuth(".", raw); err != nil {
+	auth, err := parseCodexAuth(".", raw)
+	if err != nil {
 		return "", fmt.Errorf("stdin: %w", err)
 	}
-	if err := os.MkdirAll(codexHomesDir(), 0o700); err != nil {
-		return "", err
-	}
-	tmp, err := os.MkdirTemp(codexHomesDir(), ".adopt-")
-	if err != nil {
-		return "", err
-	}
-	defer os.RemoveAll(tmp)
-	if err := os.WriteFile(filepath.Join(tmp, "auth.json"), raw, 0o600); err != nil {
-		return "", err
-	}
-	r, err := fetchCodexUsage(tmp)
+	r, err := codexUsageOf(auth)
 	if err != nil {
 		return "", fmt.Errorf("identify the login: %w", err)
 	}
@@ -555,52 +550,49 @@ func adoptCodexAuthAs(raw []byte, asked string, check Admit, replaced func(home 
 		vaultHolds = v[codexKey(r.Email)] != nil
 	}
 	home = codexHome(r.Email)
-	var overwritten []byte // the login this adopt wrote over, put back when it fails afterwards
-	if _, err := os.Stat(home); err == nil {
-		if isOwnCodexHome(home) {
-			return "", fmt.Errorf("%s is the interactive login (~/.codex) and is never written by vibemon", home)
-		}
-		release, err := lockLogin(home)
-		if err != nil {
+	if isOwnCodexHome(home) {
+		return "", fmt.Errorf("%s is the interactive login (~/.codex) and is never written by vibemon", home)
+	}
+	created := false
+	if inFiles() {
+		_, statErr := os.Stat(home)
+		created = statErr != nil
+		if err := os.MkdirAll(home, 0o700); err != nil {
 			return "", err
 		}
-		// Compared and written under one hold of the lock a refresh takes: a copy of a login the home
-		// holds in a later state (a payload posted again after the proxy refreshed) would put a spent
-		// refresh token back (review round 4, finding 3). A home whose account the vault no longer
-		// holds is no login of anybody's and is replaced.
-		held, err := readCodexLogin(home)
-		if err != nil {
-			held = nil
-		}
-		if vaultHolds && held != nil && refreshedLater(held, raw) {
+	}
+	release, err := lockLogin(home)
+	if err != nil {
+		return "", err
+	}
+	// Compared and written under one hold of the lock a refresh takes: a copy of a login the home
+	// holds in a later state (a payload posted again after the proxy refreshed) would put a spent
+	// refresh token back (review round 4, finding 3). A home whose account the vault no longer
+	// holds is no login of anybody's and is replaced.
+	overwritten, err := readCodexLogin(home) // the login this adopt writes over, put back when it fails afterwards
+	if err != nil {
+		// A file that does not read is replaced; a database that does not answer says nothing about
+		// what it holds, so nothing is written over it.
+		if !errors.Is(err, fs.ErrNotExist) && !inFiles() {
 			release()
-			return "", fmt.Errorf("%w: the vault holds a newer login of %s; nothing was filed", errSuperseded, r.Email)
+			return "", err
 		}
-		if replaced != nil {
-			replaced(home, held)
-		}
-		err = writeCodexLogin(home, raw)
+		overwritten = nil
+	}
+	if vaultHolds && overwritten != nil && refreshedLater(overwritten, raw) {
 		release()
-		if err != nil {
-			return "", err
-		}
-		overwritten = held
-	} else {
-		dest, err := placeCodexHome(tmp, true, r.Email, asked)
-		if err != nil {
-			return "", err
-		}
-		if err := os.Rename(tmp, dest); err != nil {
-			return "", err
-		}
-		// The rename placed the file; a store that does not keep it there takes it from here.
-		if err := writeCodexLogin(dest, raw); err != nil {
-			return "", err
-		}
-		linkConfig(dest)
-		if replaced != nil {
-			replaced(dest, nil)
-		}
+		return "", fmt.Errorf("%w: the vault holds a newer login of %s; nothing was filed", errSuperseded, r.Email)
+	}
+	if replaced != nil {
+		replaced(home, overwritten)
+	}
+	err = writeCodexLogin(home, raw)
+	release()
+	if err != nil {
+		return "", err
+	}
+	if created {
+		linkConfig(home)
 	}
 	if overwritten != nil {
 		written := home // a failed return empties the named home before this runs
