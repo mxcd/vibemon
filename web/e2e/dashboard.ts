@@ -234,6 +234,12 @@ try {
     await asAdmin('DELETE', `/pools/${second.id}`)
     await twice.waitFor({ state: 'hidden' })
   }
+  const held = await asAdmin('POST', '/pools', { name: 'held', title: 'Held' })
+  check((await asAdmin('POST', '/keys', { name: 'held-runner', scopes: ['inference'], expiresAt: null, pools: ['held'] })).status === 201, 'a key is made for a pool that will go')
+  await page.locator('[data-pool-card="held"] [data-action="removePoolKey"]').click()
+  await page.getByRole('dialog').waitFor()
+  check((await asAdmin('DELETE', `/pools/${held.id}`)).status === 204, 'removePoolKey: the pool is deleted while the dialog is open')
+  check(await gone(page.getByRole('dialog')) && await seen(page.getByText('The pool held was deleted meanwhile.')), 'removePoolKey: the dialog closes and says why')
   await card.locator('[data-action="deletePool"]').click()
   await page.click('[data-action="confirmDeletePool"]')
   check(await gone(card), 'a deleted pool is gone')
