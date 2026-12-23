@@ -65,7 +65,7 @@ type Options struct {
 
 	// Every time below has the plan's value when 0.
 	Try     time.Duration // between two tries to become active: 1 s
-	Linger  time.Duration // the public listener stays this long after a handover: 5 s
+	Linger  time.Duration // the public listener stays this long once the replica ends: 5 s
 	Gone    time.Duration // nobody active this long after stepping down ends the drain: 5 s
 	Results time.Duration // wait for usage that is not written: 60 s
 	Reseal  time.Duration // between two reseals: 1 min
@@ -147,12 +147,9 @@ func (r *Replica) Run(ctx, cut context.Context) error {
 	won, err := r.turn(ctx, failed)
 	r.ended.Store(true)
 
-	linger := time.Duration(0)
-	if won {
-		linger = r.options.Linger // a standby that ends has nothing to pass on for
-	}
+	// A standby lingers too: requests reach it until the service has taken it out of its endpoints.
 	draining, stopDraining := r.cutWhenNobodyTakesOver(cut, won && ctx.Err() == nil)
-	engine.Drain(draining, linger) // it waits for the requests of both ports
+	engine.Drain(draining, r.options.Linger) // it waits for the requests of both ports
 	stopDraining()
 	_ = passedHere.Close()
 	r.settle()

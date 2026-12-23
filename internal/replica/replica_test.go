@@ -523,3 +523,25 @@ func TestAFailedProofTakesReadinessBack(t *testing.T) {
 	broken.Store(true)
 	w.wait("b is not ready", func() bool { return !ready(b) })
 }
+
+// The service still sends a standby requests for a while after it was told to stop.
+func TestAStandbyThatEndsStillPassesOn(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	a := w.start("a", nil)
+	w.wait("a answers", func() bool { return a.answer() == "a" })
+	b := w.start("b", func(o *replica.Options, _ *engine) { o.Linger = 2 * time.Second })
+	w.wait("b is ready", func() bool { return ready(b) })
+	b.stop()
+	w.wait("b drains", func() bool { return slices.Contains(b.engine.done(), "drain") })
+	if got := b.answer(); got != "a" {
+		t.Errorf("during the linger the request was answered by %q", got)
+	}
+	if ready(b) {
+		t.Error("a replica that ends is ready")
+	}
+	w.ended(b)
+	if got := b.answer(); got != "" {
+		t.Errorf("after the linger the request was answered by %q", got)
+	}
+}
