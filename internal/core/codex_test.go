@@ -200,43 +200,18 @@ func TestCodexEmailOK(t *testing.T) {
 func TestPlaceCodexHome(t *testing.T) {
 	homes := t.TempDir()
 	t.Setenv("VIBEMON_CODEX_HOMES", homes)
-	taken := filepath.Join(homes, "taken@x.io")
-	if err := os.MkdirAll(taken, 0o700); err != nil {
+	// A new login's home is named after it, and never an existing one.
+	if got, err := placeCodexHome("fresh@x.io"); err != nil || got != filepath.Join(homes, "fresh@x.io") {
+		t.Errorf("a new login: %q %v", got, err)
+	}
+	if err := os.MkdirAll(filepath.Join(homes, "taken@x.io"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	named := filepath.Join(homes, "asked@x.io")
-	if err := os.MkdirAll(named, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	tmp := filepath.Join(homes, ".login-1")
-	if err := os.MkdirAll(tmp, 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	// The account is who it said it was: stay put.
-	if got, err := placeCodexHome(named, false, "asked@x.io", "asked@x.io"); err != nil || got != named {
-		t.Errorf("a matching home must be kept: %q %v", got, err)
-	}
-	// The browser signed in as somebody else: the named home is not handed over.
-	got, err := placeCodexHome(named, false, "other@x.io", "asked@x.io")
-	if err == nil || got != "" {
-		t.Errorf("a home the user named must never be renamed: %q %v", got, err)
-	}
-	if !strings.Contains(err.Error(), "other@x.io") || !strings.Contains(err.Error(), "asked@x.io") {
-		t.Errorf("the error must name both accounts: %v", err)
-	}
-	if _, statErr := os.Stat(named); statErr != nil {
-		t.Error("the named home must still be there")
-	}
-	// A temporary login home is moved into place, but never over an existing home.
-	if got, err := placeCodexHome(tmp, true, "fresh@x.io", ""); err != nil || got != filepath.Join(homes, "fresh@x.io") {
-		t.Errorf("a temporary home must move into place: %q %v", got, err)
-	}
-	if got, err := placeCodexHome(tmp, true, "taken@x.io", ""); err == nil || got != "" {
+	if got, err := placeCodexHome("taken@x.io"); err == nil || got != "" {
 		t.Errorf("an existing home must not be overwritten: %q %v", got, err)
 	}
 	// An address that is not one cannot become a directory name.
-	if _, err := placeCodexHome(tmp, true, "../../.codex", ""); err == nil {
+	if _, err := placeCodexHome("../../.codex"); err == nil {
 		t.Error("a traversing address must be refused")
 	}
 }

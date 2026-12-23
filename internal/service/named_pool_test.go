@@ -19,7 +19,8 @@ func TestOpenRefusesARevokedOrExpiredKey(t *testing.T) {
 	testdatabase.ForEachDialect(t, func(t *testing.T, db *database.Database) {
 		f := newFixture(t, db)
 		ada, identity := f.login(t, "ada-sub", "ada@example.com", true)
-		if _, err := f.named.Create(ada, "fast", "Fast"); err != nil {
+		fast, err := f.named.Create(ada, "fast", "Fast")
+		if err != nil {
 			t.Fatal(err)
 		}
 		expires := f.clock.Add(time.Hour)
@@ -34,7 +35,7 @@ func TestOpenRefusesARevokedOrExpiredKey(t *testing.T) {
 			}},
 			"expired": {&expires, func(string) { *f.clock = expires.Add(time.Second) }},
 		} {
-			key, err := f.keys.Create(ada, CreateAPIKeyInput{Name: what, Scopes: []model.Scope{model.ScopeInference}, ExpiresAt: end.expires, Pools: []string{"fast"}})
+			key, err := f.keys.Create(ada, CreateAPIKeyInput{Name: what, Scopes: []model.Scope{model.ScopeInference}, ExpiresAt: end.expires, Pools: []string{fast.Pool.ID}})
 			if err != nil {
 				t.Fatal(err)
 			}

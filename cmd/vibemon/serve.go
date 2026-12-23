@@ -457,8 +457,8 @@ func keyAdmission(services *serviceSet) *core.KeyAdmission {
 			}
 			return accounts, err
 		},
-		LeasePoolAccounts: func(ctx context.Context, poolID, userID string) (map[string]bool, error) {
-			accounts, err := services.namedPools.AccountsForLease(ctx, poolID, userID)
+		LeasePoolAccounts: func(ctx context.Context, poolID, leaseID string) (map[string]bool, error) {
+			accounts, err := services.namedPools.AccountsForLease(ctx, poolID, leaseID)
 			if errors.Is(err, service.ErrLeasePool) {
 				return nil, core.ErrLeasePool
 			}

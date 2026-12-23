@@ -117,7 +117,8 @@ ChatGPT logins are a second account kind and share none of the Claude machinery.
 
 - **One `CODEX_HOME` per login**, at `~/.vibemon/codex/<email>` (`VIBEMON_CODEX_HOMES` overrides the
   parent). The directory is the whole identity; `vibemon codex add <email>` adopts one that is
-  already logged in and only runs `codex login` when there is none.
+  already logged in and only runs `codex login` when there is none. That login runs in a temporary
+  home and reaches the account's home through `adoptCodexAuth`, which compares the name first.
 - **Only the Codex proxy writes `auth.json`, and only like this** (`refreshCodexAuth`). A pooled
   home codex is not running in is never refreshed otherwise, so the proxy refreshes the homes it
   sends with:
@@ -256,7 +257,7 @@ token's opaque label and never calls one. Its rules on top of the six above:
   proxy compares it again wherever it takes something by name (the ranking is cached): under the lock
   before a refresh, after the credential is read and before it is sent, before a bench or a standing is
   written (`mustBeFiled`). Keys, pools and members are read from the database on every request, never
-  cached, a pool's accounts and the authorization on it in one statement.
+  cached, a pool's accounts and whether the key or lease may still use them in one statement.
   An exhausted pool answers 503, never the provider's 429 or 401, on which a harness drops its key; a
   database that is away is 503 too, only a refused key is 401. A deleted pool leaves its id on its
   lease tokens (no foreign key), so that they are refused and never read as "no pool".

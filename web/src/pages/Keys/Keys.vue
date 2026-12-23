@@ -32,7 +32,7 @@ const pools = computed<ApiKeyPools | undefined>(() => settings && {
   label: t('app.keys.pools'),
   hint: t('app.keys.poolsHint'),
   gone: (names) => t('app.keys.poolsGone', { names: names.join(', ') }),
-  options: (settings.data.value?.pools ?? []).map((pool) => ({ value: pool.name, label: `${pool.title} (${pool.name})` })),
+  options: (settings.data.value?.pools ?? []).map((pool) => ({ value: pool.id, label: `${pool.title} (${pool.name})` })),
   scopes: ['inference', 'lease'],
 })
 const revokeHint = (key: ApiKeyRow) => (key.pooled ? t('app.keys.revokePooled') : undefined)

@@ -322,3 +322,21 @@ test).
 Fix: a `HeldUntil` on `panelAccount` from `fleetState.windowHeld` in the server's poll, passed
 through `Serve.Accounts` to the API, and a line under the account's weekly bar ("window starts
 Sa 12.12. 18:59, held until then").
+
+## A bench or a standing can land on an account filed anew
+
+From review round 2 of the named pools (23.12.2026), finding B2.
+
+Benches (`fleet.json` and `benchedHere`) and the standing read from an answer's headers are kept by
+the account's vault key, its name. `bench` and `standingFromHeaders` check that the vault still holds
+the filing that was picked, but an account removed and filed again between that check and the write
+gets the old one's bench or standing. Without any race the same happens when an account is removed
+just after it was benched for a usage limit and filed again before the bench ends.
+
+Why it waited: no account outside a pool is reached; the new account sits out at most until the bench
+ends. Holding `vault.lock` across the check and the write would make the answer to a client wait for
+the poll, which holds that lock during its network calls. A vault that cannot be read must not stop a
+bench either, else a refused account is asked again and again.
+
+Fix: keep benches and standings by the filing id (`Account.ID`) instead of the vault key, and drop
+those of an id the vault no longer holds.

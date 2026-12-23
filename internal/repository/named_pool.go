@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"time"
 
 	"github.com/mxcd/vibemon/internal/database"
 	"github.com/mxcd/vibemon/internal/model"
@@ -116,16 +117,19 @@ func (r *NamedPoolRepository) ForgetAccount(ctx context.Context, accountID strin
 	return err
 }
 
-// AccountsForKey returns the filing ids of the pool's accounts if the key, not revoked, is authorized
-// on it: an empty, never a nil map for a pool without any, model.ErrNotFound if it is not authorized.
-func (r *NamedPoolRepository) AccountsForKey(ctx context.Context, poolID, apiKeyID string) (map[string]bool, error) {
-	rows, err := r.queries(ctx).ListPoolAccountsForKey(ctx, sqlc.ListPoolAccountsForKeyParams{PoolID: poolID, ApiKeyID: apiKeyID})
+// AccountsForKey returns the filing ids of the pool's accounts if the key may use the pool now (not
+// revoked, not expired at now, its user active, authorized on it): an empty, never a nil map for a
+// pool without any, model.ErrNotFound if it may not.
+func (r *NamedPoolRepository) AccountsForKey(ctx context.Context, poolID, apiKeyID string, now time.Time) (map[string]bool, error) {
+	rows, err := r.queries(ctx).ListPoolAccountsForKey(ctx, sqlc.ListPoolAccountsForKeyParams{PoolID: poolID, ApiKeyID: apiKeyID,
+		Now: nullTime(&now)})
 	return accountsOfAuthorized(rows, err)
 }
 
-// AccountsForLease is AccountsForKey for a lease of the user, authorized as OpenToUser says.
-func (r *NamedPoolRepository) AccountsForLease(ctx context.Context, poolID, userID string) (map[string]bool, error) {
-	rows, err := r.queries(ctx).ListPoolAccountsForLease(ctx, sqlc.ListPoolAccountsForLeaseParams{PoolID: poolID, UserID: userID})
+// AccountsForLease is AccountsForKey for the lease token with the id: not revoked, in this pool, its
+// user active and the pool open to them as OpenToUser says. Whether the lease has lapsed is not asked.
+func (r *NamedPoolRepository) AccountsForLease(ctx context.Context, poolID, leaseID string) (map[string]bool, error) {
+	rows, err := r.queries(ctx).ListPoolAccountsForLease(ctx, sqlc.ListPoolAccountsForLeaseParams{PoolID: poolID, LeaseID: leaseID})
 	return accountsOfAuthorized(rows, err)
 }
 

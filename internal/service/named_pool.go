@@ -102,18 +102,19 @@ func (s *NamedPoolService) OfLease(ctx context.Context, poolID, userID string) (
 }
 
 // AccountsForKey is the filing ids of the pool's accounts, an empty, never a nil map for none:
-// ErrPoolClosed if the key is not authorized on the pool now.
+// ErrPoolClosed if the key may not use the pool now.
 func (s *NamedPoolService) AccountsForKey(ctx context.Context, poolID, keyID string) (map[string]bool, error) {
-	accounts, err := s.pools.AccountsForKey(ctx, poolID, keyID)
+	accounts, err := s.pools.AccountsForKey(ctx, poolID, keyID, s.now())
 	if errors.Is(err, model.ErrNotFound) {
 		return nil, ErrPoolClosed
 	}
 	return accounts, err
 }
 
-// AccountsForLease is AccountsForKey for a lease of the user: ErrLeasePool if it is closed to them.
-func (s *NamedPoolService) AccountsForLease(ctx context.Context, poolID, userID string) (map[string]bool, error) {
-	accounts, err := s.pools.AccountsForLease(ctx, poolID, userID)
+// AccountsForLease is AccountsForKey for the lease token with the id: ErrLeasePool if it may not use
+// the pool now.
+func (s *NamedPoolService) AccountsForLease(ctx context.Context, poolID, leaseID string) (map[string]bool, error) {
+	accounts, err := s.pools.AccountsForLease(ctx, poolID, leaseID)
 	if errors.Is(err, model.ErrNotFound) {
 		return nil, ErrLeasePool
 	}
@@ -359,15 +360,8 @@ func (s *NamedPoolService) admin(ctx context.Context) (userID string, err error)
 	if !who.Admin || who.KeyID != "" {
 		return "", model.ErrForbidden
 	}
-	user, err := s.users.Get(ctx, who.UserID)
-	if errors.Is(err, model.ErrNotFound) {
-		return "", model.ErrForbidden
-	}
-	if err != nil {
+	if err := activeAdmin(ctx, s.users, who.UserID); err != nil {
 		return "", err
-	}
-	if !user.Active || user.Role != model.RoleAdmin {
-		return "", model.ErrForbidden
 	}
 	return who.UserID, nil
 }

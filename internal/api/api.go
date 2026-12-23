@@ -320,8 +320,8 @@ type CreateKeyRequest struct {
 	Name      string     `json:"name" validate:"required,max=100"`
 	Scopes    []string   `json:"scopes" validate:"required,min=1,dive,oneof=read write inference lease"`
 	ExpiresAt *time.Time `json:"expiresAt"`
-	// Pools makes a pooled key of these named pools: admins only, and not with the scopes read or
-	// write. A key made without never gets one.
+	// Pools makes a pooled key of the named pools with these ids (GET /pools/settings): admins only, and
+	// not with the scopes read or write. A key made without never gets one.
 	Pools []string `json:"pools,omitempty" validate:"max=200"`
 }
 

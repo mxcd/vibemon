@@ -522,6 +522,28 @@ func TestPoolWithdrawnBeforeItsAccountsAreRead(t *testing.T) {
 	}
 }
 
+// A lease revoked after its second resolution and before its pool's accounts are read sends nothing,
+// also with an account put into the pool meanwhile.
+func TestLeaseRevokedBeforeItsAccountsAreRead(t *testing.T) {
+	s, stub := proxyServe(t, claudeLogins("a@x.io"), prefs{}, nil)
+	p := admitPools(s, nil)
+	p.hold(t, "fast", "u-a@x.io")
+	fast, revoked, resolved := pool("fast"), false, 0
+	s.keys.ResolveLease = func(context.Context, string) (LeaseGrant, error) {
+		resolved++
+		return LeaseGrant{UserID: "user-lease", TokenID: "one", Until: time.Now().Add(time.Hour), Pool: &fast}, nil
+	}
+	s.keys.LeasePoolAccounts = func(_ context.Context, id, lease string) (map[string]bool, error) {
+		// Only the lease's own id finds its revocation; asked for its user, the pool would still be open.
+		return p.accounts(id, func() bool { return lease != "one" || !revoked }, ErrLeasePool)
+	}
+	p.before = func() { revoked = true }
+	w := call(s, "POST", "/v1/messages", "vmt_one", nil)
+	if w.Code != http.StatusUnauthorized || !revoked || resolved != 2 || len(stub.requests()) != 0 {
+		t.Fatalf("%d %s after %d resolutions, sent %v", w.Code, w.Body, resolved, sent(stub))
+	}
+}
+
 // A ':' in the address of a token-only entry would make it the entry of a ChatGPT login, and a login
 // never takes over an entry of another kind: either way the filing, with its named pools, would pass to
 // another account.

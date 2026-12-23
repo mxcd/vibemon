@@ -321,10 +321,13 @@ func cmdRemove(args []string) error {
 	return nil
 }
 
-// cmdCodexAdd tracks a ChatGPT account. With an email it adopts an existing home when that home is
-// already logged in (both of MaPa's were set up by hand), and only falls back to a browser login
-// when there is none. Bare, it logs a new account in and names the home after the email the usage
-// endpoint reports, because typing the email is how the wrong one gets registered.
+// cmdCodexAdd tracks a ChatGPT account. With an email it registers the account's home when that one
+// is logged in (both of MaPa's were set up by hand), and only falls back to a browser login when it is
+// not. Bare, it logs a new account in and names the home after the email the usage endpoint reports,
+// because typing the email is how the wrong one gets registered.
+//
+// A browser login always happens in a temporary home: the browser may be signed in as somebody else,
+// and that login must never reach the home, and with it the filing, of the account that was named.
 const codexAddUsage = "usage: vibemon codex add [--auth-stdin] [<email>]"
 
 func cmdCodexAdd(args []string) error {
@@ -359,54 +362,74 @@ func cmdCodexAdd(args []string) error {
 			return err
 		}
 	}
-	// Where the login is prepared: the account's own home when an email was given, a temporary
-	// directory otherwise, because the name only exists once the endpoint has answered. Nothing
-	// here holds the vault lock: `codex login` waits for a browser, and the menu bar app takes that
-	// same lock on every tick.
-	home, temporary := codexHome(email), false
 	if email == "" {
-		home, temporary = filepath.Join(codexHomesDir(), fmt.Sprintf(".login-%d", os.Getpid())), true
+		return withCodexLogin(registerLoggedIn)
+	}
+	home := codexHome(email)
+	switch _, err := fetchCodexUsage(home); {
+	case err == nil:
+		return registerCodexHome(home)
+	case !errors.Is(err, errNeedsReauth):
+		return err // a throttle or a server fault: try again later, do not log in over it
+	case isOwnCodexHome(home):
+		return fmt.Errorf("%s is your own ~/.codex and its login is dead: run `codex login` there yourself, vibemon never writes it", home)
+	}
+	return withCodexLogin(func(login string) error {
+		raw, err := os.ReadFile(filepath.Join(login, "auth.json"))
+		if err != nil {
+			return err
+		}
+		// It compares the name before it writes, under the home's lock, and keeps the filing.
+		home, err := adoptCodexAuth(raw, email)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("added the login of %s; its home is %s\n", filepath.Base(home), home)
+		return nil
+	})
+}
+
+// withCodexLogin signs in through the browser in a temporary home and hands that to file. The home is
+// removed afterwards; nothing here holds the vault lock, since `codex login` waits for a person and the
+// menu bar app takes that lock on every tick.
+func withCodexLogin(file func(login string) error) (err error) {
+	login := filepath.Join(codexHomesDir(), fmt.Sprintf(".login-%d", os.Getpid()))
+	if err := os.MkdirAll(login, 0o700); err != nil {
+		return err
 	}
 	// A login that never got filed is removed rather than left as an orphan no command can find.
 	defer func() {
-		if !temporary {
-			return
+		if err != nil && codexLoggedIn(login) {
+			fmt.Fprintf(os.Stderr, "vibemon: the login in %s was never filed and has been discarded; run `vibemon codex add` again\n", login)
 		}
-		if codexLoggedIn(home) {
-			fmt.Fprintf(os.Stderr, "vibemon: the login in %s was never filed and has been discarded; run `vibemon codex add` again\n", home)
-		}
-		os.RemoveAll(home)
+		os.RemoveAll(login)
 	}()
-
-	if _, err := fetchCodexUsage(home); err != nil {
-		if !errors.Is(err, errNeedsReauth) {
-			return err // a throttle or a server fault: try again later, do not log in over it
-		}
-		if err := os.MkdirAll(home, 0o700); err != nil {
-			return err
-		}
-		linkConfig(home)
-		if err := codexLogin(home); err != nil {
-			return err
-		}
+	linkConfig(login)
+	if err := codexLogin(login); err != nil {
+		return err
 	}
+	return file(login)
+}
 
-	r, err := fetchCodexUsage(home)
+// registerLoggedIn moves a new login into the home named after the reported email and registers it.
+func registerLoggedIn(login string) error {
+	r, err := fetchCodexUsage(login)
 	if err != nil {
 		return err
 	}
-	dest, err := placeCodexHome(home, temporary, r.Email, email)
+	home, err := placeCodexHome(r.Email)
 	if err != nil {
 		return err
 	}
-	if dest != home {
-		if err := os.Rename(home, dest); err != nil {
-			return err
-		}
-		fmt.Printf("logged in as %s; its home is %s\n", r.Email, dest)
-		home, temporary = dest, false
+	if err := os.Rename(login, home); err != nil {
+		return err
 	}
+	fmt.Printf("logged in as %s; its home is %s\n", r.Email, home)
+	return registerCodexHome(home)
+}
 
+// registerCodexHome files the login of a home that is in its place.
+func registerCodexHome(home string) error {
 	unlock := lockVault()
 	defer unlock()
 	v, err := loadVault()

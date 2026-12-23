@@ -198,6 +198,12 @@ func TestKeychainStaysClosedWhenTheLockCannotBeLookedFor(t *testing.T) {
 	for name, make := range map[string]func(state string) error{
 		"a directory that cannot be entered": func(state string) error { return os.Mkdir(state, 0) },
 		"a file in the directory's place":    func(state string) error { return os.WriteFile(state, nil, 0o600) },
+		"a lock that is a link to nothing": func(state string) error {
+			if err := os.Mkdir(state, 0o700); err != nil {
+				return err
+			}
+			return os.Symlink(filepath.Join(state, "gone"), filepath.Join(state, "serve.lock"))
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			sandbox(t)

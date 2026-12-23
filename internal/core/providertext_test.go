@@ -87,7 +87,7 @@ func TestALimitLineIsNamedByItsWindowOnly(t *testing.T) {
 }
 
 func TestTheEndpointsAddressIsNotRepeated(t *testing.T) {
-	_, err := placeCodexHome(t.TempDir(), true, echoed, "a@x.io")
+	_, err := placeCodexHome(echoed)
 	if err == nil || strings.Contains(err.Error(), echoed) {
 		t.Errorf("%v", err)
 	}

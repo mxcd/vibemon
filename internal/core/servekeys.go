@@ -36,11 +36,11 @@ type KeyAdmission struct {
 	ResolveLease func(ctx context.Context, text string) (LeaseGrant, error)
 	// Usable answers the accounts the user may send with; nil for every account (an admin).
 	Usable func(ctx context.Context, userID string) (map[string]bool, error)
-	// KeyPoolAccounts answers the filing ids (Account.ID) of a pool's accounts if the key is authorized
-	// on it now, both from one read; LeasePoolAccounts the same for a lease of the user. An empty pool is
-	// an empty map, never nil; not authorized is ErrPoolClosed or ErrLeasePool.
+	// KeyPoolAccounts answers the filing ids (Account.ID) of a pool's accounts if the key may use it now,
+	// credential and authorization asked in the same read; LeasePoolAccounts the same for the lease with
+	// the id. An empty pool is an empty map, never nil; may not is ErrPoolClosed or ErrLeasePool.
 	KeyPoolAccounts   func(ctx context.Context, poolID, keyID string) (map[string]bool, error)
-	LeasePoolAccounts func(ctx context.Context, poolID, userID string) (map[string]bool, error)
+	LeasePoolAccounts func(ctx context.Context, poolID, leaseID string) (map[string]bool, error)
 }
 
 // PoolRef is a named pool of accounts: ID decides, Name is for people.
@@ -120,8 +120,8 @@ type runToken struct {
 	Expires time.Time
 	Pool    *PoolRef // the pool the request runs in, nil for none
 	ID      string   // of this one request, under which the store is told of it
-	// Who must still be authorized on Pool when its accounts are read: a key, or a lease's user.
-	KeyID, LeaseUser string
+	// What must still be allowed to use Pool when its accounts are read: a key, or a lease.
+	KeyID, LeaseID string
 }
 
 type runTokenKey struct{}
@@ -249,7 +249,7 @@ func (s *server) serveLease(w http.ResponseWriter, r *http.Request, harness, tex
 			s.leave(tok)
 			return refusal
 		}
-		tok.Pool, tok.LeaseUser = again.Pool, grant.UserID
+		tok.Pool, tok.LeaseID = again.Pool, grant.TokenID
 		s.notePool(tok)
 		return ""
 	})
@@ -339,8 +339,8 @@ func (s *server) placeableFor(ctx context.Context, tok runToken) (func(a *Accoun
 func (s *server) poolPlaceable(ctx context.Context, tok runToken) (func(a *Account) bool, error) {
 	var members map[string]bool
 	var err error
-	if tok.LeaseUser != "" {
-		members, err = s.keys.LeasePoolAccounts(ctx, tok.Pool.ID, tok.LeaseUser)
+	if tok.LeaseID != "" {
+		members, err = s.keys.LeasePoolAccounts(ctx, tok.Pool.ID, tok.LeaseID)
 	} else {
 		members, err = s.keys.KeyPoolAccounts(ctx, tok.Pool.ID, tok.KeyID)
 	}
