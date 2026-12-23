@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
@@ -20,6 +21,8 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
+
+	"github.com/mxcd/vibemon/internal/state"
 )
 
 const (
@@ -201,7 +204,7 @@ func planWeight(kind, plan string) float64 {
 type Vault map[string]*Account
 
 func loadVault() (Vault, error) {
-	raw, err := secrets.read(vaultService)
+	raw, err := store.Read(state.DocumentVault)
 	if err != nil {
 		// Only a missing item means "no vault yet": security's "could not be found", or no file on
 		// Linux. Any other failure (locked keychain, prompt denied, unreadable file) must not read as
@@ -212,10 +215,10 @@ func loadVault() (Vault, error) {
 		return nil, err
 	}
 	v := Vault{}
-	if strings.TrimSpace(raw) == "" {
+	if len(bytes.TrimSpace(raw)) == 0 {
 		return v, nil
 	}
-	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+	if err := json.Unmarshal(raw, &v); err != nil {
 		return nil, fmt.Errorf("vault is corrupt (%w): discard it with %s and re-run `vibemon capture`",
 			err, vaultDiscardHint())
 	}
@@ -228,7 +231,7 @@ func saveVault(v Vault) error {
 	if err != nil {
 		return err
 	}
-	return secrets.write(vaultService, string(blob))
+	return store.Write(state.DocumentVault, blob)
 }
 
 // giveFilingIDs gives every entry without a filing id one and reports whether any lacked it.
@@ -824,6 +827,12 @@ func fileLogin(p Profile, o OAuth, userID string, oauthAccount json.RawMessage) 
 		}
 	}
 	v[a.UUID] = a
+	// An entry filed without a login leaves a stored one as it is.
+	if o.AccessToken != "" {
+		if err := fileClaudeLogin(a.UUID, o); err != nil {
+			return nil, err
+		}
+	}
 	if err := saveVault(v); err != nil {
 		return nil, err
 	}
@@ -915,15 +924,22 @@ func switchTo(v Vault, uuid string) error {
 // forget drops an account from the vault. Claude Code's own credentials are untouched: forgetting
 // the account you are signed into only means vibemon stops tracking it, not that you are logged out.
 func forget(v Vault, uuid string) error {
-	if _, ok := v[uuid]; !ok {
+	a, ok := v[uuid]
+	if !ok {
 		return fmt.Errorf("no stored account with uuid %s", uuid)
+	}
+	// A ChatGPT login stays in its home, where deleting it is the user's logout.
+	if a.kind() == kindClaude && a.OAuth.AccessToken != "" {
+		if err := store.RemoveLogin(uuid); err != nil {
+			return err
+		}
 	}
 	delete(v, uuid)
 	if len(v) == 0 {
 		// An empty map would round-trip as "{}", which loadVault reads back fine, but dropping the
 		// item entirely leaves no stale secret sitting in the keychain or on disk. A delete that
 		// fails must say so: the forgotten account's refresh token would still be there.
-		return secrets.remove(vaultService)
+		return dropVault()
 	}
 	return saveVault(v)
 }
@@ -993,9 +1009,30 @@ func refreshParked(v Vault, a *Account) error {
 // asks for it near expiry, the auth proxy for a parked token upstream has just rejected
 // (refreshForSession); never for the active account (rule 3).
 func refreshLogin(v Vault, a *Account) error {
-	refreshed, err := refreshToken(a.OAuth.RefreshToken)
-	observeRefresh(kindClaude, err)
+	var refreshed OAuth
+	err := store.Refresh(a.UUID, func(body []byte) ([]byte, string, error) {
+		var held OAuth
+		if err := json.Unmarshal(body, &held); err != nil {
+			return nil, "", fmt.Errorf("the stored login of %s does not parse: %w", a.Email, err)
+		}
+		next, err := refreshToken(held.RefreshToken)
+		observeRefresh(kindClaude, err)
+		if err != nil {
+			return nil, "", judged(err)
+		}
+		next.Scopes = held.Scopes
+		next.SubscriptionType = held.SubscriptionType
+		next.RateLimitTier = held.RateLimitTier
+		refreshed = next
+		rotated := next.RefreshToken
+		if rotated == held.RefreshToken {
+			rotated = "" // the provider sent none
+		}
+		body, err = json.Marshal(next)
+		return body, rotated, err
+	})
 	if err != nil {
+		err = refreshFailure(err)
 		// Only a rejected grant flips this on, and it is stored at once, so a switch that passes
 		// the account over does not ask the token endpoint again on every poll. A throttle or a
 		// network blip says nothing about whether the account is still good, and must not clear a
@@ -1006,9 +1043,6 @@ func refreshLogin(v Vault, a *Account) error {
 		}
 		return err
 	}
-	refreshed.Scopes = a.OAuth.Scopes
-	refreshed.SubscriptionType = a.OAuth.SubscriptionType
-	refreshed.RateLimitTier = a.OAuth.RateLimitTier
 	a.OAuth = refreshed
 	a.NeedsReauth = false
 	return saveVault(v)

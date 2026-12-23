@@ -162,6 +162,7 @@ splitting it would rewrite the credential rules above). `cmd/vibemon/main.go` is
 |---|---|
 | `secrets.go` | `secretStore`, and `fileSecrets`, the Linux store: atomic, mode-keeping, verified writes |
 | `keychain_darwin.go` | `security(1)` wrapper, verified writes: the macOS store |
+| `store.go`, `login.go` | `state.Store` with files (the vault through `secrets`, `fleet.json`, `prefs.json`, `runs.json`, each Codex `auth.json`) and the engine's way to the logins: every document, run table and login goes through it, a refresh only through `Refresh`. A Claude login is part of the vault document and is written with it |
 | `secrets_linux.go` | Linux paths: `.credentials.json`, `.claude.json` (both after `CLAUDE_CONFIG_DIR`), the vault file |
 | `accounts.go` | vault, account kinds, Claude Code state, switch/capture/forget, plan labels |
 | `api.go` | `/api/oauth/usage`, `/api/oauth/profile`, token refresh |

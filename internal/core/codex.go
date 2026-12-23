@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
@@ -101,7 +102,7 @@ func isOwnCodexHome(home string) bool {
 // codexLoggedIn reports whether a home has a login at all. Whether that login still works is a
 // question only the usage endpoint answers.
 func codexLoggedIn(home string) bool {
-	_, err := os.Stat(filepath.Join(home, "auth.json"))
+	_, err := readCodexLogin(home)
 	return err == nil
 }
 
@@ -120,9 +121,9 @@ type codexAuth struct {
 // readCodexAuth reads a home's auth.json. A missing file or an empty token is errNeedsReauth: the
 // account exists but has no usable login.
 func readCodexAuth(home string) (codexAuth, error) {
-	raw, err := os.ReadFile(filepath.Join(home, "auth.json"))
+	raw, err := readCodexLogin(home)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return codexAuth{}, fmt.Errorf("%s has no login: %w", home, errNeedsReauth)
 		}
 		return codexAuth{}, err
@@ -190,53 +191,58 @@ func refreshCodexAuth(home, stale string, now time.Time) (codexAuth, error) {
 	if isOwnCodexHome(home) {
 		return codexAuth{}, fmt.Errorf("%s is the interactive login and is never refreshed by vibemon", home)
 	}
-	release, err := lockFile(filepath.Join(home, codexRefreshLock))
+	release, err := lockLogin(home)
 	if err != nil {
 		return codexAuth{}, err
 	}
 	defer release()
-	path := filepath.Join(home, "auth.json")
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return codexAuth{}, fmt.Errorf("%s has no login: %w", home, errNeedsReauth)
+	var a codexAuth
+	err = refreshCodexLogin(home, func(raw []byte) (next []byte, rotated string, err error) {
+		if a, err = parseCodexAuth(home, raw); err != nil || a.Tokens.AccessToken != stale {
+			return raw, "", err // refreshed meanwhile: its result is used
 		}
-		return codexAuth{}, err
+		if a.Tokens.RefreshToken == "" {
+			return nil, "", refusedLogin{fmt.Errorf("%s/auth.json carries no refresh token: %w", home, errNeedsReauth)}
+		}
+		var fresh struct {
+			IDToken      string `json:"id_token"`
+			AccessToken  string `json:"access_token"`
+			RefreshToken string `json:"refresh_token"`
+		}
+		err = postToken(codexTokenURL, map[string]string{
+			"client_id":     codexClientID,
+			"grant_type":    "refresh_token",
+			"refresh_token": a.Tokens.RefreshToken,
+		}, &fresh)
+		observeRefresh(kindCodex, err)
+		if err != nil {
+			return nil, "", judged(fmt.Errorf("%s: %w", home, err))
+		}
+		if fresh.AccessToken == "" {
+			return nil, "", fmt.Errorf("%s: refresh: response carried no access_token", home)
+		}
+		next, err = patchCodexAuth(raw, map[string]string{
+			"id_token": fresh.IDToken, "access_token": fresh.AccessToken, "refresh_token": fresh.RefreshToken,
+		}, now)
+		if err != nil {
+			return nil, "", fmt.Errorf("%s/auth.json: %w", home, err)
+		}
+		if fresh.RefreshToken == a.Tokens.RefreshToken {
+			return next, "", nil
+		}
+		return next, fresh.RefreshToken, nil
+	})
+	if errors.Is(err, fs.ErrNotExist) {
+		return codexAuth{}, fmt.Errorf("%s has no login: %w", home, errNeedsReauth)
 	}
-	a, err := parseCodexAuth(home, raw)
-	if err != nil || a.Tokens.AccessToken != stale {
+	if err != nil {
+		return a, refreshFailure(err)
+	}
+	renewed, err := readCodexAuth(home)
+	if err != nil {
 		return a, err
 	}
-	if a.Tokens.RefreshToken == "" {
-		return a, fmt.Errorf("%s/auth.json carries no refresh token: %w", home, errNeedsReauth)
-	}
-	var fresh struct {
-		IDToken      string `json:"id_token"`
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-	}
-	err = postToken(codexTokenURL, map[string]string{
-		"client_id":     codexClientID,
-		"grant_type":    "refresh_token",
-		"refresh_token": a.Tokens.RefreshToken,
-	}, &fresh)
-	observeRefresh(kindCodex, err)
-	if err != nil {
-		return a, fmt.Errorf("%s: %w", home, err)
-	}
-	if fresh.AccessToken == "" {
-		return a, fmt.Errorf("%s: refresh: response carried no access_token", home)
-	}
-	next, err := patchCodexAuth(raw, map[string]string{
-		"id_token": fresh.IDToken, "access_token": fresh.AccessToken, "refresh_token": fresh.RefreshToken,
-	}, now)
-	if err != nil {
-		return a, fmt.Errorf("%s/auth.json: %w", home, err)
-	}
-	if err := writeFileAtomic(path, next, 0o600); err != nil {
-		return a, err
-	}
-	return parseCodexAuth(home, next)
+	return renewed, nil
 }
 
 // patchCodexAuth sets the non-empty tokens and last_refresh in an auth.json and keeps every other
@@ -554,7 +560,7 @@ func adoptCodexAuthAs(raw []byte, asked string, check Admit, replaced func(home 
 		if isOwnCodexHome(home) {
 			return "", fmt.Errorf("%s is the interactive login (~/.codex) and is never written by vibemon", home)
 		}
-		release, err := lockFile(filepath.Join(home, codexRefreshLock))
+		release, err := lockLogin(home)
 		if err != nil {
 			return "", err
 		}
@@ -562,7 +568,7 @@ func adoptCodexAuthAs(raw []byte, asked string, check Admit, replaced func(home 
 		// holds in a later state (a payload posted again after the proxy refreshed) would put a spent
 		// refresh token back (review round 4, finding 3). A home whose account the vault no longer
 		// holds is no login of anybody's and is replaced.
-		held, err := os.ReadFile(filepath.Join(home, "auth.json"))
+		held, err := readCodexLogin(home)
 		if err != nil {
 			held = nil
 		}
@@ -573,7 +579,7 @@ func adoptCodexAuthAs(raw []byte, asked string, check Admit, replaced func(home 
 		if replaced != nil {
 			replaced(home, held)
 		}
-		err = writeFileAtomic(filepath.Join(home, "auth.json"), raw, 0o600)
+		err = writeCodexLogin(home, raw)
 		release()
 		if err != nil {
 			return "", err
@@ -585,6 +591,10 @@ func adoptCodexAuthAs(raw []byte, asked string, check Admit, replaced func(home 
 			return "", err
 		}
 		if err := os.Rename(tmp, dest); err != nil {
+			return "", err
+		}
+		// The rename placed the file; a store that does not keep it there takes it from here.
+		if err := writeCodexLogin(dest, raw); err != nil {
 			return "", err
 		}
 		linkConfig(dest)
@@ -620,17 +630,16 @@ func adoptCodexAuthAs(raw []byte, asked string, check Admit, replaced func(home 
 // putBackCodexLogin writes held back into the home under its refresh lock, unless what the home
 // holds is no longer wrote (a refresh came in between). For an adopt that failed after its write.
 func putBackCodexLogin(home string, held, wrote []byte) {
-	release, err := lockFile(filepath.Join(home, codexRefreshLock))
+	release, err := lockLogin(home)
 	if err != nil {
 		log.Printf("vibemon: the login of %s could not be put back: %v", home, err)
 		return
 	}
 	defer release()
-	path := filepath.Join(home, "auth.json")
-	if now, err := os.ReadFile(path); err != nil || !bytes.Equal(now, wrote) {
+	if now, err := readCodexLogin(home); err != nil || !bytes.Equal(now, wrote) {
 		return
 	}
-	if err := writeFileAtomic(path, held, 0o600); err != nil {
+	if err := writeCodexLogin(home, held); err != nil {
 		log.Printf("vibemon: the login of %s could not be put back: %v", home, err)
 	}
 }

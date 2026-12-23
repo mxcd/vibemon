@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/mxcd/vibemon/internal/state"
 )
 
 // prefsPath is a plain file rather than a keychain item: none of this is secret, and a corrupt or
@@ -144,11 +146,7 @@ type webPrefs struct {
 
 func loadPrefs() prefs {
 	p := prefs{Density: densityExtended}
-	path, err := prefsPath()
-	if err != nil {
-		return p
-	}
-	raw, err := os.ReadFile(path)
+	raw, err := store.Read(state.DocumentPreferences)
 	if err != nil {
 		return p
 	}
@@ -171,24 +169,11 @@ func loadPrefs() prefs {
 }
 
 func savePrefs(p prefs) error {
-	path, err := prefsPath()
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
 	raw, err := json.Marshal(p)
 	if err != nil {
 		return err
 	}
-	// exec reads this file while the settings page may be saving it; a half-written file would
-	// load as "no policy" and run under any account.
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return store.Write(state.DocumentPreferences, raw)
 }
 
 // updatePrefs applies change to prefs.json under an exclusive lock, so writers in different processes

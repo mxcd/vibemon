@@ -8,13 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"log"
 	"maps"
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -349,6 +347,18 @@ func (s *Serve) undo(a *admission, account string, ours func(v Vault) bool, fiel
 		}
 		for _, key := range a.keys {
 			held := a.vault[key]
+			// A Claude login goes back, or goes, with its entry.
+			if now := v[key]; fields == nil && (held == nil || held.kind() == kindClaude) && (now == nil || now.kind() == kindClaude) {
+				var before OAuth
+				if held != nil {
+					before = held.OAuth
+				}
+				if _, codex := codexEmailOfKey(key); !codex {
+					if err := fileClaudeLogin(key, before); err != nil {
+						return err
+					}
+				}
+			}
 			switch {
 			case held == nil:
 				delete(v, key)
@@ -359,7 +369,7 @@ func (s *Serve) undo(a *admission, account string, ours func(v Vault) bool, fiel
 			}
 		}
 		if len(v) == 0 {
-			err = secrets.remove(vaultService)
+			err = dropVault()
 		} else {
 			err = saveVault(v)
 		}
@@ -382,19 +392,18 @@ func (h *homeFiling) putBack() error {
 	if isOwnCodexHome(h.home) {
 		return fmt.Errorf("%s is the interactive login (~/.codex) and is never written by vibemon", h.home)
 	}
-	release, err := lockFile(filepath.Join(h.home, codexRefreshLock))
+	release, err := lockLogin(h.home)
 	if err != nil {
 		return err
 	}
 	defer release()
-	path := filepath.Join(h.home, "auth.json")
-	if held, err := os.ReadFile(path); err != nil || !bytes.Equal(held, h.after) {
+	if held, err := readCodexLogin(h.home); err != nil || !bytes.Equal(held, h.after) {
 		return errChangedSince
 	}
 	if h.before == nil {
-		return os.Remove(path)
+		return removeCodexLogin(h.home)
 	}
-	return writeFileAtomic(path, h.before, 0o600)
+	return writeCodexLogin(h.home, h.before)
 }
 
 // AddClaudeLogin stores the login of a .credentials.json, as capture --stdin does.
@@ -513,18 +522,15 @@ func dropCodexLogin(email string) error {
 	if isOwnCodexHome(home) {
 		return fmt.Errorf("%s is the interactive login (~/.codex) and is never written by vibemon", home)
 	}
-	if _, err := os.Stat(home); errors.Is(err, fs.ErrNotExist) {
+	if !codexLoggedIn(home) {
 		return nil
 	}
-	release, err := lockFile(filepath.Join(home, codexRefreshLock))
+	release, err := lockLogin(home)
 	if err != nil {
 		return err
 	}
 	defer release()
-	if err := os.Remove(filepath.Join(home, "auth.json")); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	return nil
+	return removeCodexLogin(home)
 }
 
 // ErrNoAccount: the vault holds no account of that key.

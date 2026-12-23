@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -66,7 +67,7 @@ type monthSpend struct {
 }
 
 type runsFile struct {
-	Runs  map[string]*run       `json:"runs"`
+	Runs  map[string]*run       `json:"runs,omitempty"`
 	Spend map[string]monthSpend `json:"spend,omitempty"` // by vault key of a key account
 	// Batches of lease usage taken for the database and not yet acknowledged (TakeLeaseBatch).
 	Batches []model.LeaseBatch `json:"batches,omitempty"`
@@ -238,16 +239,13 @@ func (s *server) dropRankings() {
 }
 
 func (s *server) loadRuns() error {
-	raw, err := os.ReadFile(runsPath())
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
+	f, err := s.storedRuns()
+	var torn *tornState
+	if errors.As(err, &torn) {
+		return s.resetRuns(torn.cause)
 	}
 	if err != nil {
 		return err
-	}
-	var f runsFile
-	if err := json.Unmarshal(raw, &f); err != nil {
-		return s.resetRuns(err)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -259,6 +257,28 @@ func (s *server) loadRuns() error {
 	}
 	s.leaseBatches = f.Batches
 	return nil
+}
+
+// storedRuns is the run table as the store holds it; a tornState error when it does not parse.
+func (s *server) storedRuns() (runsFile, error) {
+	f := runsFile{Runs: map[string]*run{}}
+	runs, meter, _, err := s.runStore.Runs()
+	if err != nil {
+		return f, err
+	}
+	for id, body := range runs {
+		var r *run
+		if err := json.Unmarshal(body, &r); err != nil {
+			return f, &tornState{err}
+		}
+		f.Runs[id] = r
+	}
+	if meter != nil {
+		if err := json.Unmarshal(meter, &f); err != nil {
+			return f, &tornState{err}
+		}
+	}
+	return f, nil
 }
 
 // resetRuns sets a runs.json that does not parse aside and starts with an empty table, so a crash
@@ -305,19 +325,44 @@ func (s *server) saveRuns() error {
 	}
 	s.dirty = false
 	s.mu.Unlock()
-	raw, err := json.Marshal(f)
-	if err == nil {
-		err = os.MkdirAll(stateDir(), 0o700)
-	}
-	if err == nil {
-		err = writeFileAtomic(runsPath(), raw, 0o600)
-	}
+	err := s.storeRuns(f)
 	if err != nil {
 		s.mu.Lock()
 		s.dirty = true
 		s.mu.Unlock()
 	}
 	return err
+}
+
+// storeRuns hands the store the runs that differ from what it took last and those that are gone,
+// with the meter's document. saveMu is held.
+func (s *server) storeRuns(f runsFile) error {
+	current, changed := make(map[string][]byte, len(f.Runs)), map[string][]byte{}
+	for id, r := range f.Runs {
+		body, err := json.Marshal(r)
+		if err != nil {
+			return err
+		}
+		current[id] = body
+		if !bytes.Equal(body, s.savedRuns[id]) {
+			changed[id] = body
+		}
+	}
+	var gone []string
+	for id := range s.savedRuns {
+		if _, ok := current[id]; !ok {
+			gone = append(gone, id)
+		}
+	}
+	meter, err := json.Marshal(runsFile{Spend: f.Spend, Batches: f.Batches})
+	if err != nil {
+		return err
+	}
+	if err := s.runStore.SaveRuns(changed, gone, meter, nil); err != nil {
+		return err
+	}
+	s.savedRuns = current
+	return nil
 }
 
 func month(t time.Time) string { return t.UTC().Format("2006-01") }

@@ -13,6 +13,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/mxcd/vibemon/internal/state"
 )
 
 // The fleet ledger is what several concurrent `vibemon exec` processes and the menu bar app share:
@@ -143,7 +145,7 @@ func fleetPath() string { return filepath.Join(stateDir(), "fleet.json") }
 
 func readFleet() fleetState {
 	var st fleetState
-	raw, err := os.ReadFile(fleetPath())
+	raw, err := store.Read(state.DocumentFleet)
 	if err == nil {
 		_ = json.Unmarshal(raw, &st)
 	}
@@ -196,11 +198,7 @@ func updateFleet(fn func(*fleetState)) (fleetState, error) {
 	if err != nil {
 		return st, err
 	}
-	tmp := fleetPath() + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return st, err
-	}
-	return st, os.Rename(tmp, fleetPath())
+	return st, store.Write(state.DocumentFleet, raw)
 }
 
 func (st *fleetState) turnsLastHour(key string) int {
