@@ -7,6 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/mxcd/vibemon/internal/state"
 )
 
 // The monitor is the app minus its menu bar: the poll loop that keeps usage, fleet.json and the
@@ -21,6 +23,7 @@ const (
 
 	// Per-account backoff after a failed fetch, doubling up to the cap.
 	backoffBase = 2 * time.Minute
+	storeRetry  = 5 * time.Second // after a refresh the store held back
 	backoffCap  = 30 * time.Minute
 
 	// The least time between two automatic switches. Each one moves what runs on the active login,
@@ -174,6 +177,13 @@ func (b *backoffs) penalise(key string, err error, now time.Time) time.Duration 
 		*b = backoffs{}
 	}
 	s := (*b)[key]
+	// The store holds a refresh back before anything is sent: no provider to spare and no failure of
+	// the account. It is asked again as often as the row is read; the store keeps a longer wait itself.
+	if errors.Is(err, state.ErrAttemptOpen) || errors.Is(err, state.ErrWaiting) {
+		s.reason, s.until = truncate(err.Error(), 90), now.Add(storeRetry)
+		(*b)[key] = s
+		return storeRetry
+	}
 	s.failures++
 
 	wait := backoffBase << min(s.failures-1, 8)
