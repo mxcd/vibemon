@@ -222,3 +222,51 @@ func TestASaveNamesWhatChangedAndWhatIsGone(t *testing.T) {
 		t.Errorf("runs.json: %s", raw)
 	}
 }
+
+// dispatchStore takes or refuses the requests written down and notes what a save strikes.
+type dispatchStore struct {
+	fileStore
+	refuse error
+	sent   []state.Request
+	runs   []string
+	ended  []string
+}
+
+func (s *dispatchStore) Dispatch(request state.Request, body []byte) error {
+	s.sent, s.runs = append(s.sent, request), append(s.runs, string(body))
+	return s.refuse
+}
+
+func (s *dispatchStore) SaveRuns(changed map[string][]byte, gone []string, meter []byte, ended []string) error {
+	s.ended = append(s.ended, ended...)
+	return s.fileStore.SaveRuns(changed, gone, meter, ended)
+}
+
+// A request is written down with its account before it goes out, struck once it ended, and not sent
+// when the store does not take it.
+func TestARequestIsWrittenDownBeforeItIsSent(t *testing.T) {
+	sandbox(t)
+	d := &dispatchStore{}
+	s := newServer(&serverConfig{})
+	s.runStore = d
+	tok := runToken{Worker: "w", ID: "r1"}
+	s.runs["w"] = &run{UserID: "user", inflight: 1}
+	if err := s.dispatch(tok, &Account{UUID: "acct"}); err != nil {
+		t.Fatal(err)
+	}
+	s.leave(&tok)
+	if err := s.saveRuns(); err != nil {
+		t.Fatal(err)
+	}
+	if len(d.sent) != 1 || d.sent[0].AccountKey != "acct" || d.sent[0].RunID != "w" || !strings.Contains(d.runs[0], `"account":"acct"`) {
+		t.Errorf("written down: %+v %v", d.sent, d.runs)
+	}
+	if !slices.Equal(d.ended, []string{"r1"}) || len(s.ended) != 0 {
+		t.Errorf("struck: %v, left %v", d.ended, s.ended)
+	}
+	d.refuse = state.ErrNotActive
+	err := s.dispatch(runToken{Worker: "w", ID: "r2"}, &Account{UUID: "acct"})
+	if !errors.As(err, new(*unsentError)) || !errors.Is(err, state.ErrNotActive) || s.sent["r2"] {
+		t.Errorf("refused: %v", err)
+	}
+}

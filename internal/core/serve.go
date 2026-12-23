@@ -176,6 +176,7 @@ var refusals = map[string]struct {
 	"user-busy":    {http.StatusTooManyRequests, "rate_limit_error", "too many requests of this user at once", 1},
 	"key-runs":     {http.StatusTooManyRequests, "rate_limit_error", "too many sessions of this API key", 1},
 	"no-account":   {http.StatusServiceUnavailable, "overloaded_error", "no account can answer", 60},
+	"unsent":       {http.StatusServiceUnavailable, "overloaded_error", "the server cannot send the request now", 1},
 	"key":          {http.StatusUnauthorized, "authentication_error", "API key refused", 0},
 	"key-scope":    {http.StatusForbidden, "permission_error", "the API key may not send model requests (scope inference)", 0},
 	"key-unread":   {http.StatusServiceUnavailable, "overloaded_error", "the key or its pool could not be read", 1},
@@ -208,8 +209,12 @@ type server struct {
 	leaseBatches []model.LeaseBatch
 	saveMu       sync.Mutex // one saveRuns at a time
 	// runStore holds the run table and the meter's document; savedRuns is each run as it took it last.
-	runStore    state.Store
-	savedRuns   map[string][]byte
+	runStore  state.Store
+	savedRuns map[string][]byte
+	// sent: the requests in flight that were written down (dispatch); ended: those over, for the next
+	// save to strike.
+	sent        map[string]bool
+	ended       []string
 	rankings    map[string]rankView  // by harness
 	benchedHere map[string]time.Time // by vault key: benched by this process
 	// refreshBackoff: accounts whose last refresh failed (not rejected), asked again after it.
@@ -237,7 +242,7 @@ type server struct {
 }
 
 func newServer(cfg *serverConfig) *server {
-	s := &server{cfg: cfg, metrics: newMetrics(), now: time.Now, runStore: &fileStore{}, upstream: defaultUpstream, next: http.DefaultTransport,
+	s := &server{cfg: cfg, metrics: newMetrics(), now: time.Now, runStore: &fileStore{}, sent: map[string]bool{}, upstream: defaultUpstream, next: http.DefaultTransport,
 		runs: map[string]*run{}, rankings: map[string]rankView{}, benchedHere: map[string]time.Time{},
 		spend: map[string]monthSpend{}, unpricedSeen: map[string]bool{}, standingAt: map[string]time.Time{}, promptedAt: map[string]time.Time{},
 		usable: map[string]usableAccounts{}, userInflight: map[string]int{}, bodyWait: time.Duration(cfg.BodySeconds) * time.Second}
@@ -310,10 +315,14 @@ func (s *server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *server) leave(worker string) {
+func (s *server) leave(tok *runToken) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if r := s.runs[worker]; r != nil {
+	if s.sent[tok.ID] {
+		delete(s.sent, tok.ID)
+		s.ended, s.dirty = append(s.ended, tok.ID), true
+	}
+	if r := s.runs[tok.Worker]; r != nil {
 		r.inflight--
 		if r.UserID != "" && !r.Lease { // a lease token's requests do not count against its user's (enterLease)
 			if s.userInflight[r.UserID]--; s.userInflight[r.UserID] <= 0 {

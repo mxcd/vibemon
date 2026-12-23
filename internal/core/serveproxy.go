@@ -72,6 +72,9 @@ func (s *server) proxyError(w http.ResponseWriter, r *http.Request, tok runToken
 			retry = max(1, min(retry, int(none.until.Sub(s.now()).Seconds())))
 		}
 		s.refuseWith(w, r, harness, "no-account", &tok, retry, none.Error())
+	case errors.As(err, new(*unsentError)):
+		log.Printf("vibemon serve: %s %s worker=%s (%v)", r.Method, logPath(r), tok.Worker, err)
+		s.refuse(w, r, harness, "unsent", &tok)
 	default:
 		log.Printf("vibemon serve: %s %s %d worker=%s (%v)", r.Method, logPath(r), http.StatusBadGateway, tok.Worker, err)
 		w.WriteHeader(http.StatusBadGateway)
@@ -370,6 +373,12 @@ attempts:
 		case resp != nil:
 			break attempts
 		default:
+			return nil, err
+		}
+		if err := s.dispatch(tok, a); err != nil {
+			if resp != nil {
+				resp.Body.Close()
+			}
 			return nil, err
 		}
 		next, err := s.attempt(req, body, replay, kind, a, c)

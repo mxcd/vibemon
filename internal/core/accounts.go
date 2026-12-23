@@ -83,7 +83,10 @@ type Account struct {
 	UserID        string          `json:"userID,omitempty"`
 	OAuthAccount  json.RawMessage `json:"oauthAccount,omitempty"`
 	NeedsReauth   bool            `json:"needsReauth,omitempty"`
-	CapturedAt    time.Time       `json:"capturedAt"`
+	// LoginGeneration is the login NeedsReauth was found on, where the store keeps the logins apart
+	// (splitLogins); never set with files.
+	LoginGeneration int64     `json:"loginGeneration,omitempty"`
+	CapturedAt      time.Time `json:"capturedAt"`
 	// Kind is empty on every entry stored before Codex support and reads as claude, so the vault
 	// on disk did not change.
 	Kind string `json:"kind,omitempty"`

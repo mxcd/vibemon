@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // The two credentials of serve's proxy, both its users': an API key with the inference scope (plan
@@ -114,6 +116,7 @@ type runToken struct {
 	Worker  string
 	Expires time.Time
 	Pool    *PoolRef // the pool the request runs in, nil for none
+	ID      string   // of this one request, under which the store is told of it
 }
 
 type runTokenKey struct{}
@@ -170,7 +173,7 @@ func (s *server) serveKey(w http.ResponseWriter, r *http.Request, harness, text 
 		s.refuse(w, r, harness, "key-unread", nil)
 		return
 	}
-	tok := &runToken{Worker: keyWorker(grant.KeyID, r.Header.Get("X-Claude-Code-Session-Id")), Expires: s.now().Add(keyRunIdle)}
+	tok := &runToken{Worker: keyWorker(grant.KeyID, r.Header.Get("X-Claude-Code-Session-Id")), Expires: s.now().Add(keyRunIdle), ID: uuid.NewString()}
 	named, once := namedPool(r.Header)
 	if !once {
 		s.refuseWith(w, r, harness, "pool-unnamed", tok, 0, poolHeaderTwice)
@@ -219,7 +222,7 @@ func (s *server) serveLease(w http.ResponseWriter, r *http.Request, harness, tex
 		s.refuse(w, r, harness, leaseRefusal(err), nil)
 		return
 	}
-	tok := &runToken{Worker: grant.TokenID, Expires: grant.Until}
+	tok := &runToken{Worker: grant.TokenID, Expires: grant.Until, ID: uuid.NewString()}
 	named, once := namedPool(r.Header)
 	if !once {
 		s.refuseWith(w, r, harness, "pool-unnamed", tok, 0, poolHeaderTwice)
@@ -238,7 +241,7 @@ func (s *server) serveLease(w http.ResponseWriter, r *http.Request, harness, tex
 			refusal = "pool"
 		}
 		if refusal != "" {
-			s.leave(tok.Worker)
+			s.leave(tok)
 			return refusal
 		}
 		tok.Pool = again.Pool
@@ -280,7 +283,7 @@ func (s *server) serveRun(w http.ResponseWriter, r *http.Request, harness string
 		s.refuse(w, r, harness, refusal, tok)
 		return
 	}
-	defer s.leave(tok.Worker)
+	defer s.leave(tok)
 	// Before the body (review round 7): a user without an account is answered without reading it.
 	placeable, err := s.placeableFor(r.Context(), *tok)
 	if err != nil {

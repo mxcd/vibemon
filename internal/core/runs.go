@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mxcd/vibemon/internal/model"
+	"github.com/mxcd/vibemon/internal/state"
 )
 
 // The run table: which account answers each run (a lease token, or a session of an API key), and
@@ -281,6 +282,36 @@ func (s *server) storedRuns() (runsFile, error) {
 	return f, nil
 }
 
+// dispatch writes the request down before it goes to a, with its run; an unsentError says that it
+// must not go out.
+func (s *server) dispatch(tok runToken, a *Account) error {
+	s.mu.Lock()
+	var held run
+	if r := s.runs[tok.Worker]; r != nil {
+		held = *r
+		held.Usage, held.Pending = cloneTotals(r.Usage), cloneTotals(r.Pending)
+	}
+	s.mu.Unlock()
+	held.Account = a.UUID
+	body, err := json.Marshal(held)
+	if err == nil {
+		err = s.runStore.Dispatch(state.Request{ID: tok.ID, RunID: tok.Worker, UserID: held.UserID, AccountKey: a.UUID}, body)
+	}
+	if err != nil {
+		return &unsentError{err}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sent[tok.ID] = true
+	return nil
+}
+
+// unsentError: the store did not take the request, so it does not go out.
+type unsentError struct{ err error }
+
+func (e *unsentError) Error() string { return "not written down: " + e.err.Error() }
+func (e *unsentError) Unwrap() error { return e.err }
+
 // resetRuns sets a runs.json that does not parse aside and starts with an empty table, so a crash
 // that left it torn does not keep serve from starting (and kubectl exec from reaching it). What is
 // lost: assignments (picked again by the same rule), the lease usage not yet written to the database
@@ -318,6 +349,7 @@ func (s *server) saveRuns() error {
 		return nil
 	}
 	f := runsFile{Runs: map[string]*run{}, Spend: maps.Clone(s.spend), Batches: slices.Clone(s.leaseBatches)}
+	ended := slices.Clone(s.ended)
 	for w, r := range s.runs {
 		c := *r
 		c.Usage, c.Pending = cloneTotals(r.Usage), cloneTotals(r.Pending)
@@ -325,18 +357,20 @@ func (s *server) saveRuns() error {
 	}
 	s.dirty = false
 	s.mu.Unlock()
-	err := s.storeRuns(f)
+	err := s.storeRuns(f, ended)
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err != nil {
-		s.mu.Lock()
 		s.dirty = true
-		s.mu.Unlock()
+		return err
 	}
-	return err
+	s.ended = s.ended[len(ended):]
+	return nil
 }
 
 // storeRuns hands the store the runs that differ from what it took last and those that are gone,
 // with the meter's document. saveMu is held.
-func (s *server) storeRuns(f runsFile) error {
+func (s *server) storeRuns(f runsFile, ended []string) error {
 	current, changed := make(map[string][]byte, len(f.Runs)), map[string][]byte{}
 	for id, r := range f.Runs {
 		body, err := json.Marshal(r)
@@ -358,7 +392,7 @@ func (s *server) storeRuns(f runsFile) error {
 	if err != nil {
 		return err
 	}
-	if err := s.runStore.SaveRuns(changed, gone, meter, nil); err != nil {
+	if err := s.runStore.SaveRuns(changed, gone, meter, ended); err != nil {
 		return err
 	}
 	s.savedRuns = current
