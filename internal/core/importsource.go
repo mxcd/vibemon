@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -27,6 +28,9 @@ const imported = ".imported"
 type ImportSource struct {
 	state, homes string
 	locks        []func()
+	// locked are the homes whose refresh lock is held, read the credential and run files Read read,
+	// by the name they had. Nothing else is retired.
+	locked, read map[string]bool
 	// Notes is what Read passed over, for the person who runs the import.
 	Notes []string
 }
@@ -38,7 +42,8 @@ func OpenImportSource(stateDir, homesDir string) (*ImportSource, error) {
 	if stateDir == "" || homesDir == "" {
 		return nil, errors.New("the state directory and the directory of the codex homes have to be named")
 	}
-	s := &ImportSource{state: filepath.Clean(stateDir), homes: filepath.Clean(homesDir)}
+	s := &ImportSource{state: filepath.Clean(stateDir), homes: filepath.Clean(homesDir),
+		locked: map[string]bool{}, read: map[string]bool{}}
 	if info, err := os.Stat(s.state); err != nil || !info.IsDir() {
 		return nil, fmt.Errorf("%s is no state directory", s.state)
 	}
@@ -163,6 +168,7 @@ func (s *ImportSource) lock() error {
 			return err
 		}
 		s.locks = append(s.locks, release)
+		s.locked[home] = true
 	}
 	return nil
 }
@@ -228,9 +234,9 @@ func (s *ImportSource) codexHomes() ([]string, error) {
 	return homes, nil
 }
 
-// sourceFile reads the credential file at path, under its own name or, once retired, the retired one.
-// Both at once are two states of it, and which is newer is not to be guessed.
-func sourceFile(path string) (body []byte, found bool, err error) {
+// sourceFile reads the credential file at path, under its own name or, once retired, the retired one,
+// and notes which it read. Both at once are two states of it, and which is newer is not to be guessed.
+func (s *ImportSource) sourceFile(path string) (body []byte, found bool, err error) {
 	var present []string
 	for _, name := range []string{path, path + imported} {
 		info, err := os.Lstat(name)
@@ -251,13 +257,18 @@ func sourceFile(path string) (body []byte, found bool, err error) {
 		return nil, false, fmt.Errorf("both %s and %s exist: keep the one with the newer login and remove the other", present[0], present[1])
 	}
 	body, err = os.ReadFile(present[0])
-	return body, err == nil, err
+	if err != nil {
+		return nil, false, err
+	}
+	s.read[present[0]] = true
+	return body, true, nil
 }
 
 // Read reads the installation and refuses one that cannot be imported whole.
 func (s *ImportSource) Read() (state.Snapshot, error) {
 	snapshot := state.Snapshot{Documents: map[string][]byte{}, Runs: map[string][]byte{}, Logins: map[string]state.SnapshotLogin{}}
 	s.Notes = nil
+	clear(s.read)
 	if _, err := os.Lstat(filepath.Join(s.state, "vibemon.db")); !errors.Is(err, fs.ErrNotExist) {
 		return snapshot, fmt.Errorf("%s holds a vibemon.db: only an installation whose DATABASE_URL is this PostgreSQL can be imported", s.state)
 	}
@@ -287,7 +298,7 @@ func (s *ImportSource) Read() (state.Snapshot, error) {
 
 func (s *ImportSource) readVault() (Vault, error) {
 	path := filepath.Join(s.state, "vault.json")
-	raw, found, err := sourceFile(path)
+	raw, found, err := s.sourceFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -318,7 +329,11 @@ func (s *ImportSource) readLogins(v Vault, snapshot *state.Snapshot) error {
 		snapshot.Logins[a.UUID] = state.SnapshotLogin{Body: body, RefreshToken: refreshToken}
 		return nil
 	}
-	homes := map[string]bool{}
+	logins, err := s.readHomes()
+	if err != nil {
+		return err
+	}
+	claimed := map[string]bool{}
 	for _, a := range v.sorted() {
 		switch {
 		case a.kind() == kindClaude && a.OAuth.AccessToken != "":
@@ -337,44 +352,57 @@ func (s *ImportSource) readLogins(v Vault, snapshot *state.Snapshot) error {
 			if _, err := os.Stat(s.homes); err != nil {
 				return fmt.Errorf("the directory of the codex homes: %w", err)
 			}
-			home := filepath.Join(s.homes, strings.ToLower(a.Email))
-			homes[home] = true
-			path := codexAuthPath(home)
-			body, found, err := sourceFile(path)
-			if err != nil {
-				return err
-			}
-			if !found {
+			// by file, not by name: a Mac finds the home whatever the case of its letters
+			own := filepath.Join(s.homes, strings.ToLower(a.Email))
+			home := slices.IndexFunc(logins, func(l homeLogin) bool { return sameDir(l.home, own) })
+			if home < 0 || logins[home].body == nil {
 				s.Notes = append(s.Notes, a.Email+" has no login")
 				continue
 			}
+			claimed[logins[home].home] = true
 			var auth codexAuth
-			if err := json.Unmarshal(body, &auth); err != nil {
-				return fmt.Errorf("%s does not parse: %w", path, err)
+			if err := json.Unmarshal(logins[home].body, &auth); err != nil {
+				return fmt.Errorf("%s does not parse: %w", codexAuthPath(logins[home].home), err)
 			}
-			if err := add(a, body, auth.Tokens.RefreshToken); err != nil {
+			if err := add(a, logins[home].body, auth.Tokens.RefreshToken); err != nil {
 				return err
 			}
 		}
 	}
-	all, err := s.codexHomes()
-	if err != nil {
-		return err
-	}
-	for _, home := range all {
-		if homes[home] {
-			continue
-		}
+	for _, login := range logins {
 		// no account's: not imported, and retired like the others
-		_, found, err := sourceFile(codexAuthPath(home))
-		if err != nil {
-			return err
-		}
-		if found {
-			s.Notes = append(s.Notes, home+" belongs to no account: its login is not imported")
+		if login.body != nil && !claimed[login.home] {
+			s.Notes = append(s.Notes, login.home+" belongs to no account: its login is not imported")
 		}
 	}
 	return nil
+}
+
+// homeLogin is a Codex home and the login in it, nil for none.
+type homeLogin struct {
+	home string
+	body []byte
+}
+
+// readHomes reads every home once, whether an account's or not. One that came after the locks were
+// taken is not read.
+func (s *ImportSource) readHomes() ([]homeLogin, error) {
+	homes, err := s.codexHomes()
+	if err != nil {
+		return nil, err
+	}
+	var logins []homeLogin
+	for _, home := range homes {
+		if !s.locked[home] {
+			return nil, cameIn(home)
+		}
+		body, _, err := s.sourceFile(codexAuthPath(home))
+		if err != nil {
+			return nil, err
+		}
+		logins = append(logins, homeLogin{home, body})
+	}
+	return logins, nil
 }
 
 // readDocuments reads the fleet ledger and the preferences, the stored reasons cleaned.
@@ -442,7 +470,7 @@ func storedReason(reason string, v Vault) string {
 
 func (s *ImportSource) readRuns(snapshot *state.Snapshot) error {
 	path := filepath.Join(s.state, "runs.json")
-	raw, found, err := sourceFile(path)
+	raw, found, err := s.sourceFile(path)
 	if err != nil || !found {
 		return err
 	}
@@ -457,18 +485,17 @@ func (s *ImportSource) readRuns(snapshot *state.Snapshot) error {
 	return err
 }
 
-// Retire renames every file Read took a login or the runs from, so that no server reads one again,
-// and fails while a credential file is left. step is told after each change; its error stops.
+// Retire renames the files Read read a login or the runs from, so that no server reads one again. A
+// home or a file Read did not see stops it, before anything is renamed and again at the end: it stays
+// as it is and is read by the next import. step is told after each change; its error stops.
 func (s *ImportSource) Retire(step func(string) error) error {
-	homes, err := s.codexHomes()
-	if err != nil {
+	if err := s.refuseUnread(s.read); err != nil {
 		return err
 	}
-	files := []string{filepath.Join(s.state, "vault.json"), filepath.Join(s.state, "runs.json")}
-	for _, home := range homes {
-		files = append(files, codexAuthPath(home))
-	}
-	for _, path := range files {
+	for _, path := range slices.Sorted(maps.Keys(s.read)) {
+		if strings.HasSuffix(path, imported) {
+			continue
+		}
 		if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
@@ -482,17 +509,22 @@ func (s *ImportSource) Retire(step func(string) error) error {
 			return err
 		}
 	}
+	homes, err := s.codexHomes()
+	if err != nil {
+		return err
+	}
 	for _, dir := range append(homes, s.state) {
 		if err := syncDirectory(dir); err != nil {
 			return err
 		}
 	}
-	return s.refuseCredentials()
+	return s.refuseUnread(nil) // every file that was read has its new name by now
 }
 
-// refuseCredentials lists both directories again: a file that came in meanwhile stops the import.
-func (s *ImportSource) refuseCredentials() error {
-	left, err := filepath.Glob(filepath.Join(s.state, "capture-pending-*.json"))
+// refuseUnread lists both directories again and refuses a pending capture, a home whose lock is not
+// held, and a credential or run file that is not among read.
+func (s *ImportSource) refuseUnread(read map[string]bool) error {
+	unread, err := filepath.Glob(filepath.Join(s.state, "capture-pending-*.json"))
 	if err != nil {
 		return err
 	}
@@ -500,20 +532,27 @@ func (s *ImportSource) refuseCredentials() error {
 	if err != nil {
 		return err
 	}
-	files := []string{filepath.Join(s.state, "vault.json")}
+	files := []string{filepath.Join(s.state, "vault.json"), filepath.Join(s.state, "runs.json")}
 	for _, home := range homes {
+		if !s.locked[home] {
+			unread = append(unread, home)
+		}
 		files = append(files, codexAuthPath(home))
 	}
 	for _, path := range files {
-		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
-			left = append(left, path)
+		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) && !read[path] {
+			unread = append(unread, path)
 		}
 	}
-	if len(left) > 0 {
-		return fmt.Errorf("credential files are there again (%s): something still writes to this installation; stop it and import again",
-			strings.Join(left, ", "))
+	if len(unread) > 0 {
+		return cameIn(unread...)
 	}
 	return nil
+}
+
+func cameIn(paths ...string) error {
+	return fmt.Errorf("%s came in while the installation was imported and stays as it is: stop what still writes to this installation and import again",
+		strings.Join(paths, ", "))
 }
 
 func syncDirectory(path string) error {

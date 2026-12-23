@@ -361,6 +361,45 @@ func TestImportStopsAtANewCredential(t *testing.T) {
 	}
 }
 
+// A home or a credential file that comes in after the installation was read stays as it is: before
+// anything is renamed, and at the end before the import completes.
+func TestImportRetiresOnlyWhatItRead(t *testing.T) {
+	for name, step := range map[string]string{"before the first file is retired": "replaced", "while files are retired": "vault.json"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, w := context.Background(), newWorld(t)
+			in := newInstallation(t, claudeVault)
+			store := w.importer()
+			late := filepath.Join(in.homes, "late@example.com")
+			vault := filepath.Join(in.state, "vault.json")
+			store.SetImportStep(func(at string) error {
+				if strings.HasSuffix(at, step) {
+					in.write(late, "auth.json", codexLogin)
+				}
+				return nil
+			})
+			err := in.run(store, false)
+			if err == nil || !strings.Contains(err.Error(), late) || !strings.Contains(err.Error(), "import again") {
+				t.Fatalf("the import: %v", err)
+			}
+			if body, err := os.ReadFile(filepath.Join(late, "auth.json")); err != nil || string(body) != codexLogin {
+				t.Fatalf("the login that came in: %q, %v", body, err)
+			}
+			if _, err := os.Lstat(vault); step == "replaced" && err != nil {
+				t.Fatalf("a file was renamed: %v", err)
+			}
+			if _, done, err := store.ImportedAt(ctx); err != nil || done {
+				t.Fatal("completed", done, err)
+			}
+			if err := in.run(w.importer(), false); err != nil {
+				t.Fatalf("again: %v", err)
+			}
+			if _, err := os.Lstat(filepath.Join(late, "auth.json.imported")); err != nil {
+				t.Fatalf("the login that came in was not retired by the second run: %v", err)
+			}
+		})
+	}
+}
+
 // A lock that is a link would truncate what it leads to.
 func TestImportTakesNoLockThroughALink(t *testing.T) {
 	for _, check := range []bool{true, false} {
