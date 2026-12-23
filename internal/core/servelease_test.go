@@ -81,8 +81,8 @@ func TestServeRefusesLapsedAndRevokedTokensBeforeUpstream(t *testing.T) {
 		t.Fatalf("%d requests upstream, %d runs", n, len(s.runs))
 	}
 	// A lookup that fails is no refusal of the token: a 503 to send again, nothing upstream.
-	s.keys.ResolveLease = func(context.Context, string) (string, string, time.Time, error) {
-		return "", "", time.Time{}, io.ErrUnexpectedEOF
+	s.keys.ResolveLease = func(context.Context, string) (LeaseGrant, error) {
+		return LeaseGrant{}, io.ErrUnexpectedEOF
 	}
 	if w := call(s, "POST", "/v1/messages", "vmt_one", nil); w.Code != 503 || w.Header().Get("Retry-After") != "1" || len(stub.requests()) != 0 {
 		t.Fatalf("an unreadable token: %d", w.Code)
@@ -229,10 +229,10 @@ func TestServeLeaseChecksAgainOnceInFlight(t *testing.T) {
 	s, stub := proxyServe(t, claudeLogins("a@x.io"), prefs{}, nil)
 	resolve := s.keys.ResolveLease
 	var calls int
-	s.keys.ResolveLease = func(ctx context.Context, text string) (string, string, time.Time, error) {
+	s.keys.ResolveLease = func(ctx context.Context, text string) (LeaseGrant, error) {
 		calls++
 		if calls == 2 { // revoked after the first check
-			return "", "", time.Time{}, ErrKeyRefused
+			return LeaseGrant{}, ErrKeyRefused
 		}
 		return resolve(ctx, text)
 	}

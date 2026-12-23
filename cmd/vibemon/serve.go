@@ -367,28 +367,32 @@ func newEngine(db *database.Database, repositories *repositorySet, services *ser
 func keyAdmission(services *serviceSet) *core.KeyAdmission {
 	return &core.KeyAdmission{
 		LooksLikeKey: service.LooksLikeAPIKey,
-		Resolve: func(ctx context.Context, text string) (string, string, error) {
+		Resolve: func(ctx context.Context, text string) (core.KeyGrant, error) {
 			userID, keyID, err := services.keys.ResolveForInference(ctx, text)
 			switch {
 			case errors.Is(err, auth.ErrUnauthenticated):
-				return "", "", core.ErrKeyRefused
+				return core.KeyGrant{}, core.ErrKeyRefused
 			case errors.Is(err, model.ErrForbidden):
-				return "", "", core.ErrKeyNotForInference
+				return core.KeyGrant{}, core.ErrKeyNotForInference
 			}
-			return userID, keyID, err
+			return core.KeyGrant{UserID: userID, KeyID: keyID}, err
 		},
 		LooksLikeLease: service.LooksLikeLeaseToken,
-		ResolveLease: func(ctx context.Context, text string) (string, string, time.Time, error) {
+		ResolveLease: func(ctx context.Context, text string) (core.LeaseGrant, error) {
 			userID, tokenID, until, err := services.leases.ResolveForProxy(ctx, text)
 			switch {
 			case errors.Is(err, auth.ErrUnauthenticated):
-				return "", "", time.Time{}, core.ErrKeyRefused
+				return core.LeaseGrant{}, core.ErrKeyRefused
 			case errors.Is(err, service.ErrLeaseLapsed):
-				return "", "", time.Time{}, core.ErrLeaseLapsed
+				return core.LeaseGrant{}, core.ErrLeaseLapsed
 			}
-			return userID, tokenID, until, err
+			return core.LeaseGrant{UserID: userID, TokenID: tokenID, Until: until}, err
 		},
 		Usable: services.pool.UsableAccounts,
+		// No grant carries a pool until the services know named pools.
+		PoolAccounts: func(context.Context, string) (map[string]bool, error) {
+			return nil, errors.New("named pools are not wired")
+		},
 	}
 }
 

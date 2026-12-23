@@ -27,14 +27,14 @@ func TestKeyAdmissionAnswersFromTheDatabase(t *testing.T) {
 	if !admission.LooksLikeKey(inference.key) || admission.LooksLikeKey("vmt_"+inference.key[4:]) {
 		t.Fatal("LooksLikeKey")
 	}
-	userID, keyID, err := admission.Resolve(ctx, inference.key)
-	if err != nil || userID != carolID || keyID == "" {
-		t.Fatalf("Resolve: %q %q %v", userID, keyID, err)
+	grant, err := admission.Resolve(ctx, inference.key)
+	if err != nil || grant.UserID != carolID || grant.KeyID == "" || grant.Pooled {
+		t.Fatalf("Resolve: %+v %v", grant, err)
 	}
-	if _, _, err := admission.Resolve(ctx, readOnly.key); !errors.Is(err, core.ErrKeyNotForInference) {
+	if _, err := admission.Resolve(ctx, readOnly.key); !errors.Is(err, core.ErrKeyNotForInference) {
 		t.Fatalf("a read key: %v", err)
 	}
-	if _, _, err := admission.Resolve(ctx, "vmk_00112233445566778899aabbccddeeff."+inference.key[37:]); !errors.Is(err, core.ErrKeyRefused) {
+	if _, err := admission.Resolve(ctx, "vmk_00112233445566778899aabbccddeeff."+inference.key[37:]); !errors.Is(err, core.ErrKeyRefused) {
 		t.Fatalf("an unknown key: %v", err)
 	}
 	if usable, err := admission.Usable(ctx, carolID); err != nil || len(usable) != 0 || usable == nil {

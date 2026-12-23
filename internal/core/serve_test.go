@@ -29,14 +29,14 @@ var serveNow = time.Unix(1_800_000_000, 0)
 // vmt_revoked is refused.
 func withLeases(a *KeyAdmission, now func() time.Time) *KeyAdmission {
 	a.LooksLikeLease = func(text string) bool { return strings.HasPrefix(text, "vmt_") }
-	a.ResolveLease = func(_ context.Context, text string) (string, string, time.Time, error) {
+	a.ResolveLease = func(_ context.Context, text string) (LeaseGrant, error) {
 		switch text {
 		case "vmt_lapsed":
-			return "", "", time.Time{}, ErrLeaseLapsed
+			return LeaseGrant{}, ErrLeaseLapsed
 		case "vmt_revoked":
-			return "", "", time.Time{}, ErrKeyRefused
+			return LeaseGrant{}, ErrKeyRefused
 		}
-		return "user-lease", strings.TrimPrefix(text, "vmt_"), now().Add(time.Hour), nil
+		return LeaseGrant{UserID: "user-lease", TokenID: strings.TrimPrefix(text, "vmt_"), Until: now().Add(time.Hour)}, nil
 	}
 	if a.LooksLikeKey == nil {
 		a.LooksLikeKey = func(string) bool { return false }
