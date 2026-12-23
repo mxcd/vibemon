@@ -983,7 +983,9 @@ remove the old one once `vibemon_seal_key_retirable` is 1.
 
 At a planned stop (a rollout, a drain, a deleted pod) requests are held or finished, also those that a standby passed on
 and that still wait for the provider's first byte. Only one whose body is still arriving when the handover is 2 s old, or
-that has to change its account after the handover, can get a 503 with `Retry-After`.
+that has to change its account after the handover, can get a 503 with `Retry-After`. A standby waits like that only after a
+planned handover: when the active one's time ran out (lost node, killed or frozen process), a passed request that has no
+answer yet gets a 503 at once.
 
 A replica that was told to end, a standby too, is not ready from then on and keeps its public listener for 5 s,
 passing requests on, so that none finds it gone before Kubernetes has taken it out of the Service. It exits only when
