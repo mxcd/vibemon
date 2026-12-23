@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -267,18 +268,25 @@ func refreshToken(refresh string) (OAuth, error) {
 // into into. Only a rejected grant means the account really needs a new login. Throttling and
 // server-side faults are temporary, and mislabelling them would send the user off to
 // re-authenticate an account that is perfectly fine.
+//
+// The grant goes out once, to the endpoint: without GetBody the transport cannot send it again, and
+// past the client nothing follows a redirect (or quotes its Location in an error), so a 3xx is an
+// unexpected status like any other. A refresh token sent twice is spent, sent elsewhere it is lost.
 func postToken(url string, grant map[string]string, into any) error {
 	payload, err := json.Marshal(grant)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(payload))
+	ctx, cancel := context.WithTimeout(context.Background(), httpClient.Timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
+	req.GetBody = nil
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	resp, err := httpClient.Do(req)
+	resp, err := http.DefaultTransport.RoundTrip(req)
 	if err != nil {
 		return err
 	}
