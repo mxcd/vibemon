@@ -23,7 +23,6 @@ var version = "dev"
 // Version is the version of this build.
 func Version() string { return version }
 
-// Main runs the command line os.Args names; a bare vibemon runs the app.
 // refuseOnReplica: beside a shared serve (VIBEMON_SEAL_KEYS) the accounts are not in files, so a verb
 // would read and write beside the state the replicas use.
 func refuseOnReplica(verb string) error {
@@ -34,12 +33,22 @@ func refuseOnReplica(verb string) error {
 	if os.Getenv("VIBEMON_SEAL_KEYS") == "" {
 		return nil
 	}
-	return fmt.Errorf("vibemon %s: the accounts of a shared serve (VIBEMON_SEAL_KEYS) are managed in its dashboard", verb)
+	return fmt.Errorf("%s: the accounts of a shared serve (VIBEMON_SEAL_KEYS) are managed in its dashboard", strings.TrimSpace("vibemon "+verb))
 }
 
+// bare is a vibemon without a verb: it runs the app, which reads and writes the accounts in files
+// like the verbs do.
+func bare(app func() error) error {
+	if err := refuseOnReplica(""); err != nil {
+		return err
+	}
+	return app()
+}
+
+// Main runs the command line os.Args names; a bare vibemon runs the app.
 func Main() {
 	if len(os.Args) < 2 {
-		if err := runApp(); err != nil {
+		if err := bare(runApp); err != nil {
 			log.Fatalf("vibemon: %v", err)
 		}
 		return
