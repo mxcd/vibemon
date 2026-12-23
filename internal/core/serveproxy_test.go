@@ -384,13 +384,14 @@ func TestFreshOAuthUsesWhatChangedUnderTheLock(t *testing.T) {
 	v["u-a@x.io"].OAuth.ExpiresAt = time.Now().Add(-time.Minute).UnixMilli() // expired: both wait for the lock
 	saveVault(v)
 	calls := claudeTokenEndpoint(t)
+	id := filingID(t, "u-a@x.io")
 	var wg sync.WaitGroup
 	got := make([]string, 2)
 	for i := range 2 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			o, err := freshOAuth("u-a@x.io", "tok-a@x.io", false)
+			o, err := freshOAuth("u-a@x.io", id, "tok-a@x.io", false)
 			if err != nil {
 				t.Error(err)
 			}
@@ -413,16 +414,17 @@ func TestFreshOAuthDoesNotWaitForANearExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	o, err := freshOAuth("u-a@x.io", "tok-a@x.io", false)
+	o, err := freshOAuth("u-a@x.io", filingID(t, "u-a@x.io"), "tok-a@x.io", false)
 	if err != nil || o.AccessToken != "tok-a@x.io" || *calls != 0 {
 		t.Fatalf("a near expiry goes out as it is: %v %v, %d refreshes", o.AccessToken, err, *calls)
 	}
 	// An expired one waits for the lock, then refreshes.
 	v["u-a@x.io"].OAuth.ExpiresAt = time.Now().Add(-time.Minute).UnixMilli()
 	saveVault(v)
+	id := filingID(t, "u-a@x.io")
 	done := make(chan string, 1)
 	go func() {
-		o, _ := freshOAuth("u-a@x.io", "tok-a@x.io", false)
+		o, _ := freshOAuth("u-a@x.io", id, "tok-a@x.io", false)
 		done <- o.AccessToken
 	}()
 	select {
@@ -446,7 +448,7 @@ func TestFreshOAuthRefusesWithoutTheLock(t *testing.T) {
 	if err := os.Mkdir(lock, 0o700); err != nil { // a directory cannot be opened read-write
 		t.Fatal(err)
 	}
-	if _, err := freshOAuth("u-a@x.io", "tok-a@x.io", true); err == nil || *calls != 0 {
+	if _, err := freshOAuth("u-a@x.io", filingID(t, "u-a@x.io"), "tok-a@x.io", true); err == nil || *calls != 0 {
 		t.Fatalf("without the lock nothing may refresh: %v, %d refreshes", err, *calls)
 	}
 }

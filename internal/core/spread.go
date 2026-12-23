@@ -274,6 +274,10 @@ func (s *server) startWindow(ctx context.Context, a *Account) error {
 	if err != nil {
 		return err
 	}
+	// After the credential: the schedule was planned from a vault read that may be minutes old.
+	if err := mustBeFiled(a); err != nil {
+		return err
+	}
 	if codexTokenStale(auth.Tokens.AccessToken, s.now()) {
 		return fmt.Errorf("its token is about to expire: after the next poll's refresh")
 	}

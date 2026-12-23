@@ -187,6 +187,13 @@ func codexTokenStale(token string, now time.Time) bool {
 // same home can still race this refresh; the re-read only narrows the window. Upgrade path: none
 // short of codex honouring a lock, which is why the proxy refreshes only near expiry or on a 401.
 func refreshCodexAuth(home, stale string, now time.Time) (codexAuth, error) {
+	return refreshCodexAuthIf(home, stale, now, func() error { return nil })
+}
+
+// refreshCodexAuthIf is refreshCodexAuth if still answers nil under the home's lock, before anything
+// is read or spent: serve asks there whether the home is still the account it picked. It must not take
+// vault.lock, which the poll takes before the home's.
+func refreshCodexAuthIf(home, stale string, now time.Time, still func() error) (codexAuth, error) {
 	if isOwnCodexHome(home) {
 		return codexAuth{}, fmt.Errorf("%s is the interactive login and is never refreshed by vibemon", home)
 	}
@@ -195,6 +202,9 @@ func refreshCodexAuth(home, stale string, now time.Time) (codexAuth, error) {
 		return codexAuth{}, err
 	}
 	defer release()
+	if err := still(); err != nil {
+		return codexAuth{}, err
+	}
 	path := filepath.Join(home, "auth.json")
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -464,6 +474,9 @@ func registerCodex(v Vault, home string) (*Account, Usage, error) {
 	}
 	key := codexKey(r.Email)
 	a, known := v[key]
+	if err := codexEntryFree(v, key); err != nil {
+		return nil, Usage{}, err
+	}
 	if !known {
 		a = &Account{UUID: key, CapturedAt: time.Now()}
 		v[key] = a
@@ -478,6 +491,15 @@ func registerCodex(v Vault, home string) (*Account, Usage, error) {
 		appendCodexOrder(key)
 	}
 	return a, r.normalize(time.Now()), nil
+}
+
+// codexEntryFree refuses a ChatGPT login whose vault key is held by an entry of another kind: it
+// would take over that entry's filing id and with it its named pools.
+func codexEntryFree(v Vault, key string) error {
+	if a := v[key]; a != nil && a.Kind != kindCodex {
+		return fmt.Errorf("%s is filed as another kind of account: remove it first", key)
+	}
+	return nil
 }
 
 // adoptCodexAuth files the ChatGPT login of an auth.json read from stdin (vibemon codex add
@@ -545,8 +567,14 @@ func adoptCodexAuthAs(raw []byte, asked string, check Admit, replaced func(home 
 		if err := check(codexKey(r.Email), vaultHolds); err != nil {
 			return "", err
 		}
+		if err := codexEntryFree(v, codexKey(r.Email)); err != nil {
+			return "", err
+		}
 	} else if v, err := loadVault(); err == nil {
 		vaultHolds = v[codexKey(r.Email)] != nil
+		if err := codexEntryFree(v, codexKey(r.Email)); err != nil {
+			return "", err
+		}
 	}
 	home = codexHome(r.Email)
 	var overwritten []byte // the login this adopt wrote over, put back when it fails afterwards

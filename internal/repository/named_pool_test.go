@@ -130,17 +130,14 @@ func TestNamedPoolMembersAndKeys(t *testing.T) {
 		if err := pools.ForgetAccount(ctx, one); err != nil {
 			t.Fatal(err)
 		}
-		if accounts, err := pools.AccountsOfPool(ctx, fast.ID); err != nil || len(accounts) != 1 || !accounts[two] {
-			t.Fatalf("AccountsOfPool = %v, %v", accounts, err)
+		if members, err := pools.Members(ctx); err != nil || len(members) != 1 || members[0].AccountID != two {
+			t.Fatalf("Members after forgetting one = %+v, %v", members, err)
 		}
 		if removed, err := pools.RemoveAccount(ctx, fast.ID, two); err != nil || !removed {
 			t.Fatalf("remove: %v, %v", removed, err)
 		}
 		if removed, err := pools.RemoveAccount(ctx, fast.ID, two); err != nil || removed {
 			t.Fatalf("a second remove: %v, %v", removed, err)
-		}
-		if accounts, err := pools.AccountsOfPool(ctx, fast.ID); err != nil || accounts == nil || len(accounts) != 0 {
-			t.Fatalf("an empty pool is an empty map: %v, %v", accounts, err)
 		}
 
 		authorization := func(pool *model.NamedPool) *model.PoolKey {
@@ -170,9 +167,36 @@ func TestNamedPoolMembersAndKeys(t *testing.T) {
 			t.Fatalf("a second remove: %v, %v", removed, err)
 		}
 
+		// a pool's accounts are answered only to who is authorized on it, in the same read
+		if accounts, err := pools.AccountsForKey(ctx, fast.ID, key.ID); err != nil || accounts == nil || len(accounts) != 0 {
+			t.Fatalf("an empty pool is an empty map: %v, %v", accounts, err)
+		}
+		for what, get := range map[string]func() (map[string]bool, error){
+			"a withdrawn key":   func() (map[string]bool, error) { return pools.AccountsForKey(ctx, large.ID, key.ID) },
+			"a key without it":  func() (map[string]bool, error) { return pools.AccountsForKey(ctx, fast.ID, plain.ID) },
+			"a lease of nobody": func() (map[string]bool, error) { return pools.AccountsForLease(ctx, fast.ID, uuid.NewString()) },
+		} {
+			if accounts, err := get(); !errors.Is(err, model.ErrNotFound) {
+				t.Fatalf("%s: %v, %v", what, accounts, err)
+			}
+		}
+
 		// a deleted pool takes its members and authorizations, and leaves the key pooled
 		if _, err := pools.AddAccount(ctx, member(fast, one)); err != nil {
 			t.Fatal(err)
+		}
+		if accounts, err := pools.AccountsForKey(ctx, fast.ID, key.ID); err != nil || len(accounts) != 1 || !accounts[one] {
+			t.Fatalf("AccountsForKey = %v, %v", accounts, err)
+		}
+		other := newKey(t, r, ada.ID, 4, true, model.ScopeInference)
+		if _, err := pools.AddKey(ctx, &model.PoolKey{PoolID: fast.ID, APIKeyID: other.ID, CreatedBy: ada.ID, CreatedAt: at}); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.keys.Revoke(ctx, ada.ID, other.ID, at); err != nil {
+			t.Fatal(err)
+		}
+		if accounts, err := pools.AccountsForKey(ctx, fast.ID, other.ID); !errors.Is(err, model.ErrNotFound) {
+			t.Fatalf("a revoked key: %v, %v", accounts, err)
 		}
 		if err := pools.Delete(ctx, fast.ID); err != nil {
 			t.Fatal(err)
@@ -212,6 +236,11 @@ func TestPoolOpenToUser(t *testing.T) {
 			t.Helper()
 			if got, err := pools.OpenToUser(ctx, fast.ID, ada.ID); err != nil || got != want {
 				t.Fatalf("%s: open %v, %v; want %v", when, got, err, want)
+			}
+			// The read of the pool's accounts for a lease is authorized the same way.
+			accounts, err := pools.AccountsForLease(ctx, fast.ID, ada.ID)
+			if want != (err == nil && accounts != nil) || !want && !errors.Is(err, model.ErrNotFound) {
+				t.Fatalf("%s: accounts %v, %v; want open %v", when, accounts, err, want)
 			}
 		}
 		on(newKey(t, r, bob.ID, 1, true, model.ScopeLease))

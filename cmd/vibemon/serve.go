@@ -406,8 +406,21 @@ func keyAdmission(services *serviceSet) *core.KeyAdmission {
 			}
 			return grant, err
 		},
-		Usable:       services.pool.UsableAccounts,
-		PoolAccounts: services.namedPools.AccountsOf,
+		Usable: services.pool.UsableAccounts,
+		KeyPoolAccounts: func(ctx context.Context, poolID, keyID string) (map[string]bool, error) {
+			accounts, err := services.namedPools.AccountsForKey(ctx, poolID, keyID)
+			if errors.Is(err, service.ErrPoolClosed) {
+				return nil, core.ErrPoolClosed
+			}
+			return accounts, err
+		},
+		LeasePoolAccounts: func(ctx context.Context, poolID, userID string) (map[string]bool, error) {
+			accounts, err := services.namedPools.AccountsForLease(ctx, poolID, userID)
+			if errors.Is(err, service.ErrLeasePool) {
+				return nil, core.ErrLeasePool
+			}
+			return accounts, err
+		},
 	}
 }
 

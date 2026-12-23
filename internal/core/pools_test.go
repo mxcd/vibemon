@@ -3,6 +3,8 @@ package core
 import (
 	"context"
 	"errors"
+	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,19 +16,40 @@ import (
 )
 
 // poolBase stands in for the database behind named pools: what each key grants, and which accounts each
-// pool holds. Pool ids are "id-<name>".
+// pool holds. Pool ids are "id-<name>". As the database does, it answers a pool's accounts only to who
+// is authorized on it at that moment.
 type poolBase struct {
 	mu      sync.Mutex
 	grants  map[string]KeyGrant
 	members map[string]map[string]bool
+	closed  map[string]bool // pools closed to leases
 	reads   int
+	before  func() // runs ahead of a read of a pool's accounts
+}
+
+// accounts answers the pool's accounts to whoever allowed says may use it, else refusal.
+func (p *poolBase) accounts(id string, allowed func() bool, refusal error) (map[string]bool, error) {
+	if p.before != nil {
+		p.before()
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.reads++
+	if !allowed() {
+		return nil, refusal
+	}
+	members := map[string]bool{}
+	for k := range p.members[id] {
+		members[k] = true
+	}
+	return members, nil
 }
 
 func pool(name string) PoolRef { return PoolRef{ID: "id-" + name, Name: name} }
 
 // admitPools gives s the keys of grants ("vmk_<key id>"), each of a user of its own.
 func admitPools(s *server, grants map[string][]string) *poolBase {
-	p := &poolBase{grants: map[string]KeyGrant{}, members: map[string]map[string]bool{}}
+	p := &poolBase{grants: map[string]KeyGrant{}, members: map[string]map[string]bool{}, closed: map[string]bool{}}
 	for key, pools := range grants {
 		g := KeyGrant{UserID: "user-" + key, KeyID: key, Pooled: true}
 		for _, name := range pools {
@@ -47,15 +70,13 @@ func admitPools(s *server, grants map[string][]string) *poolBase {
 		Usable: func(context.Context, string) (map[string]bool, error) {
 			return nil, errors.New("a pooled request must not ask what its user may use")
 		},
-		PoolAccounts: func(_ context.Context, id string) (map[string]bool, error) {
-			p.mu.Lock()
-			defer p.mu.Unlock()
-			p.reads++
-			members := map[string]bool{}
-			for k := range p.members[id] {
-				members[k] = true
-			}
-			return members, nil
+		KeyPoolAccounts: func(_ context.Context, id, keyID string) (map[string]bool, error) {
+			return p.accounts(id, func() bool {
+				return slices.ContainsFunc(p.grants["vmk_"+keyID].Pools, func(r PoolRef) bool { return r.ID == id })
+			}, ErrPoolClosed)
+		},
+		LeasePoolAccounts: func(_ context.Context, id, _ string) (map[string]bool, error) {
+			return p.accounts(id, func() bool { return !p.closed[id] }, ErrLeasePool)
 		},
 	}, time.Now)
 	return p
@@ -250,67 +271,161 @@ func TestPoolHeaderDoesNotLeaveAndRunsArePerPool(t *testing.T) {
 	}
 }
 
+// removeAccount drops the entry as `vibemon remove` does: the server's cached ranking still holds it.
+func removeAccount(t *testing.T, key string) Vault {
+	t.Helper()
+	v, err := loadVault()
+	if err == nil {
+		err = forget(v, key)
+	}
+	if err == nil {
+		v, err = loadVault()
+	}
+	if err != nil {
+		t.Error(err)
+		return Vault{}
+	}
+	return v
+}
+
+// The accounts that are removed and filed again, each as the command that files it does it. The codex
+// login comes back with a token about to expire, which the proxy would refresh at once.
+func fileLoginAgain(t *testing.T) {
+	var profile Profile
+	profile.Account.UUID, profile.Account.Email = "u-a@x.io", "a@x.io"
+	if _, err := fileLogin(profile, OAuth{AccessToken: "NEW", RefreshToken: "rt-new", ExpiresAt: time.Now().Add(6 * time.Hour).UnixMilli()},
+		"", nil); err != nil {
+		t.Error(err)
+	}
+}
+
+// refilings removes an account and files another under its name.
+var refilings = map[string]func(t *testing.T){
+	"claude login": func(t *testing.T) {
+		removeAccount(t, "u-a@x.io")
+		fileLoginAgain(t)
+	},
+	"setup token": func(t *testing.T) {
+		if _, err := addHeadlessToken(removeAccount(t, "t@x.io"), "t@x.io", "sk-ant-oat01-new"); err != nil {
+			t.Error(err)
+		}
+	},
+	"api key": func(t *testing.T) {
+		if _, err := addKey(removeAccount(t, "key:k1"), kindClaude, "k1", "sk-ant-api03-new", -1); err != nil {
+			t.Error(err)
+		}
+	},
+	"codex login": func(t *testing.T) {
+		removeAccount(t, "codex:gpt@x.io")
+		if _, err := adoptCodexAuth(codexAuthJSON(expiringCodexToken()), ""); err != nil {
+			t.Error(err)
+		}
+	},
+}
+
+func expiringCodexToken() string { return fakeJWT("NEW", time.Now().Add(time.Minute)) }
+
+func codexAuthJSON(access string) []byte {
+	return []byte(`{"auth_mode":"chatgpt","tokens":{"id_token":"id-2","access_token":"` + access +
+		`","refresh_token":"rt-2","account_id":"acct-2"},"last_refresh":"2026-12-01T08:00:00Z"}`)
+}
+
+// codexEndpoints stands in for the usage endpoint, which names every login gpt@x.io, and counts the
+// refreshes.
+func codexEndpoints(t *testing.T) *int {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, `{"email":"gpt@x.io","plan_type":"pro","rate_limit":{}}`)
+	}))
+	t.Cleanup(srv.Close)
+	old := codexUsageURL
+	codexUsageURL = srv.URL
+	t.Cleanup(func() { codexUsageURL = old })
+	return tokenServer(t, http.StatusOK, `{"access_token":"`+fakeJWT("REFRESHED", time.Now().Add(time.Hour))+`","refresh_token":"rt-3"}`)
+}
+
 // An account removed and filed again under its name is another one: whatever the ranking still holds,
-// its new credential is not sent for a pool, at the first attempt or after a refresh.
+// its new credential is neither sent nor refreshed for a pool, at once, after a restart, or after a
+// refusal or a move.
 func TestAccountFiledAgainIsNotInThePool(t *testing.T) {
-	far := time.Now().Add(6 * time.Hour).UnixMilli()
 	for name, c := range map[string]struct {
 		kind, key string
 		account   *Account
-		replace   func(t *testing.T, a *Account)
 	}{
-		"claude login": {kindClaude, "u-a@x.io", claudeLogins("a@x.io")["u-a@x.io"], func(_ *testing.T, a *Account) {
-			a.OAuth = OAuth{AccessToken: "NEW", RefreshToken: "rt-new", ExpiresAt: far}
-		}},
-		"setup token": {kindClaude, "t@x.io", &Account{UUID: "t@x.io", Email: "t@x.io", HeadlessToken: "sk-ant-oat01-old"},
-			func(_ *testing.T, a *Account) { a.HeadlessToken = "NEW" }},
-		"api key": {kindClaude, "key:k1", &Account{UUID: "key:k1", Email: "k1", APIKey: "sk-ant-api03-old"},
-			func(_ *testing.T, a *Account) { a.APIKey = "NEW" }},
-		"codex login": {kindCodex, "codex:gpt@x.io", codexVault()["codex:gpt@x.io"], func(t *testing.T, _ *Account) {
-			writeCodexAuth(t, codexHome("gpt@x.io"), "NEW")
-		}},
+		"claude login": {kindClaude, "u-a@x.io", claudeLogins("a@x.io")["u-a@x.io"]},
+		"setup token":  {kindClaude, "t@x.io", &Account{UUID: "t@x.io", Email: "t@x.io", HeadlessToken: "sk-ant-oat01-old"}},
+		"api key":      {kindClaude, "key:k1", &Account{UUID: "key:k1", Email: "k1", APIKey: "sk-ant-api03-old"}},
+		"codex login":  {kindCodex, "codex:gpt@x.io", codexVault()["codex:gpt@x.io"]},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, stub := proxyServe(t, Vault{c.key: c.account}, prefs{Order: []string{c.key}, CodexOrder: []string{c.key}}, nil)
 			codexLogins(t, map[string]string{"gpt@x.io": "CODEX-OLD"})
+			refreshes := codexEndpoints(t)
 			p := admitPools(s, map[string][]string{"k": {"fast"}})
 			p.hold(t, "fast", c.key)
 			if w := ask(s, "k", c.kind, nil); w.Code != 200 {
 				t.Fatalf("%d %s", w.Code, w.Body)
 			}
-			refile(t, c.key, func(a *Account) { c.replace(t, a) }) // the ranking still holds the old filing
-			w := ask(s, "k", c.kind, nil)
-			if w.Code != http.StatusServiceUnavailable || len(stub.requests()) != 1 {
-				t.Fatalf("%d, sent %v", w.Code, sent(stub))
+			old := filingID(t, c.key)
+			refilings[name](t)
+			if filingID(t, c.key) == old {
+				t.Fatal("filed again under its old id")
+			}
+			restarted := newServer(s.cfg)
+			restarted.keys, restarted.upstream = s.keys, s.upstream
+			for what, server := range map[string]*server{"running": s, "restarted": restarted} {
+				if what == "restarted" {
+					if err := restarted.loadState(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if w := ask(server, "k", c.kind, nil); w.Code != http.StatusServiceUnavailable || len(stub.requests()) != 1 || *refreshes != 0 {
+					t.Fatalf("%s: %d, sent %v, %d refreshes", what, w.Code, sent(stub), *refreshes)
+				}
 			}
 			// An admin who puts the new filing in the pool opens it.
 			p.hold(t, "fast", c.key)
-			if w := ask(s, "k", c.kind, nil); w.Code != 200 {
+			if w := ask(restarted, "k", c.kind, nil); w.Code != 200 {
 				t.Fatalf("the new filing in the pool: %d %s", w.Code, w.Body)
 			}
 		})
 	}
-	t.Run("after a refresh", func(t *testing.T) {
-		s, stub := proxyServe(t, claudeLogins("a@x.io"), prefs{}, map[string]http.HandlerFunc{
-			"tok-a@x.io": func(w http.ResponseWriter, _ *http.Request) {
-				refile(t, "u-a@x.io", func(a *Account) { a.OAuth = OAuth{AccessToken: "NEW", RefreshToken: "rt-new", ExpiresAt: far} })
-				w.WriteHeader(http.StatusUnauthorized)
-			}})
-		claudeTokenEndpoint(t)
-		p := admitPools(s, map[string][]string{"k": {"fast"}})
-		p.hold(t, "fast", "u-a@x.io")
-		if w := ask(s, "k", kindClaude, nil); w.Code != http.StatusServiceUnavailable || len(stub.requests()) != 1 {
-			t.Fatalf("%d, sent %v", w.Code, sent(stub))
-		}
-		st := readFleet()
-		if b, benched := st.benched("u-a@x.io"); benched {
-			t.Fatalf("the new filing is benched for the old one's refusal: %+v", b)
-		}
-	})
+	for name, c := range map[string]struct {
+		key     string
+		account *Account
+		sent    string
+	}{
+		"refused after a login was sent":    {"u-a@x.io", claudeLogins("a@x.io")["u-a@x.io"], "tok-a@x.io"},
+		"refused after an API key was sent": {"key:k1", &Account{UUID: "key:k1", Email: "k1", APIKey: "sk-ant-api03-old"}, "sk-ant-api03-old"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			refiling := "claude login"
+			if c.key == "key:k1" {
+				refiling = "api key"
+			}
+			s, stub := proxyServe(t, Vault{c.key: c.account}, prefs{Order: []string{c.key}}, map[string]http.HandlerFunc{
+				c.sent: func(w http.ResponseWriter, _ *http.Request) {
+					refilings[refiling](t)
+					w.WriteHeader(http.StatusUnauthorized)
+				}})
+			claudeRefreshes := claudeTokenEndpoint(t)
+			p := admitPools(s, map[string][]string{"k": {"fast"}})
+			p.hold(t, "fast", c.key)
+			if w := ask(s, "k", kindClaude, nil); w.Code != http.StatusServiceUnavailable || len(stub.requests()) != 1 || *claudeRefreshes != 0 {
+				t.Fatalf("%d, sent %v, %d refreshes", w.Code, sent(stub), *claudeRefreshes)
+			}
+			st := readFleet()
+			if b, benched := st.benched(c.key); benched || !s.benchedHere[c.key].IsZero() {
+				t.Fatalf("the new filing is benched for the old one's refusal: %+v %v", b, s.benchedHere[c.key])
+			}
+		})
+	}
 	t.Run("after a move", func(t *testing.T) {
 		s, stub := proxyServe(t, claudeLogins("a@x.io", "b@x.io"), ordered(nil, "a@x.io", "b@x.io"), map[string]http.HandlerFunc{
 			"tok-a@x.io": func(w http.ResponseWriter, r *http.Request) {
-				refile(t, "u-b@x.io", func(a *Account) { a.OAuth = OAuth{AccessToken: "NEW", RefreshToken: "rt-new", ExpiresAt: far} })
+				refile(t, "u-b@x.io", func(a *Account) {
+					a.OAuth = OAuth{AccessToken: "NEW", RefreshToken: "rt-new", ExpiresAt: time.Now().Add(6 * time.Hour).UnixMilli()}
+				})
 				limit429(w, r)
 			}})
 		p := admitPools(s, map[string][]string{"k": {"fast"}})
@@ -319,6 +434,151 @@ func TestAccountFiledAgainIsNotInThePool(t *testing.T) {
 			t.Fatalf("%d, sent %v", w.Code, sent(stub))
 		}
 	})
+}
+
+// Without a pool too, the login of an account filed anew is not refreshed for the old filing: the run
+// moves on.
+func TestFiledAgainIsNotRefreshedWithoutAPool(t *testing.T) {
+	v := codexVault()
+	v["codex:two@x.io"] = &Account{UUID: "codex:two@x.io", Email: "two@x.io", Kind: kindCodex}
+	s, stub := proxyServe(t, v, prefs{CodexOrder: []string{"codex:gpt@x.io", "codex:two@x.io"}}, nil)
+	codexLogins(t, map[string]string{"gpt@x.io": "CODEX-OLD", "two@x.io": "CODEX-TWO"})
+	refreshes := codexEndpoints(t)
+	if w := send(s, kindCodex, 1); w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	refilings["codex login"](t)
+	if w := send(s, kindCodex, 1); w.Code != 200 || *refreshes != 0 {
+		t.Fatalf("%d %s, %d refreshes", w.Code, w.Body, *refreshes)
+	}
+	if got := strings.Join(sent(stub), " "); got != "CODEX-OLD CODEX-TWO" {
+		t.Fatalf("sent %s", got)
+	}
+}
+
+// The same comparison guards a claude refresh, the weekly window's prompt and what is written about an
+// answer.
+func TestFiledAgainIsLeftAlone(t *testing.T) {
+	s, stub := proxyServe(t, Vault{
+		"u-a@x.io":       claudeLogins("a@x.io")["u-a@x.io"],
+		"t@x.io":         {UUID: "t@x.io", Email: "t@x.io", HeadlessToken: "sk-ant-oat01-old"},
+		"codex:gpt@x.io": codexVault()["codex:gpt@x.io"],
+	}, prefs{}, nil)
+	codexLogins(t, map[string]string{"gpt@x.io": "CODEX-OLD"})
+	codexRefreshes := codexEndpoints(t)
+	claudeRefreshes := claudeTokenEndpoint(t)
+	picked, err := loadVault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, refiling := range []string{"claude login", "setup token", "codex login"} {
+		refilings[refiling](t)
+	}
+
+	login := picked["u-a@x.io"]
+	if _, err := freshOAuth(login.UUID, login.ID, "NEW", true); !errors.Is(err, errFiledAnew) || *claudeRefreshes != 0 {
+		t.Errorf("a claude refresh: %v, %d refreshes", err, *claudeRefreshes)
+	}
+	if err := s.startWindow(context.Background(), picked["codex:gpt@x.io"]); !errors.Is(err, errFiledAnew) || len(stub.requests()) != 0 || *codexRefreshes != 0 {
+		t.Errorf("a window's prompt: %v, sent %v", err, sent(stub))
+	}
+	s.bench(login, time.Now().Add(time.Hour), "5h limit")
+	answer := &http.Response{Header: http.Header{"Anthropic-Ratelimit-Unified-5h-Utilization": {"1"}}}
+	s.standingFromHeaders(picked["t@x.io"], answer)
+	st := readFleet()
+	if b, benched := st.benched("u-a@x.io"); benched || !s.benchedHere["u-a@x.io"].IsZero() {
+		t.Errorf("benched: %+v", b)
+	}
+	if u, written := st.Usage["t@x.io"]; written {
+		t.Errorf("a standing written: %+v", u)
+	}
+}
+
+// Who loses the pool between the first resolution of the request and the read of its accounts is
+// answered nothing of it, whatever is put in meanwhile.
+func TestPoolWithdrawnBeforeItsAccountsAreRead(t *testing.T) {
+	s, stub := proxyServe(t, claudeLogins("a@x.io", "b@x.io"), ordered(nil, "a@x.io", "b@x.io"), nil)
+	p := admitPools(s, map[string][]string{"k": {"fast"}})
+	p.hold(t, "fast", "u-a@x.io")
+	added := filingID(t, "u-b@x.io")
+	withdraw := func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.grants["vmk_k"] = KeyGrant{UserID: "user-k", KeyID: "k", Pooled: true}
+		p.closed["id-fast"] = true
+		p.members["id-fast"] = map[string]bool{added: true}
+	}
+	p.before = withdraw
+	if w := ask(s, "k", kindClaude, nil); w.Code != http.StatusForbidden || len(stub.requests()) != 0 {
+		t.Errorf("a key: %d %s, sent %v", w.Code, w.Body, sent(stub))
+	}
+	fast := pool("fast")
+	s.keys.ResolveLease = func(context.Context, string) (LeaseGrant, error) {
+		return LeaseGrant{UserID: "user-lease", TokenID: "one", Until: time.Now().Add(time.Hour), Pool: &fast}, nil
+	}
+	w := call(s, "POST", "/v1/messages", "vmt_one", nil)
+	if w.Code != http.StatusUnauthorized || !strings.Contains(w.Body.String(), "the lease's pool may not be used any more") || len(stub.requests()) != 0 {
+		t.Errorf("a lease: %d %s, sent %v", w.Code, w.Body, sent(stub))
+	}
+}
+
+// A ':' in the address of a token-only entry would make it the entry of a ChatGPT login, and a login
+// never takes over an entry of another kind: either way the filing, with its named pools, would pass to
+// another account.
+func TestKindsDoNotTakeOverAnEntry(t *testing.T) {
+	sandbox(t)
+	codexHomes(t)
+	codexEndpoints(t)
+	load := func() Vault {
+		t.Helper()
+		v, err := loadVault()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	if _, err := addHeadlessToken(load(), "codex:gpt@x.io", "sk-ant-oat01-a"); err == nil {
+		t.Error("a token entry under a codex key, the token first")
+	}
+	// An entry filed before that was refused.
+	v := load()
+	v["codex:gpt@x.io"] = &Account{UUID: "codex:gpt@x.io", Email: "codex:gpt@x.io", HeadlessToken: "sk-ant-oat01-a"}
+	if err := saveVault(v); err != nil {
+		t.Fatal(err)
+	}
+	id := filingID(t, "codex:gpt@x.io")
+	auth := codexAuthJSON(fakeJWT("a", time.Now().Add(time.Hour)))
+	for name, check := range map[string]Admit{"the CLI's way": nil, "the server's way": func(string, bool) error { return nil }} {
+		if _, err := adoptCodexAuthAs(auth, "", check, nil); err == nil {
+			t.Errorf("%s: a login took over a token entry", name)
+		}
+		if _, err := os.Stat(codexHome("gpt@x.io")); !os.IsNotExist(err) {
+			t.Errorf("%s: the home was written: %v", name, err)
+		}
+	}
+	writeCodexAuth(t, codexHome("gpt@x.io"), "CODEX-A")
+	if _, _, err := registerCodex(load(), codexHome("gpt@x.io")); err == nil {
+		t.Error("codex add took over a token entry")
+	}
+	if got := load()["codex:gpt@x.io"]; got.ID != id || got.Kind == kindCodex {
+		t.Errorf("the token entry was changed: %+v", got.Kind)
+	}
+
+	removeAccount(t, "codex:gpt@x.io")
+	if _, _, err := registerCodex(load(), codexHome("gpt@x.io")); err != nil {
+		t.Fatal(err)
+	}
+	login := filingID(t, "codex:gpt@x.io")
+	if _, err := addHeadlessToken(load(), "codex:gpt@x.io", "sk-ant-oat01-b"); err == nil || load()["codex:gpt@x.io"].HeadlessToken != "" {
+		t.Error("a token entry over a codex login, the login first")
+	}
+	// A second sign-in of a filed login keeps its filing.
+	if _, _, err := registerCodex(load(), codexHome("gpt@x.io")); err != nil {
+		t.Fatal(err)
+	}
+	if got := filingID(t, "codex:gpt@x.io"); got != login {
+		t.Errorf("a second codex sign-in: %s, was %s", got, login)
+	}
 }
 
 // A codex run keeps its sort, login or key, only while its account may still be used.
@@ -345,8 +605,12 @@ func TestNoAccountUntilOfThePool(t *testing.T) {
 	p := admitPools(s, map[string][]string{"k": {"fast"}})
 	p.hold(t, "fast", "u-b@x.io")
 	soon, later := time.Now().Add(time.Hour), time.Now().Add(5*time.Hour)
-	s.bench(&Account{UUID: "u-a@x.io"}, soon, "5h limit")
-	s.bench(&Account{UUID: "u-b@x.io"}, later, "5h limit")
+	v, err := loadVault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.bench(v["u-a@x.io"], soon, "5h limit")
+	s.bench(v["u-b@x.io"], later, "5h limit")
 	w := ask(s, "k", kindClaude, nil)
 	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), later.UTC().Format("2006-01-02 15:04 UTC")) {
 		t.Fatalf("%d %s, want %s", w.Code, w.Body, later.UTC().Format("15:04"))
@@ -404,7 +668,8 @@ func TestLeasePool(t *testing.T) {
 	}
 }
 
-// What cannot be read is a 503 to send again, never a 401 that makes a harness drop its key.
+// What cannot be read is a 503 to send again, never a 401 that makes a harness drop its key. Before a
+// credential checked out, the log names nothing the client sent.
 func TestPoolDatabaseAwayIsNot401(t *testing.T) {
 	s, stub := proxyServe(t, claudeLogins("a@x.io"), prefs{}, nil)
 	admitPools(s, map[string][]string{"k": {"fast"}})
@@ -416,12 +681,21 @@ func TestPoolDatabaseAwayIsNot401(t *testing.T) {
 			t.Errorf("%s: %d %s", what, w.Code, w.Body)
 		}
 	}
-	s.keys.PoolAccounts = func(context.Context, string) (map[string]bool, error) { return nil, away }
+	s.keys.KeyPoolAccounts = func(context.Context, string, string) (map[string]bool, error) { return nil, away }
 	check("the pool")
-	s.keys.PoolAccounts = func(context.Context, string) (map[string]bool, error) { return nil, nil }
+	s.keys.KeyPoolAccounts = func(context.Context, string, string) (map[string]bool, error) { return nil, nil }
 	check("a nil pool")
 	s.keys.Resolve = func(context.Context, string) (KeyGrant, error) { return KeyGrant{}, away }
+	s.keys.ResolveLease = func(context.Context, string) (LeaseGrant, error) { return LeaseGrant{}, away }
 	check("the key")
+	var logged strings.Builder
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	call(s, "PATCH", "/v1/typed-by-a-stranger", "vmk_k", nil)
+	call(s, "PATCH", "/v1/typed-by-a-stranger", "vmt_one", nil)
+	if got := logged.String(); strings.Count(got, "database down") != 2 || strings.Contains(got, "typed-by-a-stranger") || strings.Contains(got, "PATCH") {
+		t.Errorf("logged: %s", got)
+	}
 }
 
 // Ready is what the metric vibemon_account_usable says, under the filing id.

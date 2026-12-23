@@ -236,7 +236,7 @@ func TestPooledKeys(t *testing.T) {
 		if err != nil || !grant.Pooled || len(grant.Pools) != 1 || grant.Pools[0].Name != "fast" {
 			t.Fatalf("grant: %+v, %v", grant, err)
 		}
-		accounts, err := keyAdmission(app.services).PoolAccounts(t.Context(), grant.Pools[0].ID)
+		accounts, err := keyAdmission(app.services).KeyPoolAccounts(t.Context(), grant.Pools[0].ID, grant.KeyID)
 		if err != nil || len(accounts) != 1 || !accounts[ada.filingOf("team@example.com")] {
 			t.Errorf("accounts: %v, %v", accounts, err)
 		}
@@ -462,8 +462,41 @@ func TestDatabaseAwayIsNot401(t *testing.T) {
 	if _, err := admission.ResolveLease(ctx, token.Token); err == nil || errors.Is(err, core.ErrKeyRefused) || errors.Is(err, core.ErrLeasePool) {
 		t.Errorf("a lease: %v", err)
 	}
-	if _, err := admission.PoolAccounts(ctx, "x"); err == nil {
-		t.Error("accounts of a pool without a database")
+	if _, err := admission.KeyPoolAccounts(ctx, "x", "y"); err == nil || errors.Is(err, core.ErrPoolClosed) {
+		t.Errorf("a key's accounts without a database: %v", err)
+	}
+	if _, err := admission.LeasePoolAccounts(ctx, "x", "y"); err == nil || errors.Is(err, core.ErrLeasePool) {
+		t.Errorf("a lease's accounts without a database: %v", err)
+	}
+}
+
+// Withdrawn between the resolution and the read of the pool's accounts, a key and a lease are answered
+// no account, also none put into the pool meanwhile.
+func TestPoolAccountsAreAuthorizedInTheirRead(t *testing.T) {
+	app := startTestApplication(t, "")
+	ada := app.signIn(t, "ada")
+	ada.makePool("fast")
+	key, id := ada.pooledKey("fast")
+	token := key.mint("run", 0)
+	admission := keyAdmission(app.services)
+	grant, err := admission.Resolve(t.Context(), key.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := admission.ResolveLease(t.Context(), token.Token)
+	if err != nil || lease.Pool == nil {
+		t.Fatalf("%+v, %v", lease, err)
+	}
+	// Another key stays on the pool: that somebody may use it opens it to nobody else.
+	ada.expect(http.MethodPost, "/api/v1/keys", map[string]any{"name": "stays", "scopes": []string{"inference"}, "pools": []string{"fast"}},
+		http.StatusCreated)
+	ada.expect(http.MethodDelete, ada.poolPath("fast")+"/keys/"+id, nil, http.StatusNoContent)
+	ada.expect(http.MethodPut, ada.poolPath("fast")+"/accounts/"+ada.filingOf("team@example.com"), nil, http.StatusNoContent)
+	if accounts, err := admission.KeyPoolAccounts(t.Context(), grant.Pools[0].ID, grant.KeyID); !errors.Is(err, core.ErrPoolClosed) || accounts != nil {
+		t.Errorf("a key: %v, %v", accounts, err)
+	}
+	if accounts, err := admission.LeasePoolAccounts(t.Context(), lease.Pool.ID, lease.UserID); !errors.Is(err, core.ErrLeasePool) || accounts != nil {
+		t.Errorf("a lease: %v, %v", accounts, err)
 	}
 }
 
