@@ -138,40 +138,43 @@ func TestUsageAcrossChanges(t *testing.T) {
 	}
 }
 
-// The bounds of a run hold while its streams lie with processes that are no longer active.
+// The streams that lie with processes that are no longer active hold no bound of the next one, and the
+// active one gives a run no more than its bound.
 func TestBoundsAcrossThreeProcesses(t *testing.T) {
 	scenario(t)
 	c := newCluster(t, 3, `{"drainSeconds":60,"runInflight":2,"userInflight":8}`, "a")
 	var streams []*provider.Barrier
-	done := make(chan reply, 2)
-	for i := range 2 {
-		name := fmt.Sprintf("stream-%d", i)
+	done := make(chan reply, 4)
+	stream := func() {
+		t.Helper()
+		name := fmt.Sprintf("stream-%d", len(streams))
 		held := c.provider.HoldMessage(name)
 		go func() { done <- c.send("bounded", "", name) }()
 		await(t, held)
 		streams = append(streams, held)
+	}
+	for range 2 {
+		stream()
 		active := c.awaitActive(nil)
 		active.signal(syscall.SIGTERM)
 		c.awaitActive(active)
 	}
-	// Two processes are retiring, each with one stream; the third is active.
-	refused := func() {
-		t.Helper()
-		if got := c.send("bounded", "", ""); got.status != http.StatusTooManyRequests && got.status != http.StatusServiceUnavailable {
-			t.Errorf("a third request of the run: %+v", got)
+	// Two processes are retiring, each with one stream of the run; the third is active.
+	c.answers("another run", "a")
+	stream()
+	stream()
+	if got := c.send("bounded", "", ""); got.status != http.StatusTooManyRequests {
+		t.Errorf("a third request of the run on the active process: %+v", got)
+	}
+	for _, held := range streams {
+		held.Release()
+	}
+	for range streams {
+		if got := <-done; got.status != http.StatusOK {
+			t.Errorf("a stream: %+v", got)
 		}
 	}
-	refused()
-	c.answers("another run", "a")
-	streams[0].Release()
-	if got := <-done; got.status != http.StatusOK {
-		t.Errorf("a stream over two changes: %+v", got)
-	}
 	if !within(30*time.Second, func() bool { return c.send("bounded", "", "").status == http.StatusOK }) {
-		t.Error("the run stays refused after one of its streams ended")
-	}
-	streams[1].Release()
-	if got := <-done; got.status != http.StatusOK {
-		t.Errorf("a stream over one change: %+v", got)
+		t.Error("the run stays refused after its streams ended")
 	}
 }

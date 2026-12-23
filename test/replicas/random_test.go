@@ -43,6 +43,9 @@ func TestAtRandomUnderLoad(t *testing.T) {
 				got := c.send("load-"+strconv.Itoa(i)+"-"+strconv.Itoa(n/64), "", "")
 				mu.Lock()
 				statuses[got.status]++
+				if got.replica502 {
+					t.Errorf("a replica answered 502: %s", got.body)
+				}
 				mu.Unlock()
 				select {
 				case <-done:
