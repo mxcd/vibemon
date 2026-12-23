@@ -254,6 +254,9 @@ type server struct {
 	pass      http.Handler
 	admitting atomic.Bool
 	shared    bool
+	// sockets ends, by closeSockets, the sockets passed on.
+	sockets      context.Context
+	closeSockets context.CancelFunc
 	// bodyWait is how long a request's body may take to arrive (bodySeconds; a test shortens it).
 	bodyWait time.Duration
 }
@@ -264,6 +267,7 @@ func newServer(cfg *serverConfig) *server {
 		spend: map[string]monthSpend{}, unpricedSeen: map[string]bool{}, standingAt: map[string]time.Time{},
 		usable: map[string]usableAccounts{}, userInflight: map[string]int{}, bodyWait: time.Duration(cfg.BodySeconds) * time.Second}
 	s.backend = s.proxyHandler()
+	s.sockets, s.closeSockets = context.WithCancel(context.Background())
 	s.inflightOf = map[string]*atomic.Int64{kindClaude: {}, kindCodex: {}}
 	refreshMetrics.Store(s.metrics)
 	return s
@@ -310,6 +314,12 @@ func (s *server) passOn(w http.ResponseWriter, r *http.Request) {
 	if s.inflight.Add(1) > int64(s.cfg.MaxInflight) {
 		s.refuse(w, r, harnessOf(r.URL.EscapedPath()), "busy", nil)
 		return
+	}
+	if r.Header.Get("Upgrade") != "" { // a socket has no end of its own: the drain closes it
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		defer context.AfterFunc(s.sockets, cancel)()
+		r = r.WithContext(ctx)
 	}
 	s.pass.ServeHTTP(w, r)
 }
@@ -428,7 +438,9 @@ func (s *server) opsHandler() http.Handler {
 		// concurrent render would see them half written.
 		s.scrapeMu.Lock()
 		defer s.scrapeMu.Unlock()
-		s.collectGauges()
+		if !s.shared || s.admitting.Load() { // the accounts and runs are the active replica's to show
+			s.collectGauges()
+		}
 		s.metrics.ServeHTTP(w, r)
 		if s.moreMetrics != nil {
 			if err := s.moreMetrics(w); err != nil {

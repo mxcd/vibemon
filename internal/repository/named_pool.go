@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 
 	"github.com/mxcd/vibemon/internal/database"
@@ -115,16 +116,31 @@ func (r *NamedPoolRepository) ForgetAccount(ctx context.Context, accountID strin
 	return err
 }
 
-// AccountsOfPool returns the filing ids of the pool's accounts: an empty, never a nil map for a pool
-// without any, and for a pool that is gone.
-func (r *NamedPoolRepository) AccountsOfPool(ctx context.Context, poolID string) (map[string]bool, error) {
-	ids, err := r.queries(ctx).ListAccountsOfPool(ctx, poolID)
+// AccountsForKey returns the filing ids of the pool's accounts if the key, not revoked, is authorized
+// on it: an empty, never a nil map for a pool without any, model.ErrNotFound if it is not authorized.
+func (r *NamedPoolRepository) AccountsForKey(ctx context.Context, poolID, apiKeyID string) (map[string]bool, error) {
+	rows, err := r.queries(ctx).ListPoolAccountsForKey(ctx, sqlc.ListPoolAccountsForKeyParams{PoolID: poolID, ApiKeyID: apiKeyID})
+	return accountsOfAuthorized(rows, err)
+}
+
+// AccountsForLease is AccountsForKey for a lease of the user, authorized as OpenToUser says.
+func (r *NamedPoolRepository) AccountsForLease(ctx context.Context, poolID, userID string) (map[string]bool, error) {
+	rows, err := r.queries(ctx).ListPoolAccountsForLease(ctx, sqlc.ListPoolAccountsForLeaseParams{PoolID: poolID, UserID: userID})
+	return accountsOfAuthorized(rows, err)
+}
+
+func accountsOfAuthorized(rows []sql.NullString, err error) (map[string]bool, error) {
 	if err != nil {
 		return nil, mapError(err)
 	}
-	accounts := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		accounts[id] = true
+	if len(rows) == 0 {
+		return nil, model.ErrNotFound
+	}
+	accounts := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		if row.Valid {
+			accounts[row.String] = true
+		}
 	}
 	return accounts, nil
 }

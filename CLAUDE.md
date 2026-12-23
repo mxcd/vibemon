@@ -253,8 +253,10 @@ token's opaque label and never calls one. Its rules on top of the six above:
 - **A request of a pool never reaches an account outside it** (README "Named pools"), in the first
   attempt, after a refresh, a limit or a move. A pool refers to an account by the id of its filing
   (`Account.ID`, given by `saveVault`, new after a removal), never by vault key or email, and the
-  proxy compares it again after it has the credential: the ranking is cached and the credential is
-  read by name. Keys, pools and members are read from the database on every request, never cached.
+  proxy compares it again wherever it takes something by name (the ranking is cached): under the lock
+  before a refresh, after the credential is read and before it is sent, before a bench or a standing is
+  written (`mustBeFiled`). Keys, pools and members are read from the database on every request, never
+  cached, a pool's accounts and the authorization on it in one statement.
   An exhausted pool answers 503, never the provider's 429 or 401, on which a harness drops its key; a
   database that is away is 503 too, only a refused key is 401. A deleted pool leaves its id on its
   lease tokens (no foreign key), so that they are refused and never read as "no pool".

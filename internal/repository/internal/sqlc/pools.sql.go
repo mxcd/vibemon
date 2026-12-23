@@ -7,6 +7,7 @@ package sqlc
 
 import (
 	"context"
+	"database/sql"
 	"time"
 )
 
@@ -228,33 +229,6 @@ func (q *Queries) ListAPIKeyPools(ctx context.Context) ([]ApiKeyPool, error) {
 	return items, nil
 }
 
-const listAccountsOfPool = `-- name: ListAccountsOfPool :many
-SELECT account_id FROM pool_accounts WHERE pool_id = ?1
-`
-
-func (q *Queries) ListAccountsOfPool(ctx context.Context, poolID string) ([]string, error) {
-	rows, err := q.db.QueryContext(ctx, listAccountsOfPool, poolID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []string{}
-	for rows.Next() {
-		var account_id string
-		if err := rows.Scan(&account_id); err != nil {
-			return nil, err
-		}
-		items = append(items, account_id)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const listPoolAccounts = `-- name: ListPoolAccounts :many
 SELECT pool_id, account_id, created_by, created_at FROM pool_accounts ORDER BY pool_id, account_id
 `
@@ -277,6 +251,82 @@ func (q *Queries) ListPoolAccounts(ctx context.Context) ([]PoolAccount, error) {
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listPoolAccountsForKey = `-- name: ListPoolAccountsForKey :many
+
+SELECT pool_accounts.account_id FROM api_key_pools
+JOIN api_keys ON api_keys.id = api_key_pools.api_key_id
+LEFT JOIN pool_accounts ON pool_accounts.pool_id = api_key_pools.pool_id
+WHERE api_key_pools.pool_id = ?1 AND api_key_pools.api_key_id = ?2
+  AND api_keys.revoked_at IS NULL
+`
+
+type ListPoolAccountsForKeyParams struct {
+	PoolID   string
+	ApiKeyID string
+}
+
+// The accounts of a pool for who is authorized on it, in ONE statement: a withdrawal and a new
+// account between two reads would open that account to a key that could never use it. No row is "not
+// authorized", one row with NULL an empty pool.
+func (q *Queries) ListPoolAccountsForKey(ctx context.Context, arg ListPoolAccountsForKeyParams) ([]sql.NullString, error) {
+	rows, err := q.db.QueryContext(ctx, listPoolAccountsForKey, arg.PoolID, arg.ApiKeyID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []sql.NullString{}
+	for rows.Next() {
+		var account_id sql.NullString
+		if err := rows.Scan(&account_id); err != nil {
+			return nil, err
+		}
+		items = append(items, account_id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listPoolAccountsForLease = `-- name: ListPoolAccountsForLease :many
+SELECT pool_accounts.account_id FROM api_key_pools
+JOIN api_keys ON api_keys.id = api_key_pools.api_key_id
+LEFT JOIN pool_accounts ON pool_accounts.pool_id = api_key_pools.pool_id
+WHERE api_key_pools.pool_id = ?1 AND api_keys.user_id = ?2
+  AND api_keys.revoked_at IS NULL AND (',' || api_keys.scopes || ',') LIKE '%,lease,%'
+`
+
+type ListPoolAccountsForLeaseParams struct {
+	PoolID string
+	UserID string
+}
+
+func (q *Queries) ListPoolAccountsForLease(ctx context.Context, arg ListPoolAccountsForLeaseParams) ([]sql.NullString, error) {
+	rows, err := q.db.QueryContext(ctx, listPoolAccountsForLease, arg.PoolID, arg.UserID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []sql.NullString{}
+	for rows.Next() {
+		var account_id sql.NullString
+		if err := rows.Scan(&account_id); err != nil {
+			return nil, err
+		}
+		items = append(items, account_id)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err

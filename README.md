@@ -740,7 +740,9 @@ manual order does not name as not ready, since it is not used, here as elsewhere
 
 Admins manage pools in a browser session only, never with a key: `GET /api/v1/pools/settings`,
 `POST /api/v1/pools` `{name, title}` (a name is 1 to 63 of a-z, 0-9 and `-`), `PUT` and `DELETE
-/api/v1/pools/{name}`, `PUT` and `DELETE /api/v1/pools/{name}/accounts/{id}` and `.../keys/{id}`.
+/api/v1/pools/{id}`, `PUT` and `DELETE /api/v1/pools/{id}/accounts/{accountId}` and
+`.../keys/{keyId}`. The ids are in the answer of `settings`: a pool made again under an old name is
+another pool.
 
 #### Going back to a version without named pools
 
@@ -759,6 +761,10 @@ SELECT (SELECT count(*) FROM api_keys WHERE pooled AND revoked_at IS NULL)
 ```
 
 Start the old version only if the last line says 0.
+
+**Coming forward again, every pool is empty.** The old version writes the vault back without the filing
+ids of the accounts. The pools and their titles stay, but no pool holds an account. Put the accounts
+back into their pools (Pools), and make new pooled keys in place of the revoked ones.
 
 ### Lease tokens
 

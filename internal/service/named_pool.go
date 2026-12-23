@@ -19,6 +19,9 @@ import (
 // user by no key any more.
 var ErrLeasePool = errors.New("the lease's pool may not be used any more")
 
+// ErrPoolClosed is the proxy's refusal of a key that is not authorized on the pool any more.
+var ErrPoolClosed = errors.New("the pool may not be used any more")
+
 const poolTitleMaximum = 100
 
 // poolNamePattern is a named pool's name: what a client sends in a header and in a request.
@@ -98,9 +101,23 @@ func (s *NamedPoolService) OfLease(ctx context.Context, poolID, userID string) (
 	return pool, err
 }
 
-// AccountsOf is the filing ids of the pool's accounts: an empty, never a nil map for none.
-func (s *NamedPoolService) AccountsOf(ctx context.Context, poolID string) (map[string]bool, error) {
-	return s.pools.AccountsOfPool(ctx, poolID)
+// AccountsForKey is the filing ids of the pool's accounts, an empty, never a nil map for none:
+// ErrPoolClosed if the key is not authorized on the pool now.
+func (s *NamedPoolService) AccountsForKey(ctx context.Context, poolID, keyID string) (map[string]bool, error) {
+	accounts, err := s.pools.AccountsForKey(ctx, poolID, keyID)
+	if errors.Is(err, model.ErrNotFound) {
+		return nil, ErrPoolClosed
+	}
+	return accounts, err
+}
+
+// AccountsForLease is AccountsForKey for a lease of the user: ErrLeasePool if it is closed to them.
+func (s *NamedPoolService) AccountsForLease(ctx context.Context, poolID, userID string) (map[string]bool, error) {
+	accounts, err := s.pools.AccountsForLease(ctx, poolID, userID)
+	if errors.Is(err, model.ErrNotFound) {
+		return nil, ErrLeasePool
+	}
+	return accounts, err
 }
 
 // Open is the named pools of the calling key, each with its accounts and those that are ready.
@@ -333,13 +350,23 @@ func (s *NamedPoolService) RemoveKey(ctx context.Context, id, keyID string) erro
 }
 
 // admin is the acting admin in a browser session, model.ErrForbidden for everybody else: a key must not
-// widen a key.
+// widen a key. The user is read now: a socket's identity may be older than a demotion.
 func (s *NamedPoolService) admin(ctx context.Context) (userID string, err error) {
 	who, err := acting(ctx)
 	if err != nil {
 		return "", err
 	}
 	if !who.Admin || who.KeyID != "" {
+		return "", model.ErrForbidden
+	}
+	user, err := s.users.Get(ctx, who.UserID)
+	if errors.Is(err, model.ErrNotFound) {
+		return "", model.ErrForbidden
+	}
+	if err != nil {
+		return "", err
+	}
+	if !user.Active || user.Role != model.RoleAdmin {
 		return "", model.ErrForbidden
 	}
 	return who.UserID, nil

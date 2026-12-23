@@ -28,8 +28,23 @@ DELETE FROM pool_accounts WHERE pool_id = sqlc.arg(pool_id) AND account_id = sql
 -- name: DeleteAccountFromPools :execrows
 DELETE FROM pool_accounts WHERE account_id = sqlc.arg(account_id);
 
--- name: ListAccountsOfPool :many
-SELECT account_id FROM pool_accounts WHERE pool_id = sqlc.arg(pool_id);
+-- The accounts of a pool for who is authorized on it, in ONE statement: a withdrawal and a new
+-- account between two reads would open that account to a key that could never use it. No row is "not
+-- authorized", one row with NULL an empty pool.
+
+-- name: ListPoolAccountsForKey :many
+SELECT pool_accounts.account_id FROM api_key_pools
+JOIN api_keys ON api_keys.id = api_key_pools.api_key_id
+LEFT JOIN pool_accounts ON pool_accounts.pool_id = api_key_pools.pool_id
+WHERE api_key_pools.pool_id = sqlc.arg(pool_id) AND api_key_pools.api_key_id = sqlc.arg(api_key_id)
+  AND api_keys.revoked_at IS NULL;
+
+-- name: ListPoolAccountsForLease :many
+SELECT pool_accounts.account_id FROM api_key_pools
+JOIN api_keys ON api_keys.id = api_key_pools.api_key_id
+LEFT JOIN pool_accounts ON pool_accounts.pool_id = api_key_pools.pool_id
+WHERE api_key_pools.pool_id = sqlc.arg(pool_id) AND api_keys.user_id = sqlc.arg(user_id)
+  AND api_keys.revoked_at IS NULL AND (',' || api_keys.scopes || ',') LIKE '%,lease,%';
 
 -- name: ListPoolAccounts :many
 SELECT * FROM pool_accounts ORDER BY pool_id, account_id;

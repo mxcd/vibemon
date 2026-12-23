@@ -130,7 +130,10 @@ func (s *server) credentials(kind string, a *Account, stale string) (credential,
 			}
 			return credential{kind: "login"}, &refreshWaitError{a.Email, until}
 		}
-		fresh, err := freshOAuth(a.UUID, sent, stale != "")
+		fresh, err := freshOAuth(a.UUID, a.ID, sent, stale != "")
+		if errors.Is(err, errFiledAnew) {
+			return credential{kind: "login"}, err
+		}
 		if err != nil {
 			return credential{bearer: o.AccessToken, kind: "login"}, s.refreshFailed(a, err, usable)
 		}
@@ -153,7 +156,10 @@ func (s *server) credentials(kind string, a *Account, stale string) (credential,
 			}
 			return current, &refreshWaitError{a.Email, until}
 		}
-		next, rerr := refreshCodexAuth(home, sent, s.now())
+		next, rerr := refreshCodexAuthIf(home, sent, s.now(), func() error { return mustBeFiled(a) })
+		if errors.Is(rerr, errFiledAnew) {
+			return credential{kind: "login"}, rerr
+		}
 		if rerr != nil {
 			return current, s.refreshFailed(a, rerr, usable)
 		}
@@ -253,15 +259,19 @@ func limitOf(kind string, a *Account, resp *http.Response, now time.Time) (until
 	return claudeLimit(resp, now)
 }
 
-// bench keeps a off this process's picks and off fleet.json's until until.
+// bench keeps a off this process's picks and off fleet.json's until until. An account filed anew
+// since it was picked is not benched for what the old filing was answered.
 func (s *server) bench(a *Account, until time.Time, reason string) {
+	defer s.dropRankings()
+	if errors.Is(mustBeFiled(a), errFiledAnew) {
+		return
+	}
 	benchAccount(a.UUID, until, reason)
 	s.mu.Lock()
 	if until.After(s.benchedHere[a.UUID]) {
 		s.benchedHere[a.UUID] = until
 	}
 	s.mu.Unlock()
-	s.dropRankings()
 }
 
 // RoundTrip sends an admitted request with its run's account and, when upstream refuses that account
@@ -328,14 +338,14 @@ attempts:
 			// The credential was read by the account's name, up to 5 s after the pick. A pool holds a
 			// filing, so the vault is read after the credential (a codex login writes its home first): an
 			// account removed and filed again meanwhile is another one.
-			filed, ferr := stillFiled(a)
-			if ferr != nil {
+			ferr := mustBeFiled(a)
+			if ferr != nil && !errors.Is(ferr, errFiledAnew) {
 				if resp != nil {
 					break
 				}
 				return nil, ferr
 			}
-			if !filed {
+			if ferr != nil {
 				s.dropRankings()
 				if !moveOn(time.Time{}, "filed anew", "") {
 					if resp == nil {
@@ -348,6 +358,15 @@ attempts:
 		}
 		switch {
 		case err == nil:
+		case errors.Is(err, errFiledAnew):
+			s.dropRankings()
+			if !moveOn(time.Time{}, "filed anew", "") {
+				if resp == nil {
+					return nil, &noAccountError{until: returns}
+				}
+				break attempts
+			}
+			continue
 		case errors.Is(err, errNeedsReauth):
 			if !moveOn(s.now().Add(24*time.Hour), deadReason(kind, a, c), "login") {
 				if resp == nil {
@@ -481,7 +500,7 @@ func (s *server) standingFromHeaders(a *Account, resp *http.Response) {
 	}
 	session, okS := gauge("Session", "5h") // the 5 hour names are an assumption (C11)
 	weekly, okW := gauge("Weekly", "7d")
-	if !okS && !okW {
+	if !okS && !okW || errors.Is(mustBeFiled(a), errFiledAnew) {
 		return
 	}
 	now := s.now()
@@ -496,14 +515,20 @@ func (s *server) standingFromHeaders(a *Account, resp *http.Response) {
 	s.dropRankings()
 }
 
-// stillFiled reports whether the vault holds, at this moment, the filing a was picked as.
-func stillFiled(a *Account) (bool, error) {
+// errFiledAnew: the account was removed, or removed and filed again, since it was picked.
+var errFiledAnew = errors.New("filed anew")
+
+// mustBeFiled is errFiledAnew unless the vault holds, at this moment, the filing a was picked as. It
+// takes no lock.
+func mustBeFiled(a *Account) error {
 	v, err := loadVault()
 	if err != nil {
-		return false, err
+		return err
 	}
-	now := v[a.UUID]
-	return now != nil && now.ID == a.ID, nil
+	if now := v[a.UUID]; now == nil || now.ID != a.ID {
+		return errFiledAnew
+	}
+	return nil
 }
 
 // freshOAuth returns a login's token, refreshed when it is stale (the token the caller saw expiring
@@ -511,12 +536,13 @@ func stillFiled(a *Account) (bool, error) {
 // the vault again inside, so a burst of requests costs one refresh (the rule refreshCodexAuth
 // follows). A token near its expiry does not wait for a lock the poll holds: it goes out as the
 // vault has it. Only an expired token or a forced refresh (a 401) waits. Without the lock it
-// refreshes nothing.
-func freshOAuth(key, stale string, force bool) (OAuth, error) {
+// refreshes nothing. id is the filing the caller picked: a login filed anew under key is neither
+// returned nor refreshed (errFiledAnew).
+func freshOAuth(key, id, stale string, force bool) (OAuth, error) {
 	unlock, err := vaultLock(false)
 	if errors.Is(err, errVaultBusy) {
 		if !force {
-			if v, lerr := loadVault(); lerr == nil && v[key] != nil && !v[key].OAuth.expired() {
+			if v, lerr := loadVault(); lerr == nil && v[key] != nil && v[key].ID == id && !v[key].OAuth.expired() {
 				return v[key].OAuth, nil
 			}
 		}
@@ -531,7 +557,10 @@ func freshOAuth(key, stale string, force bool) (OAuth, error) {
 		return OAuth{}, err
 	}
 	a := v[key]
-	if a == nil || a.OAuth.AccessToken == "" {
+	if a == nil || a.ID != id {
+		return OAuth{}, errFiledAnew
+	}
+	if a.OAuth.AccessToken == "" {
 		return OAuth{}, fmt.Errorf("%s holds no login: %w", key, errNeedsReauth)
 	}
 	if a.OAuth.AccessToken != stale || !force && !a.OAuth.due() {

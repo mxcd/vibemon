@@ -408,3 +408,38 @@ func TestAccountVerbsAreRefusedOnAReplica(t *testing.T) {
 		t.Errorf("version: %v", err)
 	}
 }
+
+// A socket passed on has no end of its own: the drain closes it rather than wait drainSeconds.
+func TestADrainClosesThePassedSockets(t *testing.T) {
+	m := sharedStore(t)
+	beforeSecrets := secrets
+	t.Cleanup(func() { secrets = beforeSecrets })
+	t.Setenv("VIBEMON_STATE", "")
+	serve, err := OpenServe(&ServeOptions{Listen: "127.0.0.1:0", Ops: "127.0.0.1:0", Shared: m})
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := make(chan struct{})
+	serve.Listen(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(held)
+		<-r.Context().Done()
+	}))
+	t.Cleanup(serve.Exit)
+	go func() {
+		request, err := http.NewRequest(http.MethodGet, "http://"+serve.PublicAddress+"/api/v1/live", nil)
+		if err != nil {
+			return
+		}
+		request.Header.Set("Connection", "Upgrade")
+		request.Header.Set("Upgrade", "websocket")
+		if response, err := http.DefaultClient.Do(request); err == nil {
+			_ = response.Body.Close()
+		}
+	}()
+	<-held
+	began := time.Now()
+	serve.Drain(context.Background(), 0)
+	if took := time.Since(began); took > 30*time.Second || serve.InFlight() != 0 {
+		t.Errorf("drained after %s with %d in flight", took, serve.InFlight())
+	}
+}

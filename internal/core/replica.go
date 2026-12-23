@@ -89,8 +89,8 @@ func (s *Serve) Save() error { return s.server.saveLast() }
 // on what ends here: it is not the active one any more.
 func (s *Serve) Relinquish() { s.server.relinquish() }
 
-// Drain keeps the public listener for linger, passing on what still reaches it, then for as long as
-// requests are in flight, drainSeconds in all at most or until cut ends, and closes it. The ops
+// Drain keeps the public listener for linger, passing on what still reaches it, then closes the
+// sockets passed on and keeps it for as long as requests are in flight, drainSeconds in all at most or until cut ends, and closes it. The ops
 // listener stays until Exit.
 func (s *Serve) Drain(cut context.Context, linger time.Duration) {
 	ctx, cancel := context.WithTimeout(cut, time.Duration(s.server.cfg.DrainSeconds)*time.Second)
@@ -98,8 +98,12 @@ func (s *Serve) Drain(cut context.Context, linger time.Duration) {
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
 	for began := time.Now(); time.Since(began) < linger || s.server.inflight.Load() > 0; {
+		if time.Since(began) >= linger {
+			s.server.closeSockets()
+		}
 		select {
 		case <-ctx.Done():
+			s.server.closeSockets()
 			_ = s.serving.public.Close()
 			return
 		case <-tick.C:

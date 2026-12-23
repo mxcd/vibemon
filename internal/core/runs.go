@@ -242,7 +242,7 @@ func (s *server) dropRankings() {
 func (s *server) loadRuns() error {
 	f, earlier, err := s.storedRuns()
 	var torn *tornState
-	if errors.As(err, &torn) {
+	if errors.As(err, &torn) && inFiles() {
 		return s.resetRuns(torn.cause)
 	}
 	if err != nil {

@@ -36,9 +36,11 @@ type KeyAdmission struct {
 	ResolveLease func(ctx context.Context, text string) (LeaseGrant, error)
 	// Usable answers the accounts the user may send with; nil for every account (an admin).
 	Usable func(ctx context.Context, userID string) (map[string]bool, error)
-	// PoolAccounts answers the filing ids (Account.ID) of a pool's accounts; an empty pool is an empty
-	// map, never nil.
-	PoolAccounts func(ctx context.Context, poolID string) (map[string]bool, error)
+	// KeyPoolAccounts answers the filing ids (Account.ID) of a pool's accounts if the key is authorized
+	// on it now, both from one read; LeasePoolAccounts the same for a lease of the user. An empty pool is
+	// an empty map, never nil; not authorized is ErrPoolClosed or ErrLeasePool.
+	KeyPoolAccounts   func(ctx context.Context, poolID, keyID string) (map[string]bool, error)
+	LeasePoolAccounts func(ctx context.Context, poolID, userID string) (map[string]bool, error)
 }
 
 // PoolRef is a named pool of accounts: ID decides, Name is for people.
@@ -65,6 +67,7 @@ var (
 	ErrKeyNotForInference = errors.New("API key without the inference scope")
 	ErrLeaseLapsed        = errors.New("the lease token's lease ran out")
 	ErrLeasePool          = errors.New("the lease's pool may not be used any more")
+	ErrPoolClosed         = errors.New("the key may not use the pool any more")
 )
 
 // poolHeader names the pool of a request; it never goes upstream.
@@ -117,6 +120,8 @@ type runToken struct {
 	Expires time.Time
 	Pool    *PoolRef // the pool the request runs in, nil for none
 	ID      string   // of this one request, under which the store is told of it
+	// Who must still be authorized on Pool when its accounts are read: a key, or a lease's user.
+	KeyID, LeaseUser string
 }
 
 type runTokenKey struct{}
@@ -169,7 +174,7 @@ func (s *server) serveKey(w http.ResponseWriter, r *http.Request, harness, text 
 		s.refuse(w, r, harness, "key", nil)
 		return
 	case err != nil:
-		log.Printf("vibemon serve: %s %s: the key could not be read: %v", r.Method, logPath(r), err)
+		log.Printf("vibemon serve: a key could not be read: %v", err)
 		s.refuse(w, r, harness, "key-unread", nil)
 		return
 	}
@@ -187,7 +192,7 @@ func (s *server) serveKey(w http.ResponseWriter, r *http.Request, harness, text 
 	if pool != nil {
 		// A run of its own per pool: all codex sessions of a key share "default" and would otherwise
 		// move back and forth between two pools.
-		tok.Pool, tok.Worker = pool, tok.Worker+":"+pool.ID
+		tok.Pool, tok.Worker, tok.KeyID = pool, tok.Worker+":"+pool.ID, grant.KeyID
 	}
 	s.serveRun(w, r, harness, tok, func() string { return s.enterAs(tok, grant.UserID, grant.KeyID) })
 }
@@ -217,7 +222,7 @@ func (s *server) serveLease(w http.ResponseWriter, r *http.Request, harness, tex
 	grant, err := s.keys.ResolveLease(r.Context(), text)
 	if err != nil {
 		if refusal := leaseRefusal(err); refusal == "lease-unread" {
-			log.Printf("vibemon serve: %s %s: the lease token could not be read: %v", r.Method, logPath(r), err)
+			log.Printf("vibemon serve: a lease token could not be read: %v", err)
 		}
 		s.refuse(w, r, harness, leaseRefusal(err), nil)
 		return
@@ -244,7 +249,7 @@ func (s *server) serveLease(w http.ResponseWriter, r *http.Request, harness, tex
 			s.leave(tok)
 			return refusal
 		}
-		tok.Pool = again.Pool
+		tok.Pool, tok.LeaseUser = again.Pool, grant.UserID
 		s.notePool(tok)
 		return ""
 	})
@@ -288,12 +293,17 @@ func (s *server) serveRun(w http.ResponseWriter, r *http.Request, harness string
 	placeable, err := s.placeableFor(r.Context(), *tok)
 	if err != nil {
 		var none *noAccountError
-		if tok.Pool != nil && !errors.As(err, &none) {
+		switch {
+		case errors.Is(err, ErrPoolClosed):
+			s.refuse(w, r, harness, "pool", tok)
+		case errors.Is(err, ErrLeasePool):
+			s.refuse(w, r, harness, "lease-pool", tok)
+		case tok.Pool != nil && !errors.As(err, &none):
 			log.Printf("vibemon serve: %s %s: the accounts of pool %s could not be read: %v", r.Method, logPath(r), tok.Pool.Name, err)
 			s.refuse(w, r, harness, "key-unread", tok)
-			return
+		default:
+			s.proxyError(w, r, *tok, err)
 		}
-		s.proxyError(w, r, *tok, err)
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, retryBodyMax)
@@ -318,15 +328,22 @@ func (s *server) placeableFor(ctx context.Context, tok runToken) (func(a *Accoun
 		return p.placeable, nil
 	}
 	if tok.Pool != nil {
-		return s.poolPlaceable(ctx, tok.Pool)
+		return s.poolPlaceable(ctx, tok)
 	}
 	return s.placeable(ctx, tok.Worker)
 }
 
-// poolPlaceable is what a run in pool may be placed on: the filings the pool holds, whoever owns
-// them. Read for every request, never cached, so a change holds from the next request on.
-func (s *server) poolPlaceable(ctx context.Context, pool *PoolRef) (func(a *Account) bool, error) {
-	members, err := s.keys.PoolAccounts(ctx, pool.ID)
+// poolPlaceable is what a run in a pool may be placed on: the filings the pool holds, whoever owns
+// them, if the key or lease may still use the pool. Read for every request, never cached, so a change
+// holds from the next request on.
+func (s *server) poolPlaceable(ctx context.Context, tok runToken) (func(a *Account) bool, error) {
+	var members map[string]bool
+	var err error
+	if tok.LeaseUser != "" {
+		members, err = s.keys.LeasePoolAccounts(ctx, tok.Pool.ID, tok.LeaseUser)
+	} else {
+		members, err = s.keys.KeyPoolAccounts(ctx, tok.Pool.ID, tok.KeyID)
+	}
 	switch {
 	case err != nil:
 		return nil, err

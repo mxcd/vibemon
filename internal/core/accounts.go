@@ -472,7 +472,8 @@ func addHeadlessTokenAs(v Vault, email, token string, check Admit) (*Account, er
 		return nil, fmt.Errorf("that does not look like a `claude setup-token` token (expected sk-ant-oat…)")
 	}
 	email = strings.TrimSpace(email)
-	if !strings.Contains(email, "@") {
+	// ':' is what the vault's own keys are told apart by: "codex:<address>" is a ChatGPT login's.
+	if !strings.Contains(email, "@") || strings.Contains(email, ":") {
 		return nil, fmt.Errorf("%q is not an email address", email)
 	}
 	a, err := findByEmail(v, kindClaude, email)
