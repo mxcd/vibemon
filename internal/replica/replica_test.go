@@ -2,6 +2,7 @@ package replica_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/mxcd/vibemon/internal/replica"
 	"github.com/mxcd/vibemon/internal/sharedstate"
+	"github.com/mxcd/vibemon/internal/state"
 	"github.com/mxcd/vibemon/internal/testdatabase"
 )
 
@@ -182,12 +184,17 @@ func (w *world) start(name string, change func(*replica.Options, *engine)) *runn
 	return running
 }
 
+func (w *world) exec(statement string) {
+	w.t.Helper()
+	if _, err := w.raw.Exec(context.Background(), statement); err != nil {
+		w.t.Fatalf("%s: %v", statement, err)
+	}
+}
+
 // expire lets the active one's time run out in the database, which its process does not know of.
 func (w *world) expire() {
 	w.t.Helper()
-	if _, err := w.raw.Exec(context.Background(), `UPDATE leadership SET until = clock_timestamp()`); err != nil {
-		w.t.Fatal(err)
-	}
+	w.exec(`UPDATE leadership SET until = clock_timestamp()`)
 }
 
 // answer is who answers a request sent to r, "" when nobody does.
@@ -347,5 +354,37 @@ func TestNotReadyWithoutTheState(t *testing.T) {
 	w.wait("b is ready", func() bool { return ready(b) })
 	if err := other.Ready(context.Background()); err == nil {
 		t.Error("ready with a key that opens nothing")
+	}
+}
+
+// A throttled refresh leaves its attempt open while the database does not take the closing. Only its
+// holder may close it, so the holder stays until it has, and the next one can refresh.
+func TestNoExitWhileAnAttemptIsNotClosed(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	a := w.start("a", func(o *replica.Options, _ *engine) { o.Results = time.Millisecond })
+	w.wait("a answers", func() bool { return a.answer() == "a" })
+	if err := a.store.FileLogin("u", []byte(`{}`), "rt-1"); err != nil {
+		t.Fatal(err)
+	}
+	w.exec(`CREATE FUNCTION deaf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'deaf'; END $$`)
+	w.exec(`CREATE TRIGGER deaf BEFORE UPDATE ON logins FOR EACH ROW WHEN (NEW.attempt IS NULL AND OLD.attempt IS NOT NULL) EXECUTE FUNCTION deaf()`)
+	throttled := &state.CallError{Err: errors.New("throttled"), Unused: true, Wait: time.Millisecond}
+	if err := a.store.Refresh("u", func([]byte) ([]byte, string, error) { return nil, "", throttled }); !errors.Is(err, throttled) {
+		t.Fatalf("the throttled refresh: %v", err)
+	}
+	a.stop()
+	w.wait("a drained", func() bool { return slices.Contains(a.engine.done(), "drain") })
+	select {
+	case err := <-a.ended:
+		t.Fatalf("it ended with an attempt open: %v", err)
+	case <-time.After(1500 * time.Millisecond):
+	}
+	w.exec(`DROP TRIGGER deaf ON logins`)
+	w.ended(a)
+	b := w.start("b", nil)
+	w.wait("b answers", func() bool { return b.answer() == "b" })
+	if err := b.store.Refresh("u", func([]byte) ([]byte, string, error) { return []byte(`{"n":2}`), "rt-2", nil }); err != nil {
+		t.Errorf("the next one cannot refresh: %v", err)
 	}
 }

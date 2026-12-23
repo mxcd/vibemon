@@ -260,20 +260,24 @@ func (r *Replica) cutWhenNobodyTakesOver(cut context.Context, steppedDown bool) 
 	return draining, cancel
 }
 
-// settle waits for what would be lost with the process: a refresh that runs or a new pair that is not
-// stored, without bound; the usage of ended requests for Results at most.
+// settle waits for what would be lost with the process, without bound: a refresh that runs, a new pair
+// that is not stored and an attempt that is not closed, which only its holder may end and which would
+// otherwise hold its login back from every refresh. The usage of ended requests it waits for Results at
+// most.
 func (r *Replica) settle() {
 	began := time.Now()
 	said := false
 	for {
 		open := r.options.Store.Unsettled()
 		unwritten := open.Results > 0 || r.options.Engine.InFlight() > 0
-		if open.Refreshes == 0 && open.Pairs == 0 && (!unwritten || time.Since(began) >= r.options.Results) {
+		held := open.Refreshes + open.Pairs + open.Attempts
+		if held == 0 && (!unwritten || time.Since(began) >= r.options.Results) {
 			return
 		}
-		if !said && (open.Refreshes > 0 || open.Pairs > 0) {
+		if !said && held > 0 {
 			said = true
-			log.Printf("vibemon serve: waiting for %d refreshes and %d new logins to be stored", open.Refreshes, open.Pairs)
+			log.Printf("vibemon serve: waiting before the exit: %d refreshes run, %d new logins to store, %d attempts to close",
+				open.Refreshes, open.Pairs, open.Attempts)
 		}
 		time.Sleep(r.options.Poll)
 	}
