@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mxcd/vibemon/internal/state"
 )
 
 // The server's proxy (plan 8.3): each admitted request goes out with its run's account, and a usage
@@ -243,7 +245,15 @@ func (s *server) attempt(req *http.Request, body []byte, replay bool, kind strin
 		h.Set("ChatGPT-Account-Id", c.accountID)
 		h.Del("X-Api-Key")
 	}
-	return s.next.RoundTrip(out)
+	return s.send(out)
+}
+
+// send is callProvider for what goes through the server's transport.
+func (s *server) send(req *http.Request) (*http.Response, error) {
+	if !s.runStore.Active() {
+		return nil, &unsentError{state.ErrNotActive}
+	}
+	return s.next.RoundTrip(req)
 }
 
 // limitOf reads an answer as a usage limit of a's: Claude's and codex's 429 as the desktop proxies

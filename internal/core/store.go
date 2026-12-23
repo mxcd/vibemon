@@ -28,6 +28,9 @@ type fileStore struct {
 
 var _ state.Store = (*fileStore)(nil)
 
+// Active is always true: files have no other process to stand down for.
+func (*fileStore) Active() bool { return true }
+
 // Read returns the document. The vault is read through secrets: the keychain on a Mac.
 func (f *fileStore) Read(name string) ([]byte, error) {
 	switch name {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"maps"
 	"net"
@@ -254,8 +255,22 @@ func (s *Serve) TakeLeaseBatch() (model.LeaseBatch, error) {
 		}
 		return batch, nil
 	}
+	batch := s.server.takePendingLocked()
+	s.server.mu.Unlock()
+	if len(batch.Usage) == 0 {
+		return model.LeaseBatch{}, nil
+	}
+	if err := s.server.saveRuns(); err != nil {
+		return model.LeaseBatch{}, fmt.Errorf("the batch of lease usage is not in %s yet: %w", runsPath(), err)
+	}
+	return batch, nil
+}
+
+// takePendingLocked moves the lease runs' pending usage into a new batch for the next save; a batch
+// without usage is none.
+func (s *server) takePendingLocked() model.LeaseBatch {
 	var batch model.LeaseBatch
-	for id, r := range s.server.runs {
+	for id, r := range s.runs {
 		if !r.Lease || len(r.Pending) == 0 && r.PendingUnmetered == 0 {
 			continue
 		}
@@ -263,19 +278,14 @@ func (s *Serve) TakeLeaseBatch() (model.LeaseBatch, error) {
 		r.Pending, r.PendingUnmetered = nil, 0
 	}
 	if len(batch.Usage) == 0 {
-		s.server.mu.Unlock()
-		return model.LeaseBatch{}, nil
+		return batch
 	}
 	id := make([]byte, 16)
 	rand.Read(id)
 	batch.ID = hex.EncodeToString(id)
-	s.server.leaseBatches = append(s.server.leaseBatches, batch)
-	s.server.dirty = true
-	s.server.mu.Unlock()
-	if err := s.server.saveRuns(); err != nil {
-		return model.LeaseBatch{}, fmt.Errorf("the batch of lease usage is not in %s yet: %w", runsPath(), err)
-	}
-	return batch, nil
+	s.leaseBatches = append(s.leaseBatches, batch)
+	s.dirty = true
+	return batch
 }
 
 // AckLeaseBatch forgets a batch the database committed.
@@ -318,7 +328,7 @@ func (s *Serve) Refresh() { go s.server.mon.poll(true) }
 
 // The account operations of the dashboard run the CLI's functions with an admission: check runs
 // under vault.lock before anything is written (Admit). A refusal of the check comes back as it is,
-// any other failure as model.Invalid with core's own words: the credential was not one vibemon takes
+// a store that did not answer as model.ErrBusy, any other failure as model.Invalid with core's own words: the credential was not one vibemon takes
 // (core's messages never quote a credential).
 
 // admission wraps a dashboard's check: it tells the check's own refusal from core's, and keeps what
@@ -350,9 +360,10 @@ func (a *admission) admit(key string, exists bool) error {
 	return nil
 }
 
-// refusal is the check's own refusal as it is, any other failure as model.Invalid with core's words.
+// refusal is the check's own refusal and a store that did not answer as they are, any other failure as
+// model.Invalid with core's words.
 func (a *admission) refusal(err error) error {
-	if a.own != nil && errors.Is(err, a.own) {
+	if errors.Is(err, model.ErrBusy) || a.own != nil && errors.Is(err, a.own) {
 		return err
 	}
 	return model.Invalid(err.Error())
@@ -565,8 +576,11 @@ func dropCodexLogin(email string) error {
 	if isOwnCodexHome(home) {
 		return fmt.Errorf("%s is the interactive login (~/.codex) and is never written by vibemon", home)
 	}
-	if !codexLoggedIn(home) {
+	// Only "there is none" is no login: a store that did not answer may hold one.
+	if _, err := readCodexLogin(home); errors.Is(err, fs.ErrNotExist) {
 		return nil
+	} else if err != nil {
+		return err
 	}
 	release, err := lockLogin(home)
 	if err != nil {

@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strconv"
 	"time"
+
+	"github.com/mxcd/vibemon/internal/state"
 )
 
 const (
@@ -30,6 +32,16 @@ var tokenURL = "https://platform.claude.com/v1/oauth/token"
 var errNeedsReauth = errors.New("account needs re-authentication")
 
 var httpClient = &http.Client{Timeout: 20 * time.Second}
+
+// callProvider is the one way a call of vibemon's own goes to a provider; a proxied request goes
+// through server.send. Whether this process is still the active one is asked right before: one that
+// has stood down sends nothing.
+func callProvider(req *http.Request, send func(*http.Request) (*http.Response, error)) (*http.Response, error) {
+	if !store.Active() {
+		return nil, state.ErrNotActive
+	}
+	return send(req)
+}
 
 type apiWindow struct {
 	Utilization float64 `json:"utilization"`
@@ -148,7 +160,7 @@ func authGet(url, token string, into any) error {
 // anything else is a plain error that says nothing about the account.
 func doJSON(req *http.Request, into any) error {
 	url := req.URL.String()
-	resp, err := httpClient.Do(req)
+	resp, err := callProvider(req, httpClient.Do)
 	if err != nil {
 		return err
 	}
@@ -286,7 +298,7 @@ func postToken(url string, grant map[string]string, into any) error {
 	req.GetBody = nil
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	resp, err := http.DefaultTransport.RoundTrip(req)
+	resp, err := callProvider(req, http.DefaultTransport.RoundTrip)
 	if err != nil {
 		return err
 	}

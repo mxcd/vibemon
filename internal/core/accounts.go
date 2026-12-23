@@ -92,6 +92,8 @@ type Account struct {
 	UserID        string          `json:"userID,omitempty"`
 	OAuthAccount  json.RawMessage `json:"oauthAccount,omitempty"`
 	NeedsReauth   bool            `json:"needsReauth,omitempty"`
+	// Interrupted: a refresh is open elsewhere and the access token has run out (splitLogins).
+	Interrupted bool `json:"interrupted,omitempty"`
 	// LoginGeneration is the login NeedsReauth was found on, where the store keeps the logins apart
 	// (splitLogins); never set with files.
 	LoginGeneration int64     `json:"loginGeneration,omitempty"`
@@ -820,6 +822,7 @@ func fileLogin(p Profile, o OAuth, userID string, oauthAccount json.RawMessage) 
 	// A login capture for an email that was previously added by token alone: keep the token, drop
 	// the stub so the account exists once, under its real UUID. The stub's filing goes on in the
 	// login; merged into a login filed before, the login keeps its own.
+	var merged []string // the entries that go, their logins with them
 	for key, existing := range v {
 		// A Codex account may share the email; it is a different login and must survive untouched.
 		if existing.kind() == kindClaude && strings.EqualFold(existing.Email, a.Email) {
@@ -836,6 +839,7 @@ func fileLogin(p Profile, o OAuth, userID string, oauthAccount json.RawMessage) 
 			if key != a.UUID {
 				delete(v, key)
 				migrateAccountKey(key, a.UUID)
+				merged = append(merged, key)
 			}
 		}
 	}
@@ -848,6 +852,11 @@ func fileLogin(p Profile, o OAuth, userID string, oauthAccount json.RawMessage) 
 	}
 	if err := saveVault(v); err != nil {
 		return nil, err
+	}
+	for _, key := range merged {
+		if err := store.RemoveLogin(key); err != nil {
+			return nil, err
+		}
 	}
 	return a, nil
 }

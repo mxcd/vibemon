@@ -218,7 +218,14 @@ func (s *server) ranking(kind, family string) (rankView, error) {
 	if err != nil {
 		return rankView{}, err
 	}
-	p, st := loadPrefs(), readFleet()
+	p, err := storedPrefs()
+	if err != nil {
+		return rankView{}, err
+	}
+	st, err := loadFleet()
+	if err != nil {
+		return rankView{}, err
+	}
 	if kind == kindClaude && !slices.ContainsFunc(p.Order, func(k string) bool { return v[k] != nil && v[k].kind() == kindClaude }) {
 		p.Order = []string{autoSlot} // V13: an order that names no Claude account reads as auto
 	}
@@ -290,7 +297,16 @@ func (s *server) storedRuns() (runsFile, map[string][]byte, []state.Request, err
 // dispatch writes the request down before it goes to a, with its run; an unsentError says that it
 // must not go out.
 func (s *server) dispatch(tok runToken, a *Account) error {
+	// A save that failed may have been taken all the same: savedRuns is then older than the store,
+	// whose rows are struck already, and its totals would be written back. So it is done again first.
 	s.saveMu.RLock()
+	for s.saveFailed {
+		s.saveMu.RUnlock()
+		if err := s.saveRuns(); err != nil {
+			return &unsentError{err}
+		}
+		s.saveMu.RLock()
+	}
 	defer s.saveMu.RUnlock()
 	s.mu.Lock()
 	var held run
@@ -316,6 +332,7 @@ func (s *server) dispatch(tok runToken, a *Account) error {
 		err = s.runStore.Dispatch(state.Request{ID: tok.ID, RunID: tok.Worker, UserID: held.UserID, AccountKey: a.UUID}, body)
 	}
 	if err != nil {
+		s.struckUnsent(tok)
 		return &unsentError{err}
 	}
 	s.mu.Lock()
@@ -325,10 +342,25 @@ func (s *server) dispatch(tok runToken, a *Account) error {
 	return nil
 }
 
-// unsentError: the store did not take the request, so it does not go out.
+// struckUnsent ends a request whose dispatch failed: the store may have taken it all the same, so
+// its row is struck with the next save, as of a request that used nothing. One that was written down
+// before, for another account, ends with its request. The run counts as dispatched either way.
+func (s *server) struckUnsent(tok runToken) {
+	s.mu.Lock()
+	var late map[string]requestResult
+	s.dispatched[tok.Worker], s.dirty = true, true
+	if !s.sent[tok.ID] {
+		s.sent[tok.ID] = true
+		late = s.endLocked(tok.ID, requestResult{})
+	}
+	s.mu.Unlock()
+	s.finish(late)
+}
+
+// unsentError: the store did not take the request, or the process has stood down: it does not go out.
 type unsentError struct{ err error }
 
-func (e *unsentError) Error() string { return "not written down: " + e.err.Error() }
+func (e *unsentError) Error() string { return "not sent: " + e.err.Error() }
 func (e *unsentError) Unwrap() error { return e.err }
 
 // resetRuns sets a runs.json that does not parse aside and starts with an empty table, so a crash
@@ -377,6 +409,8 @@ func (s *server) saveRuns() error {
 	s.dirty = false
 	s.mu.Unlock()
 	err := s.storeRuns(f, ended)
+	_, files := s.runStore.(*fileStore) // a file is written whole or not at all, and dispatch writes none
+	s.saveFailed = err != nil && !files
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {

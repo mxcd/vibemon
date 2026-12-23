@@ -477,6 +477,11 @@ func registerCodex(v Vault, home string) (*Account, Usage, error) {
 		}
 		return nil, Usage{}, err
 	}
+	return fileCodex(v, home, r)
+}
+
+// fileCodex is registerCodex for a caller that has upstream's answer about the login already.
+func fileCodex(v Vault, home string, r codexUsageResponse) (*Account, Usage, error) {
 	if codexEmailOK(r.Email) != nil {
 		return nil, Usage{}, fmt.Errorf("%s: %w", home, errNoReportedEmail)
 	}
@@ -643,7 +648,7 @@ func adoptCodexAuthAs(raw []byte, asked string, check Admit, replaced func(home 
 	if err != nil {
 		return "", err
 	}
-	a, u, err := registerCodex(v, home)
+	a, u, err := fileCodex(v, home, r) // no second lookup: one that failed now would fail a filing that is done
 	if err != nil {
 		return "", err
 	}
@@ -655,6 +660,9 @@ func adoptCodexAuthAs(raw []byte, asked string, check Admit, replaced func(home 
 // putBackCodexLogin writes held back into the home under its refresh lock, unless what the home
 // holds is no longer wrote (a refresh came in between). For an adopt that failed after its write.
 func putBackCodexLogin(home string, held, wrote []byte) {
+	if !inFiles() {
+		return // a shared store keeps the newer login of the same account: no older one goes back
+	}
 	release, err := lockLogin(home)
 	if err != nil {
 		log.Printf("vibemon: the login of %s could not be put back: %v", home, err)

@@ -112,7 +112,7 @@ func judged(err error) error {
 		return refusedLogin{err}
 	case errors.As(err, &limited):
 		return &state.CallError{Err: err, Unused: true, Wait: limited.RetryAfter}
-	case errors.As(err, &op) && op.Op == "dial":
+	case errors.Is(err, state.ErrNotActive), errors.As(err, &op) && op.Op == "dial": // nothing went out
 		return &state.CallError{Err: err, Unused: true}
 	}
 	return err

@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"slices"
+	"time"
 
+	"github.com/mxcd/vibemon/internal/model"
 	"github.com/mxcd/vibemon/internal/state"
 )
 
@@ -22,12 +25,38 @@ type splitLogins struct{ state.Store }
 // hasLogin: an entry that may have a login in the store; an API key has none.
 func hasLogin(a *Account) bool { return a != nil && a.APIKey == "" }
 
+// loginRefusals are what a store says about a login; every other error of it says nothing about what was
+// asked for.
+var loginRefusals = []error{state.ErrSpent, state.ErrRejected, state.ErrAttemptOpen, state.ErrWaiting, state.ErrChanged}
+
+// busy marks an error of the store that is no refusal as model.ErrBusy: the same request may pass a
+// moment later, and the credential it came with is not to blame.
+func busy(err error) error {
+	if err == nil || errors.Is(err, fs.ErrNotExist) || errors.As(err, new(*state.HeldError)) ||
+		slices.ContainsFunc(loginRefusals, func(refusal error) bool { return errors.Is(err, refusal) }) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", model.ErrBusy, err)
+}
+
+func (s splitLogins) Login(key string) (state.Login, error) {
+	login, err := s.Store.Login(key)
+	return login, busy(err)
+}
+
+func (s splitLogins) FileLogin(key string, body []byte, refreshToken string) error {
+	return busy(s.Store.FileLogin(key, body, refreshToken))
+}
+
+func (s splitLogins) RemoveLogin(key string) error { return busy(s.Store.RemoveLogin(key)) }
+
 // Read returns the vault with the Claude logins in it. A rejected login flags its entry, and a flag
-// found on an earlier login is gone.
+// found on an earlier login is gone. So does, for as long as it lasts, a login whose refresh another
+// process left open and whose access token has run out (Interrupted).
 func (s splitLogins) Read(name string) ([]byte, error) {
 	raw, err := s.Store.Read(name)
 	if err != nil || name != state.DocumentVault {
-		return raw, err
+		return raw, busy(err)
 	}
 	var v Vault
 	if err := json.Unmarshal(raw, &v); err != nil {
@@ -51,6 +80,8 @@ func (s splitLogins) Read(name string) ([]byte, error) {
 		}
 		a.NeedsReauth = login.Rejected || a.NeedsReauth && a.LoginGeneration == login.Generation
 		a.LoginGeneration = login.Generation
+		a.Interrupted = login.Open && !login.Rejected && a.accessExpired(login.Body)
+		a.NeedsReauth = a.NeedsReauth || a.Interrupted
 	}
 	return json.Marshal(v)
 }
@@ -58,13 +89,16 @@ func (s splitLogins) Read(name string) ([]byte, error) {
 // Write stores the vault without its logins.
 func (s splitLogins) Write(name string, body []byte) error {
 	if name != state.DocumentVault {
-		return s.Store.Write(name, body)
+		return busy(s.Store.Write(name, body))
 	}
 	var v Vault
 	if err := json.Unmarshal(body, &v); err != nil {
 		return err
 	}
 	for key, a := range v {
+		if a.Interrupted { // Read's, not the document's: it ends with the attempt
+			a.Interrupted, a.NeedsReauth = false, false
+		}
 		if !hasLogin(a) || a.kind() != kindClaude || a.OAuth.AccessToken == "" {
 			continue
 		}
@@ -87,5 +121,15 @@ func (s splitLogins) Write(name string, body []byte) error {
 	if err != nil {
 		return err
 	}
-	return s.Store.Write(name, raw)
+	return busy(s.Store.Write(name, raw))
+}
+
+// accessExpired reports whether the access token of the login has run out; body is what the store
+// holds of it.
+func (a *Account) accessExpired(body []byte) bool {
+	if a.kind() == kindClaude {
+		return a.OAuth.expired()
+	}
+	auth, err := parseCodexAuth(".", body)
+	return err == nil && codexTokenStale(auth.Tokens.AccessToken, time.Now().Add(-codexRefreshWindow))
 }

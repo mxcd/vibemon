@@ -147,18 +147,21 @@ func releaseHold() {
 func fleetPath() string { return filepath.Join(stateDir(), "fleet.json") }
 
 func readFleet() fleetState {
+	st, _ := loadFleet() // a display shows what there is
+	return st
+}
+
+// loadFleet is readFleet for who writes or decides on it: it says when the ledger did not read.
+func loadFleet() (fleetState, error) {
 	var st fleetState
-	raw, err := store.Read(state.DocumentFleet)
-	if err == nil {
-		_ = json.Unmarshal(raw, &st)
-	}
+	_, err := readDocument(state.DocumentFleet, &st)
 	if st.Usage == nil {
 		st.Usage = map[string]Usage{}
 	}
 	if st.Bench == nil {
 		st.Bench = map[string]benchEntry{}
 	}
-	return st
+	return st, err
 }
 
 // updateFleet applies fn to the ledger under an exclusive lock and writes it back atomically.
@@ -168,7 +171,10 @@ func updateFleet(fn func(*fleetState)) (fleetState, error) {
 		return fleetState{}, err
 	}
 	defer release()
-	st := readFleet()
+	st, err := loadFleet()
+	if err != nil {
+		return fleetState{}, err
+	}
 	fn(&st)
 	cutoff := time.Now().Add(-24 * time.Hour)
 	kept := st.Turns[:0]

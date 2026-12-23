@@ -206,7 +206,11 @@ func (s *server) spreadWindows(ctx context.Context) {
 		return // the poll reports a vault that does not read
 	}
 	now := s.now()
-	st := readFleet()
+	st, err := loadFleet()
+	if err != nil {
+		log.Printf("vibemon serve: the ledger did not read, no window is planned: %v", err)
+		return
+	}
 	plan := planWindows(windowSeats(v, &st, now), st.WindowStart, now)
 	if !maps.EqualFunc(plan, st.WindowStart, time.Time.Equal) {
 		for key, start := range plan {
@@ -312,7 +316,7 @@ func (s *server) startWindow(ctx context.Context, a *Account) error {
 		}
 		req.Header.Set("Originator", "vibemon")
 		req.Header.Set("User-Agent", "vibemon/"+version)
-		resp, err := s.next.RoundTrip(req)
+		resp, err := s.send(req)
 		if err != nil {
 			return nil, err
 		}

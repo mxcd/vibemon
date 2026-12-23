@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,11 +30,28 @@ type memStore struct {
 	earlier   []state.Request
 	finished  map[string][]byte // by request id
 	unread    error             // what Login answers, when set
+	stoodDown atomic.Bool       // another process is the active one
+	failRead  string            // the document whose next Read fails
+	failSave  bool              // SaveRuns fails
+	lostReply bool              // Dispatch writes and fails
+	lostSave  bool              // SaveRuns writes and fails
+	noReads   error             // what Read and Login answer, when set
+	noRemove  error             // what RemoveLogin answers, when set
+	noWrites  error             // what Write, FileLogin and RemoveLogin answer, when set
 }
+
+func (m *memStore) Active() bool { return !m.stoodDown.Load() }
 
 func (m *memStore) Read(name string) ([]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.failRead == name {
+		m.failRead = ""
+		return nil, errors.New("no answer")
+	}
+	if m.noReads != nil {
+		return nil, m.noReads
+	}
 	body, ok := m.documents[name]
 	if !ok {
 		return nil, fs.ErrNotExist
@@ -44,6 +62,9 @@ func (m *memStore) Read(name string) ([]byte, error) {
 func (m *memStore) Write(name string, body []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.noWrites != nil {
+		return m.noWrites
+	}
 	m.documents[name] = slices.Clone(body)
 	return nil
 }
@@ -51,6 +72,9 @@ func (m *memStore) Write(name string, body []byte) error {
 func (m *memStore) Login(key string) (state.Login, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.noReads != nil {
+		return state.Login{}, m.noReads
+	}
 	if m.unread != nil {
 		return state.Login{}, m.unread
 	}
@@ -64,6 +88,9 @@ func (m *memStore) Login(key string) (state.Login, error) {
 func (m *memStore) FileLogin(key string, body []byte, _ string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.noWrites != nil {
+		return m.noWrites
+	}
 	m.logins[key] = state.Login{Body: slices.Clone(body), Generation: m.logins[key].Generation + 1}
 	return nil
 }
@@ -71,6 +98,12 @@ func (m *memStore) FileLogin(key string, body []byte, _ string) error {
 func (m *memStore) RemoveLogin(key string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.noRemove != nil {
+		return m.noRemove
+	}
+	if m.noWrites != nil {
+		return m.noWrites
+	}
 	delete(m.logins, key)
 	return nil
 }
@@ -96,12 +129,18 @@ func (m *memStore) Runs() (map[string][]byte, []byte, []state.Request, error) {
 func (m *memStore) SaveRuns(changed map[string][]byte, gone []string, meter []byte, ended []string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.failSave {
+		return state.ErrNotActive
+	}
 	maps.Copy(m.runs, changed)
 	for _, id := range gone {
 		delete(m.runs, id)
 	}
 	m.meter = meter
 	m.earlier = slices.DeleteFunc(m.earlier, func(r state.Request) bool { return slices.Contains(ended, r.ID) })
+	if m.lostSave {
+		return errors.New("no answer")
+	}
 	return nil
 }
 
@@ -110,6 +149,9 @@ func (m *memStore) Dispatch(request state.Request, run []byte) error {
 	defer m.mu.Unlock()
 	m.runs[request.RunID] = slices.Clone(run)
 	m.earlier = append(slices.DeleteFunc(m.earlier, func(r state.Request) bool { return r.ID == request.ID }), request)
+	if m.lostReply {
+		return errors.New("no answer")
+	}
 	return nil
 }
 
@@ -525,5 +567,155 @@ func TestUsageNotSavedYetIsCountedOnce(t *testing.T) {
 	r := third.runs["w"]
 	if len(r.Usage) != 1 || r.Usage[0].Tokens["input"] != 30 || len(r.Pending) != 1 || r.Pending[0].Tokens["input"] != 30 || r.inflight != 0 {
 		t.Errorf("three answers of 10: %+v, pending %+v, in flight %d", r.Usage, r.Pending, r.inflight)
+	}
+}
+
+// countedRuns is a lease run on a key account, its requests and the processes that take them in.
+type countedRuns struct {
+	t       *testing.T
+	m       *memStore
+	prices  *priceTable
+	account *Account
+}
+
+func newCountedRuns(t *testing.T) *countedRuns {
+	t.Helper()
+	m := sharedStore(t)
+	prices, err := loadPriceFile("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &countedRuns{t: t, m: m, prices: prices, account: &Account{UUID: "key:k", Email: "k", APIKey: "sk"}}
+}
+
+func (c *countedRuns) next() *server {
+	c.t.Helper()
+	s := newServer(&serverConfig{prices: c.prices})
+	s.runStore = c.m
+	if err := s.loadRuns(); err != nil {
+		c.t.Fatal(err)
+	}
+	if err := s.collectEarlier(); err != nil {
+		c.t.Fatal(err)
+	}
+	return s
+}
+
+func (c *countedRuns) start(s *server, id string) *runToken {
+	c.t.Helper()
+	tok := &runToken{Worker: "w", ID: id}
+	if s.runs["w"] == nil {
+		s.runs["w"] = &run{Lease: true}
+	}
+	s.runs["w"].inflight++
+	if err := s.dispatch(*tok, c.account); err != nil {
+		c.t.Fatal(err)
+	}
+	return tok
+}
+
+func (c *countedRuns) count(s *server, tok *runToken) {
+	s.recordUsage("w", tok.ID, kindClaude, c.account, usage{Model: "claude-opus-5-5", Input: 10}, true)
+	s.leave(tok)
+}
+
+// counted checks the run's totals, what waits for the database and the key's spend against answers
+// answers of 10 input tokens, each of them once.
+func (c *countedRuns) counted(s *server, answers int64, pending int64) {
+	c.t.Helper()
+	r := s.runs["w"]
+	if len(r.Usage) != 1 || r.Usage[0].Tokens["input"] != 10*answers || len(r.Pending) != 1 || r.Pending[0].Tokens["input"] != 10*pending || r.inflight != 0 {
+		c.t.Errorf("%d answers of 10, %d pending: %+v, pending %+v, in flight %d", answers, pending, r.Usage, r.Pending, r.inflight)
+	}
+	if got, each := s.spend["key:k"].MicroUSD, r.Usage[0].CostMicroUSD["input"]/answers; got != answers*each || each == 0 {
+		c.t.Errorf("the key spent %d, %d answers of %d", got, answers, each)
+	}
+}
+
+func TestARunNotStoredYetIsCountedOnce(t *testing.T) {
+	c := newCountedRuns(t)
+	first := c.next()
+	c.count(first, c.start(first, "ended"))
+	open := c.start(first, "open")
+	first.relinquish()
+	c.count(first, open)
+	c.counted(c.next(), 2, 2)
+}
+
+func TestARequestBeforeTheSaveLeavesTheStoredTotals(t *testing.T) {
+	c := newCountedRuns(t)
+	first := c.next()
+	c.count(first, c.start(first, "saved"))
+	if err := first.saveRuns(); err != nil {
+		t.Fatal(err)
+	}
+	c.count(first, c.start(first, "ended"))
+	open := c.start(first, "open")
+	first.relinquish()
+	c.count(first, open)
+	c.counted(c.next(), 3, 3)
+}
+
+// A request is dispatched after a lease batch took the run's pending usage and before the save that
+// holds the batch, and the process ends there: the usage is still pending.
+func TestARequestBeforeALeaseBatchIsSavedLeavesItInTheRun(t *testing.T) {
+	c := newCountedRuns(t)
+	first := c.next()
+	c.count(first, c.start(first, "saved"))
+	if err := first.saveRuns(); err != nil {
+		t.Fatal(err)
+	}
+	first.mu.Lock()
+	batch := first.takePendingLocked()
+	first.mu.Unlock()
+	if len(batch.Usage) != 1 {
+		t.Fatalf("taken: %+v", batch)
+	}
+	open := c.start(first, "open")
+	first.relinquish()
+	c.count(first, open)
+	c.counted(c.next(), 2, 2)
+}
+
+// The store takes a save and does not answer. The next request does it again before it writes its
+// run, so the totals of before that save are not written back.
+func TestASaveWithoutAnAnswerIsDoneAgainBeforeADispatch(t *testing.T) {
+	c := newCountedRuns(t)
+	first := c.next()
+	c.count(first, c.start(first, "saved"))
+	c.m.lostSave = true
+	if err := first.saveRuns(); err == nil {
+		t.Fatal("saved")
+	}
+	first.runs["w"].inflight++
+	if err := first.dispatch(runToken{Worker: "w", ID: "while"}, c.account); !errors.As(err, new(*unsentError)) {
+		t.Errorf("dispatched while the save fails: %v", err)
+	}
+	c.m.lostSave = false
+	c.start(first, "open") // and the process ends here
+	if r := c.next().runs["w"]; len(r.Usage) != 1 || r.Usage[0].Tokens["input"] != 10 {
+		t.Errorf("the usage of the saved request: %+v", r.Usage)
+	}
+}
+
+// A request that moved and whose second dispatch fails leaves no run behind: the save before it had
+// struck the run, and the store may have written it again.
+func TestAFailedSecondDispatchCountsAsDispatched(t *testing.T) {
+	c := newCountedRuns(t)
+	s := c.next()
+	tok := c.start(s, "q")
+	delete(s.runs, "w") // gone before the first save
+	if err := s.saveRuns(); err != nil {
+		t.Fatal(err)
+	}
+	c.m.lostReply = true
+	if err := s.dispatch(*tok, c.account); err == nil {
+		t.Fatal("dispatched")
+	}
+	if err := s.saveRuns(); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.m.runs) != 0 {
+		t.Errorf("rows left: %v", slices.Sorted(maps.Keys(c.m.runs)))
 	}
 }

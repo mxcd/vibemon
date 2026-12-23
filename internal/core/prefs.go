@@ -145,14 +145,16 @@ type webPrefs struct {
 }
 
 func loadPrefs() prefs {
+	p, _ := storedPrefs() // a display shows the defaults
+	return p
+}
+
+// storedPrefs is loadPrefs for who writes or decides on them: it says when they did not read.
+func storedPrefs() (prefs, error) {
 	p := prefs{Density: densityExtended}
-	raw, err := store.Read(state.DocumentPreferences)
-	if err != nil {
-		return p
-	}
 	var stored prefs
-	if json.Unmarshal(raw, &stored) != nil {
-		return p
+	if parsed, err := readDocument(state.DocumentPreferences, &stored); !parsed {
+		return p, err
 	}
 	switch stored.Density {
 	case densityCondensed, densityExtended, densityFull:
@@ -165,7 +167,7 @@ func loadPrefs() prefs {
 	p.Reserve = stored.Reserve
 	p.ReserveMin = stored.ReserveMin
 	p.Web = stored.Web
-	return p
+	return p, nil
 }
 
 func savePrefs(p prefs) error {
@@ -185,7 +187,10 @@ func updatePrefs(change func(*prefs) error) error {
 		return err
 	}
 	defer release()
-	p := loadPrefs()
+	p, err := storedPrefs()
+	if err != nil {
+		return err
+	}
 	if err := change(&p); err != nil {
 		return err
 	}
