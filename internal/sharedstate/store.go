@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/govengers/auth/seal"
@@ -35,6 +36,8 @@ type Options struct {
 	Holder string       // this replica's name, for people who read the row
 }
 
+var _ state.Store = (*Store)(nil)
+
 // Store is the state in PostgreSQL. It is safe for concurrent use.
 type Store struct {
 	pool    *pgxpool.Pool
@@ -48,6 +51,25 @@ type Store struct {
 	writes sync.Mutex
 	// documents is what is stored, as read or written by this process.
 	documents map[string]document
+
+	// mutex guards what is held of the logins, and orders their writes.
+	mutex  sync.Mutex
+	logins map[string]login
+	// attempts are the open ones that are this process's own.
+	attempts map[string]bool
+
+	// runs orders the writes of the runs, so that a save cannot put an older account back.
+	runs sync.Mutex
+
+	running  atomic.Int64 // calls of Refresh
+	pending  sync.Mutex   // guards endings
+	endings  []*ending
+	settling sync.Mutex
+	stop     context.CancelFunc
+	settled  chan struct{}
+
+	// reach is replaced by tests that take the database away from the endings.
+	reach func(context.Context) error
 
 	// commit is replaced by tests that lose a commit's answer.
 	commit func(context.Context, pgx.Tx) error
@@ -67,11 +89,16 @@ func Open(ctx context.Context, options *Options) (*Store, error) {
 		pool.Close()
 		return nil, err
 	}
-	return &Store{
-		pool: pool, renewal: renewal, sealer: options.Sealer, holder: options.Holder + "/" + rand.Text(),
+	settling, stop := context.WithCancel(context.Background())
+	store := &Store{
+		logins: map[string]login{}, attempts: map[string]bool{}, stop: stop, settled: make(chan struct{}),
+		reach: func(context.Context) error { return nil },
+		pool:  pool, renewal: renewal, sealer: options.Sealer, holder: options.Holder + "/" + rand.Text(),
 		leading: leading{clock: time.Now}, documents: map[string]document{},
 		commit: func(ctx context.Context, tx pgx.Tx) error { return tx.Commit(ctx) },
-	}, nil
+	}
+	go store.keepSettling(settling)
+	return store, nil
 }
 
 func openPool(ctx context.Context, url string, size int32) (*pgxpool.Pool, error) {
@@ -94,8 +121,10 @@ func openPool(ctx context.Context, url string, size int32) (*pgxpool.Pool, error
 	return pool, nil
 }
 
-// Close closes the connections.
+// Close stops and closes the connections. What is Unsettled then is lost.
 func (s *Store) Close() {
+	s.stop()
+	<-s.settled
 	s.pool.Close()
 	s.renewal.Close()
 }

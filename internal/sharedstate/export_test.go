@@ -16,3 +16,12 @@ func (s *Store) SetClock(clock func() time.Time) {
 
 // SetCommit replaces what commits a write's transaction.
 func (s *Store) SetCommit(commit func(context.Context, pgx.Tx) error) { s.commit = commit }
+
+// SetReach replaces what stands between an ending and the database.
+func (s *Store) SetReach(reach func(context.Context) error) { s.reach = reach }
+
+// StopSettling leaves every retry to the test's calls of Settle.
+func (s *Store) StopSettling() {
+	s.stop()
+	<-s.settled
+}

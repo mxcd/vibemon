@@ -32,6 +32,13 @@ type leading struct {
 	databaseTime, measuredAt time.Time
 }
 
+// now is this computer's time.
+func (l *leading) now() time.Time {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	return l.clock()
+}
+
 // Leadership is what the row says of the active one.
 type Leadership struct {
 	Phase    string // new, importing or in use
@@ -77,6 +84,9 @@ func (s *Store) BecomeActive(ctx context.Context, address, secret string) (bool,
 	s.writes.Lock()
 	clear(s.documents)
 	s.writes.Unlock()
+	s.mutex.Lock()
+	clear(s.logins)
+	s.mutex.Unlock()
 	s.leading.mutex.Lock()
 	defer s.leading.mutex.Unlock()
 	s.leading.epoch = row.Epoch
