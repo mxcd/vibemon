@@ -18,6 +18,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+
+	"github.com/google/uuid"
 )
 
 const (
@@ -59,6 +61,10 @@ func (o OAuth) expired() bool {
 
 // Account is one stored identity: a Claude login or a ChatGPT (Codex) one.
 type Account struct {
+	// ID names this filing of the account, not the account: saveVault gives a new entry one, a login or
+	// key replaced under its entry keeps it, and one removed and filed again gets another. Server pools
+	// hold these, so a new credential under an old name is in no pool.
+	ID       string `json:"id,omitempty"`
 	UUID     string `json:"uuid"`
 	Email    string `json:"email"`
 	Label    string `json:"label"`
@@ -217,11 +223,22 @@ func loadVault() (Vault, error) {
 }
 
 func saveVault(v Vault) error {
+	v.giveFilingIDs()
 	blob, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
 	return secrets.write(vaultService, string(blob))
+}
+
+// giveFilingIDs gives every entry without a filing id one and reports whether any lacked it.
+func (v Vault) giveFilingIDs() (gave bool) {
+	for _, a := range v {
+		if a != nil && a.ID == "" {
+			a.ID, gave = uuid.NewString(), true
+		}
+	}
+	return gave
 }
 
 func (v Vault) sorted() []*Account {
@@ -779,12 +796,21 @@ func fileLogin(p Profile, o OAuth, userID string, oauthAccount json.RawMessage) 
 	if err != nil {
 		return nil, err
 	}
+	// A second sign-in is the same filing.
+	refiled := v[a.UUID] != nil
+	if refiled {
+		a.ID = v[a.UUID].ID
+	}
 	// A login capture for an email that was previously added by token alone: keep the token, drop
-	// the stub so the account exists once, under its real UUID.
+	// the stub so the account exists once, under its real UUID. The stub's filing goes on in the
+	// login; merged into a login filed before, the login keeps its own.
 	for key, existing := range v {
 		// A Codex account may share the email; it is a different login and must survive untouched.
 		if existing.kind() == kindClaude && strings.EqualFold(existing.Email, a.Email) {
 			a.HeadlessToken = existing.HeadlessToken
+			if !refiled && existing.OAuth.AccessToken == "" {
+				a.ID = existing.ID
+			}
 			if a.UserID == "" {
 				a.UserID = existing.UserID
 			}
