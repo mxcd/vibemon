@@ -54,6 +54,7 @@ type Leadership struct {
 	Holder   string
 	Address  string // where the active one takes passed requests
 	Secret   string // proves the active one to who passes a request on
+	Released int64  // the last epoch that was handed over by its holder
 	// Gone is how long ago the active one's time ran out, negative while one is active.
 	Gone time.Duration
 }
@@ -66,7 +67,7 @@ func (s *Store) Leadership(ctx context.Context) (Leadership, error) {
 	}
 	return Leadership{
 		Phase: row.Phase, Imported: row.ImportedAt.Valid, Epoch: row.Epoch, Holder: row.Holder, Address: row.Address,
-		Secret: row.Secret, Gone: time.Duration(row.GoneSeconds * float64(time.Second)),
+		Secret: row.Secret, Released: row.Released, Gone: time.Duration(row.GoneSeconds * float64(time.Second)),
 	}, nil
 }
 

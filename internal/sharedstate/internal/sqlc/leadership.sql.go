@@ -46,9 +46,11 @@ func (q *Queries) CompleteImport(ctx context.Context) error {
 }
 
 const handOver = `-- name: HandOver :execrows
-UPDATE leadership SET until = clock_timestamp() WHERE epoch = $1 AND until > clock_timestamp()
+UPDATE leadership SET until = clock_timestamp(), released = epoch WHERE epoch = $1 AND until > clock_timestamp()
 `
 
+// released tells a handover from a time that ran out, also after the next one won: it finishes what
+// it took.
 func (q *Queries) HandOver(ctx context.Context, epoch int64) (int64, error) {
 	result, err := q.db.Exec(ctx, handOver, epoch)
 	if err != nil {
@@ -75,7 +77,7 @@ func (q *Queries) LockLeadership(ctx context.Context) (LockLeadershipRow, error)
 }
 
 const readLeadership = `-- name: ReadLeadership :one
-SELECT phase, imported_at, epoch, holder, address, secret,
+SELECT phase, imported_at, epoch, holder, address, secret, released,
     extract(epoch FROM clock_timestamp() - greatest(until, 'epoch'::timestamptz))::double precision AS gone_seconds
 FROM leadership
 `
@@ -87,6 +89,7 @@ type ReadLeadershipRow struct {
 	Holder      string
 	Address     string
 	Secret      string
+	Released    int64
 	GoneSeconds float64
 }
 
@@ -102,6 +105,7 @@ func (q *Queries) ReadLeadership(ctx context.Context) (ReadLeadershipRow, error)
 		&i.Holder,
 		&i.Address,
 		&i.Secret,
+		&i.Released,
 		&i.GoneSeconds,
 	)
 	return i, err

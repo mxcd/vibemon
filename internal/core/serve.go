@@ -257,7 +257,7 @@ type server struct {
 	admitting atomic.Bool
 	// takesPassed: what the peer port brings is answered here, also while Serve.HoldBack waits.
 	takesPassed atomic.Bool
-	// arriving counts the harness requests that are admitted and not yet written down (arrive).
+	// arriving counts the harness requests that are admitted and not yet sent (arrive).
 	arriving atomic.Int64
 	shared   bool
 	// sockets ends, by closeSockets, the sockets passed on.
@@ -324,8 +324,8 @@ func (s *server) forHarness(r *http.Request) bool {
 
 type arrivalKey struct{}
 
-// arrive counts a harness request as arriving until written is called, which its first Dispatch or
-// its end does. Counting comes before the look at whether it is admitted, so that HoldBack, which
+// arrive counts a harness request as arriving until written is called, which its first send (past the
+// check in server.send) or its end does. Counting comes before the look at whether it is admitted, so that HoldBack, which
 // stops admitting and then reads the count, misses none.
 func (s *server) arrive(r *http.Request) (*http.Request, func()) {
 	if !s.forHarness(r) {
