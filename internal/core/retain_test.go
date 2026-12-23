@@ -1,6 +1,11 @@
 package core
 
-import "testing"
+import (
+	"maps"
+	"slices"
+	"testing"
+	"time"
+)
 
 // A run that was loaded and is over is struck by the first save, with files and with another store.
 func TestARunRetainedBeforeTheFirstSaveIsDeleted(t *testing.T) {
@@ -23,7 +28,7 @@ func TestARunRetainedBeforeTheFirstSaveIsDeleted(t *testing.T) {
 				return s
 			}
 			first := started()
-			first.runs["over"], first.dirty = &run{}, true
+			first.runs["over"], first.runs["stays"], first.dirty = &run{}, &run{Expires: time.Now().Add(time.Hour).Unix()}, true
 			if err := first.saveRuns(); err != nil {
 				t.Fatal(err)
 			}
@@ -35,8 +40,8 @@ func TestARunRetainedBeforeTheFirstSaveIsDeleted(t *testing.T) {
 			if err := second.saveRuns(); err != nil {
 				t.Fatal(err)
 			}
-			if r := started().runs["over"]; r != nil {
-				t.Errorf("still stored: %+v", r)
+			if runs := started().runs; runs["over"] != nil || runs["stays"] == nil {
+				t.Errorf("stored: %v", slices.Sorted(maps.Keys(runs)))
 			}
 		})
 	}
