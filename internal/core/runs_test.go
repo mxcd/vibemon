@@ -198,8 +198,8 @@ func TestRunsSurviveARestart(t *testing.T) {
 	s := pickServe(t, claudeLogins("a@x.io"), prefs{})
 	w := addRun(s, 1, kindClaude)
 	mustPick(t, s, w, kindClaude, nil)
-	s.recordUsage(w, kindClaude, &Account{UUID: "key:k", Email: "k", APIKey: "sk"}, usage{Model: "claude-opus-5-5", Input: 10}, true)
-	s.recordUsage(w, kindClaude, &Account{UUID: "key:k", Email: "k", APIKey: "sk"}, usage{}, false)
+	s.recordUsage(w, "", kindClaude, &Account{UUID: "key:k", Email: "k", APIKey: "sk"}, usage{Model: "claude-opus-5-5", Input: 10}, true)
+	s.recordUsage(w, "", kindClaude, &Account{UUID: "key:k", Email: "k", APIKey: "sk"}, usage{}, false)
 	if err := s.saveRuns(); err != nil {
 		t.Fatal(err)
 	}

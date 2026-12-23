@@ -165,6 +165,7 @@ splitting it would rewrite the credential rules above). `cmd/vibemon/main.go` is
 | `store.go`, `login.go` | `state.Store` with files (the vault through `secrets`, `fleet.json`, `prefs.json`, `runs.json`, each Codex `auth.json`) and the engine's way to the logins: every document, run table and login goes through it, a refresh only through `Refresh`. A Claude login is part of the vault document and is written with it |
 | `splitlogins.go` | `splitLogins`, around a store that keeps the logins apart from the vault document: Read puts them into their entries, Write takes them out and refuses one that differs from the stored one |
 | `locks.go` | The locks around a document's read-modify-write: a flock in the state directory with files, a mutex with any other store, which needs no writable directory |
+| `requests.go` | The requests written down before they are sent: a process that is not active writes their usage into the rows, the next active one counts them as in flight until it has taken the usage in |
 | `secrets_linux.go` | Linux paths: `.credentials.json`, `.claude.json` (both after `CLAUDE_CONFIG_DIR`), the vault file |
 | `accounts.go` | vault, account kinds, Claude Code state, switch/capture/forget, plan labels |
 | `api.go` | `/api/oauth/usage`, `/api/oauth/profile`, token refresh |

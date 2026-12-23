@@ -218,9 +218,17 @@ type server struct {
 	sent  map[string]bool
 	ended []string
 	// dispatched: runs the store took from a dispatch, which the next save writes again.
-	dispatched  map[string]bool
-	rankings    map[string]rankView  // by harness
-	benchedHere map[string]time.Time // by vault key: benched by this process
+	dispatched map[string]bool
+	// unstruck: what the requests in ended used, until a save has struck their rows. passive: this
+	// process is not the active one, what ends here goes into the rows (requests.go).
+	unstruck map[string]requestResult
+	passive  bool
+	// earlier: requests of earlier active processes not yet taken in, counted as in flight until
+	// earlierDeadline.
+	earlier         map[string]state.Request
+	earlierDeadline time.Time
+	rankings        map[string]rankView  // by harness
+	benchedHere     map[string]time.Time // by vault key: benched by this process
 	// refreshBackoff: accounts whose last refresh failed (not rejected), asked again after it.
 	refreshBackoff backoffs
 	spend          map[string]monthSpend    // by vault key of a key account
@@ -246,7 +254,7 @@ type server struct {
 }
 
 func newServer(cfg *serverConfig) *server {
-	s := &server{cfg: cfg, metrics: newMetrics(), now: time.Now, runStore: &fileStore{}, sent: map[string]bool{}, dispatched: map[string]bool{}, savedRuns: map[string][]byte{}, upstream: defaultUpstream, next: http.DefaultTransport,
+	s := &server{cfg: cfg, metrics: newMetrics(), now: time.Now, runStore: &fileStore{}, sent: map[string]bool{}, dispatched: map[string]bool{}, unstruck: map[string]requestResult{}, earlier: map[string]state.Request{}, savedRuns: map[string][]byte{}, upstream: defaultUpstream, next: http.DefaultTransport,
 		runs: map[string]*run{}, rankings: map[string]rankView{}, benchedHere: map[string]time.Time{},
 		spend: map[string]monthSpend{}, unpricedSeen: map[string]bool{}, standingAt: map[string]time.Time{}, promptedAt: map[string]time.Time{},
 		usable: map[string]usableAccounts{}, userInflight: map[string]int{}, bodyWait: time.Duration(cfg.BodySeconds) * time.Second}
@@ -321,19 +329,10 @@ func (s *server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 
 func (s *server) leave(tok *runToken) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.sent[tok.ID] {
-		delete(s.sent, tok.ID)
-		s.ended, s.dirty = append(s.ended, tok.ID), true
-	}
-	if r := s.runs[tok.Worker]; r != nil {
-		r.inflight--
-		if r.UserID != "" && !r.Lease { // a lease token's requests do not count against its user's (enterLease)
-			if s.userInflight[r.UserID]--; s.userInflight[r.UserID] <= 0 {
-				delete(s.userInflight, r.UserID)
-			}
-		}
-	}
+	late := s.endLocked(tok.ID, requestResult{}) // nothing used, unless recordUsage ended it
+	s.releaseLocked(tok.Worker)
+	s.mu.Unlock()
+	s.finish(late)
 	tellChangeHooks()
 }
 
@@ -460,6 +459,11 @@ func (s *server) run(ctx, cut context.Context, public, ops net.Listener) error {
 			case <-tick.C:
 				if n%60 == 0 {
 					s.retain()
+				}
+				if n%int(earlierEvery/time.Second) == 0 {
+					if err := s.collectEarlier(); err != nil {
+						log.Printf("vibemon serve: the earlier requests were not read: %v", err)
+					}
 				}
 				if err := s.saveRuns(); err != nil {
 					log.Printf("vibemon serve: %s not written: %v", runsPath(), err)

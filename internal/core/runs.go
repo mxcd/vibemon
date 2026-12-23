@@ -240,7 +240,7 @@ func (s *server) dropRankings() {
 }
 
 func (s *server) loadRuns() error {
-	f, err := s.storedRuns()
+	f, earlier, err := s.storedRuns()
 	var torn *tornState
 	if errors.As(err, &torn) {
 		return s.resetRuns(torn.cause)
@@ -249,7 +249,6 @@ func (s *server) loadRuns() error {
 		return err
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for w, r := range f.Runs {
 		s.runs[w] = r
 	}
@@ -257,29 +256,32 @@ func (s *server) loadRuns() error {
 		s.spend[k] = sp
 	}
 	s.leaseBatches = f.Batches
+	s.mu.Unlock()
+	s.takeEarlier(earlier)
 	return nil
 }
 
-// storedRuns is the run table as the store holds it; a tornState error when it does not parse.
-func (s *server) storedRuns() (runsFile, error) {
+// storedRuns is the run table as the store holds it, with the requests of earlier active processes;
+// a tornState error when it does not parse.
+func (s *server) storedRuns() (runsFile, []state.Request, error) {
 	f := runsFile{Runs: map[string]*run{}}
-	runs, meter, _, err := s.runStore.Runs()
+	runs, meter, earlier, err := s.runStore.Runs()
 	if err != nil {
-		return f, err
+		return f, nil, err
 	}
 	for id, body := range runs {
 		var r *run
 		if err := json.Unmarshal(body, &r); err != nil {
-			return f, &tornState{err}
+			return f, nil, &tornState{err}
 		}
 		f.Runs[id] = r
 	}
 	if meter != nil {
 		if err := json.Unmarshal(meter, &f); err != nil {
-			return f, &tornState{err}
+			return f, nil, &tornState{err}
 		}
 	}
-	return f, nil
+	return f, earlier, nil
 }
 
 // dispatch writes the request down before it goes to a, with its run; an unsentError says that it
@@ -373,7 +375,7 @@ func (s *server) saveRuns() error {
 		s.dirty = true
 		return err
 	}
-	s.ended = s.ended[len(ended):]
+	s.struckLocked(ended)
 	return nil
 }
 
@@ -424,60 +426,45 @@ func (s *server) overBudgetLocked(a *Account, now time.Time) bool {
 // account's spend and the counters. A model without a price is counted at its vendor's highest
 // prices and marked unpriced, so a budget closes early rather than never. An answer whose usage
 // could not be read (ok false), or was read without its terminal event (u.partial: its first counts
-// are kept), counts in the run's unmetered.
-func (s *server) recordUsage(worker, kind string, a *Account, u usage, ok bool) {
-	if !ok || u.partial {
-		s.mu.Lock()
-		if r := s.runs[worker]; r != nil {
-			r.Unmetered++
-			if r.Lease {
-				r.PendingUnmetered++
-			}
-			s.dirty = true
-		}
-		s.mu.Unlock()
-	}
-	if !ok {
-		s.metrics.inc("vibemon_usage_unreadable_total", "harness", kind)
-		return
-	}
-	p, row, unpriced := s.cfg.prices.priceOf(kind, u.Model)
-	tokens, cost := u.tokens(), costMicroUSD(p, u)
-	billing := "list"
+// are kept), counts in the run's unmetered. The request id is struck by the save that holds what is
+// counted here (endLocked).
+func (s *server) recordUsage(worker, id, kind string, a *Account, u usage, ok bool) {
+	result := requestResult{Unmetered: !ok || u.partial}
+	var tokens, cost map[string]int64
+	var unpriced bool
+	billing, label := "list", ""
 	if a.APIKey != "" {
 		billing = "billed"
 	}
-	var total int64
-	for _, c := range cost {
-		total += c
+	if ok {
+		p, row, without := s.cfg.prices.priceOf(kind, u.Model)
+		tokens, cost, unpriced, label = u.tokens(), costMicroUSD(p, u), without, row
+		if label == "" {
+			label = "other" // a model the table does not name is no label value of its own
+		}
+		result.Lines = []usageTotal{{Model: u.Model, Billing: billing, Tokens: tokens, CostMicroUSD: cost, Unpriced: unpriced}}
+		if a.APIKey != "" {
+			result.Account, result.Month = a.UUID, month(s.now())
+		}
 	}
-	label := row
-	if label == "" {
-		label = "other" // a model the table does not name is no label value of its own
-	}
-	now := s.now()
 	s.mu.Lock()
-	if r := s.runs[worker]; r != nil {
-		r.Usage = addUsage(r.Usage, u.Model, billing, tokens, cost, unpriced)
-		if r.Lease {
-			r.Pending = addUsage(r.Pending, u.Model, billing, tokens, cost, unpriced)
-		}
-	}
-	if a.APIKey != "" {
-		sp := s.spend[a.UUID]
-		if sp.Month != month(now) {
-			sp = monthSpend{Month: month(now)}
-		}
-		sp.MicroUSD += total
-		s.spend[a.UUID] = sp
-	}
+	s.countLocked(worker, result)
+	late := s.endLocked(id, result)
 	firstUnpriced := unpriced && !s.unpricedSeen[kind+"/"+u.Model]
 	if firstUnpriced {
 		s.unpricedSeen[kind+"/"+u.Model] = true
 	}
-	s.dirty = true
 	s.mu.Unlock()
+	s.finish(late)
+	if !ok {
+		s.metrics.inc("vibemon_usage_unreadable_total", "harness", kind)
+		return
+	}
 
+	var total int64
+	for _, c := range cost {
+		total += c
+	}
 	for k, n := range tokens {
 		s.metrics.add("vibemon_usage_tokens_total", float64(n), "harness", kind, "account", a.Email, "model", label, "kind", k)
 	}

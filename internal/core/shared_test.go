@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"maps"
@@ -181,5 +182,99 @@ func TestASharedStoreNeedsNoDirectory(t *testing.T) {
 	m.unread = errors.New("no answer")
 	if _, err := adoptCodexAuth(raw, email); !errors.Is(err, m.unread) {
 		t.Errorf("filing over an unread login: %v", err)
+	}
+}
+
+// A process that is not active cannot save: what it counted and did not save, and what ends
+// afterwards, goes into the requests' rows. What a save holds is struck with it.
+func TestUsageOfAProcessThatStandsDownGoesIntoTheRows(t *testing.T) {
+	m := sharedStore(t)
+	prices, err := loadPriceFile("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newServer(&serverConfig{prices: prices})
+	s.runStore = m
+	account := &Account{UUID: "key:k", Email: "k", APIKey: "sk"}
+	use := usage{Model: "claude-opus-5-5", Input: 10}
+	start := func(id string) *runToken {
+		tok := &runToken{Worker: "w", ID: id}
+		if s.runs["w"] == nil {
+			s.runs["w"] = &run{}
+		}
+		s.runs["w"].inflight++
+		if err := s.dispatch(*tok, account); err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	saved, unsaved, late, silent := start("saved"), start("unsaved"), start("late"), start("silent")
+	s.recordUsage("w", saved.ID, kindClaude, account, use, true)
+	s.leave(saved)
+	if err := s.saveRuns(); err != nil {
+		t.Fatal(err)
+	}
+	s.recordUsage("w", unsaved.ID, kindClaude, account, use, true)
+	s.leave(unsaved)
+	s.relinquish()
+	s.recordUsage("w", late.ID, kindClaude, account, usage{}, false)
+	s.leave(late)
+	s.leave(silent)
+
+	if got := slices.Sorted(maps.Keys(m.finished)); !slices.Equal(got, []string{"late", "silent", "unsaved"}) {
+		t.Fatalf("written into the rows: %v", got)
+	}
+	var result requestResult
+	if err := json.Unmarshal(m.finished["unsaved"], &result); err != nil || result.Account != "key:k" || result.Month != month(time.Now()) ||
+		len(result.Lines) != 1 || result.Lines[0].Tokens["input"] != 10 || result.Unmetered {
+		t.Errorf("the unsaved one: %v %+v", err, result)
+	}
+	if string(m.finished["late"]) != `{"unmetered":true}` || string(m.finished["silent"]) != `{}` {
+		t.Errorf("late %s, silent %s", m.finished["late"], m.finished["silent"])
+	}
+}
+
+// The next active process holds an earlier request's place until it has its usage, and counts one
+// that never brings it as unmetered.
+func TestEarlierRequestsCountUntilTakenIn(t *testing.T) {
+	m := sharedStore(t)
+	now := time.Now()
+	m.runs["w"] = []byte(`{"userId":"u","apiKeyId":"k","account":"key:k"}`)
+	m.runs["l"] = []byte(`{"userId":"u","lease":true}`)
+	m.earlier = []state.Request{{ID: "ends", RunID: "w", UserID: "u"}, {ID: "lost", RunID: "l", UserID: "u"}}
+	s := newServer(&serverConfig{DrainSeconds: 100})
+	s.runStore, s.now = m, func() time.Time { return now }
+	if err := s.loadRuns(); err != nil {
+		t.Fatal(err)
+	}
+	if s.runs["w"].inflight != 1 || s.runs["l"].inflight != 1 || s.userInflight["u"] != 1 {
+		t.Fatalf("in flight: %d %d, the user's %d", s.runs["w"].inflight, s.runs["l"].inflight, s.userInflight["u"])
+	}
+	body, err := json.Marshal(requestResult{Account: "key:k", Month: month(now), Lines: []usageTotal{{Model: "m", Billing: "billed",
+		Tokens: map[string]int64{"input": 10}, CostMicroUSD: map[string]int64{"input": 7}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.earlier[0].Result = body
+	collect := func() {
+		t.Helper()
+		if err := s.collectEarlier(); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.saveRuns(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	collect()
+	if r := s.runs["w"]; r.inflight != 0 || s.userInflight["u"] != 0 || len(r.Usage) != 1 || s.spend["key:k"].MicroUSD != 7 {
+		t.Errorf("taken in: %+v, the user's %d, spend %+v", r, s.userInflight["u"], s.spend["key:k"])
+	}
+	if len(m.earlier) != 1 || s.runs["l"].inflight != 1 {
+		t.Fatalf("the open one: %v, in flight %d", m.earlier, s.runs["l"].inflight)
+	}
+	now = now.Add(100*time.Second + earlierGrace + time.Second)
+	collect()
+	if r := s.runs["l"]; r.inflight != 0 || r.Unmetered != 1 || r.PendingUnmetered != 1 || len(m.earlier) != 0 {
+		t.Errorf("given up: %+v, rows %v", r, m.earlier)
 	}
 }

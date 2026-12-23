@@ -435,8 +435,8 @@ attempts:
 	}
 	s.standingFromHeaders(a, resp)
 	if metered(req) && resp.StatusCode/100 == 2 {
-		answered, worker := a, tok.Worker
-		done := func(u usage, ok bool) { s.recordUsage(worker, kind, answered, u, ok) }
+		answered, worker, id := a, tok.Worker, tok.ID
+		done := func(u usage, ok bool) { s.recordUsage(worker, id, kind, answered, u, ok) }
 		if enc := resp.Header.Get("Content-Encoding"); enc != "" && enc != "identity" {
 			done(usage{}, false) // an encoding the meter cannot read
 		} else {

@@ -739,7 +739,7 @@ func TestPickBudget(t *testing.T) {
 		t.Fatalf("below its ceiling: %s", got)
 	}
 	// An unpriced model is counted at the vendor's highest prices: the ceiling is reached early.
-	s.recordUsage(w, kindClaude, v["key:k1"], usage{Model: "claude-new-9", Output: 20000}, true)
+	s.recordUsage(w, "", kindClaude, v["key:k1"], usage{Model: "claude-new-9", Output: 20000}, true)
 	if sp := s.spend["key:k1"]; sp.MicroUSD < 1e6 {
 		t.Fatalf("20k output tokens of an unpriced model must reach $1: %+v", sp)
 	}
