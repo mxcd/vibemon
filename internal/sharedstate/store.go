@@ -73,6 +73,9 @@ type Store struct {
 
 	// commit is replaced by tests that lose a commit's answer.
 	commit func(context.Context, pgx.Tx) error
+
+	// step is told after each change of an import; tests break it off there.
+	step func(string) error
 }
 
 // Open connects; it does not migrate and does not become active.
@@ -93,6 +96,7 @@ func Open(ctx context.Context, options *Options) (*Store, error) {
 	store := &Store{
 		logins: map[string]login{}, attempts: map[string]bool{}, stop: stop, settled: make(chan struct{}),
 		reach: func(context.Context) error { return nil },
+		step:  func(string) error { return nil },
 		pool:  pool, renewal: renewal, sealer: options.Sealer, holder: options.Holder + "/" + rand.Text(),
 		leading: leading{clock: time.Now}, documents: map[string]document{},
 		commit: func(ctx context.Context, tx pgx.Tx) error { return tx.Commit(ctx) },

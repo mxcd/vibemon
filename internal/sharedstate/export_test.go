@@ -25,3 +25,6 @@ func (s *Store) StopSettling() {
 	s.stop()
 	<-s.settled
 }
+
+// SetImportStep replaces what an import tells of each change.
+func (s *Store) SetImportStep(step func(string) error) { s.step = step }

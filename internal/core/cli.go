@@ -101,6 +101,8 @@ func usageText() {
 
   vibemon                  run the menu bar app; on Linux, its background work in the foreground:
                            both auth proxies, the usage monitor and the dashboard (127.0.0.1:6660)
+  vibemon state import --state <dir> --codex-homes <dir> [--check]
+                           move a stopped server's logins and state into PostgreSQL, once
   vibemon capture          store the account Claude Code is currently logged into
   vibemon capture --stdin  store the login of a .credentials.json read from stdin (for a server)
   vibemon capture --pending
