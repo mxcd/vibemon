@@ -117,7 +117,8 @@ ChatGPT logins are a second account kind and share none of the Claude machinery.
 
 - **One `CODEX_HOME` per login**, at `~/.vibemon/codex/<email>` (`VIBEMON_CODEX_HOMES` overrides the
   parent). The directory is the whole identity; `vibemon codex add <email>` adopts one that is
-  already logged in and only runs `codex login` when there is none.
+  already logged in and only runs `codex login` when there is none. That login runs in a temporary
+  home and reaches the account's home through `adoptCodexAuth`, which compares the name first.
 - **Only the Codex proxy writes `auth.json`, and only like this** (`refreshCodexAuth`). A pooled
   home codex is not running in is never refreshed otherwise, so the proxy refreshes the homes it
   sends with:

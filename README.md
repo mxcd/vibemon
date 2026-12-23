@@ -319,7 +319,8 @@ Claude accounts.
 
 ```sh
 vibemon codex add you@example.com     # adopts ~/.vibemon/codex/you@example.com when it is already
-                                      # logged in, else runs `codex login` there (browser)
+                                      # logged in, else runs `codex login` (browser) and files that
+                                      # login there, only when it is that account's
 vibemon codex add                     # log a new account in and name its home after the reported email
 vibemon list                          # Claude rows, then the Codex ones (ChatGPT · pro)
 vibemon usage                         # both kinds; Codex rows append their per-model limits

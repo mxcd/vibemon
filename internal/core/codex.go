@@ -54,21 +54,13 @@ func codexEmailOK(email string) error {
 	return nil
 }
 
-// placeCodexHome decides where a login belongs once the endpoint has named it. A home the user
-// named keeps whatever is in it: a browser that signed into another account must not make that
-// account take over the home, and its sessions, of the one that was asked for. Only a temporary
-// login home is moved into place, and never over an existing one.
-func placeCodexHome(home string, temporary bool, reported, asked string) (string, error) {
+// placeCodexHome is where a new login belongs once the endpoint has named it, never over a home that
+// exists: that one holds the login, and the sessions, of an account already set up.
+func placeCodexHome(reported string) (string, error) {
 	if codexEmailOK(reported) != nil {
 		return "", errNoReportedEmail
 	}
 	want := codexHome(reported)
-	if cleanPath(home) == cleanPath(want) {
-		return home, nil
-	}
-	if !temporary {
-		return "", fmt.Errorf("%s is logged in as %s, not %s; nothing was moved", home, reported, asked)
-	}
 	if _, err := os.Stat(want); err == nil {
 		return "", fmt.Errorf("%s is already set up in %s; run `vibemon codex add %s` to log it in again", reported, want, reported)
 	}
@@ -570,7 +562,12 @@ func adoptCodexAuthAs(raw []byte, asked string, check Admit, replaced func(home 
 		if err := codexEntryFree(v, codexKey(r.Email)); err != nil {
 			return "", err
 		}
-	} else if v, err := loadVault(); err == nil {
+	} else {
+		// Unread, the vault would say it holds nothing, and an older login would be written over a newer.
+		v, err := loadVault()
+		if err != nil {
+			return "", err
+		}
 		vaultHolds = v[codexKey(r.Email)] != nil
 		if err := codexEntryFree(v, codexKey(r.Email)); err != nil {
 			return "", err
@@ -608,7 +605,7 @@ func adoptCodexAuthAs(raw []byte, asked string, check Admit, replaced func(home 
 		}
 		overwritten = held
 	} else {
-		dest, err := placeCodexHome(tmp, true, r.Email, asked)
+		dest, err := placeCodexHome(r.Email)
 		if err != nil {
 			return "", err
 		}
