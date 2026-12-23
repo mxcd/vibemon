@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"maps"
 	"net"
@@ -566,8 +567,11 @@ func dropCodexLogin(email string) error {
 	if isOwnCodexHome(home) {
 		return fmt.Errorf("%s is the interactive login (~/.codex) and is never written by vibemon", home)
 	}
-	if !codexLoggedIn(home) {
+	// Only "there is none" is no login: a store that did not answer may hold one.
+	if _, err := readCodexLogin(home); errors.Is(err, fs.ErrNotExist) {
 		return nil
+	} else if err != nil {
+		return err
 	}
 	release, err := lockLogin(home)
 	if err != nil {
