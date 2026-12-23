@@ -306,19 +306,11 @@ func (s *server) dispatch(tok runToken, a *Account) error {
 	}
 	s.mu.Unlock()
 	held.Account = a.UUID
-	// What is counted goes into the store with the save that strikes its requests, in one step: here the
-	// run keeps the totals the store took last. Otherwise a process that loses its turn before that save
-	// leaves them in the run and in the requests' rows, and the next one counts them twice.
-	var taken run
-	var err error
-	if body := s.savedRuns[tok.Worker]; body != nil {
-		err = json.Unmarshal(body, &taken)
-	}
-	held.Usage, held.Unmetered, held.Pending, held.PendingUnmetered = taken.Usage, taken.Unmetered, taken.Pending, taken.PendingUnmetered
-	var body []byte
-	if err == nil {
-		body, err = json.Marshal(held)
-	}
+	// The store takes this for a run it has not got. What is counted stays out: it goes in with the save
+	// that strikes its requests, in one step. Otherwise a process that loses its turn before that save
+	// leaves it in the run and in the requests' rows, and the next one counts it twice.
+	held.Usage, held.Unmetered, held.Pending, held.PendingUnmetered = nil, 0, nil, 0
+	body, err := json.Marshal(held)
 	if err == nil {
 		err = s.runStore.Dispatch(state.Request{ID: tok.ID, RunID: tok.Worker, UserID: held.UserID, AccountKey: a.UUID}, body)
 	}

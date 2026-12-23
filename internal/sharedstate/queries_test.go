@@ -44,13 +44,13 @@ func TestOnlyTheActiveOneWrites(t *testing.T) {
 	}
 	dispatch := func(epoch int64, id, account string) int64 {
 		t.Helper()
-		return must[int64](t)(q.Dispatch(ctx, sqlc.DispatchParams{Epoch: epoch, ID: id, RunID: "run", UserID: "u", AccountKey: account, Run: account}))
+		return must[int64](t)(q.Dispatch(ctx, sqlc.DispatchParams{Epoch: epoch, ID: id, RunID: "run", UserID: "u", AccountKey: account, Run: `{"account":"` + account + `","unmetered":1}`}))
 	}
 	if n := dispatch(first.Epoch, "r1", "one"); n != 1 {
 		t.Fatalf("dispatch of the active one: %d", n)
 	}
 	dispatch(first.Epoch, "r1", "two")
-	if runs := must[[]sqlc.Run](t)(q.ListRuns(ctx)); len(runs) != 1 || runs[0].Body != "two" {
+	if runs := must[[]sqlc.Run](t)(q.ListRuns(ctx)); len(runs) != 1 || runs[0].Body != `{"account": "two", "unmetered": 1}` {
 		t.Fatalf("runs after a move: %+v", runs)
 	}
 	if n := must[int64](t)(q.HandOver(ctx, first.Epoch)); n != 1 {

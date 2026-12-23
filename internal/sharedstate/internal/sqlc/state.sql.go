@@ -50,7 +50,7 @@ WITH active AS (
     SELECT l.epoch FROM leadership AS l WHERE l.epoch = $5 AND l.until > clock_timestamp() FOR SHARE
 ), run AS (
     INSERT INTO runs (id, body) SELECT $2::text, $6::text FROM active
-    ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body
+    ON CONFLICT (id) DO UPDATE SET body = jsonb_set(runs.body::jsonb, '{account}', to_jsonb($4::text))::text
 )
 INSERT INTO requests (id, run_id, user_id, account_key, epoch)
 SELECT $1::text, $2::text, $3::text, $4::text, active.epoch FROM active
@@ -67,7 +67,8 @@ type DispatchParams struct {
 }
 
 // One statement: the process is active, the run is written with its account and the request has its
-// row. No row changed: the request is not sent.
+// row. A run that is stored changes its account alone: what it has counted goes in with the save that
+// strikes its requests. No row changed: the request is not sent.
 func (q *Queries) Dispatch(ctx context.Context, arg DispatchParams) (int64, error) {
 	result, err := q.db.Exec(ctx, dispatch,
 		arg.ID,
