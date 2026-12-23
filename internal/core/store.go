@@ -234,11 +234,12 @@ func refreshFile(path string, send func([]byte) ([]byte, string, error)) error {
 	return writeFileAtomic(path, next, 0o600)
 }
 
-// lockLogin takes the lock a refresh of a Codex home takes. Only the files need one: a store that
-// refreshes by itself keeps its own.
+// lockLogin takes the lock a refresh of a Codex home takes, and a filing that writes the home's
+// login: what is checked under it before a refresh still holds when the login is sent. With a store
+// that is not files the home is no directory, and the lock a mutex under its name.
 func lockLogin(home string) (release func(), err error) {
 	if !inFiles() {
-		return func() {}, nil
+		return documentLock("login "+home, true)
 	}
 	return lockFile(filepath.Join(home, codexRefreshLock))
 }

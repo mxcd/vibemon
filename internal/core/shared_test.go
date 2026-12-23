@@ -443,3 +443,23 @@ func TestADrainClosesThePassedSockets(t *testing.T) {
 		t.Errorf("drained after %s with %d in flight", took, serve.InFlight())
 	}
 }
+
+// What refreshCodexAuthIf checks under the home's lock must still hold when the login is sent: a
+// filing takes the same lock, without files as with them.
+func TestAHomeIsLockedWithoutFiles(t *testing.T) {
+	sharedStore(t)
+	home := codexHome("a@x.io")
+	release, err := lockLogin(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := documentLock("login "+home, false); !errors.Is(err, errVaultBusy) {
+		t.Errorf("a locked home: %v", err)
+	}
+	release()
+	unlock, err := documentLock("login "+home, false)
+	if err != nil {
+		t.Fatalf("a released home: %v", err)
+	}
+	unlock()
+}
