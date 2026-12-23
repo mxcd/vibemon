@@ -352,19 +352,45 @@ type ActiveRequest struct {
 	Active bool `json:"active"`
 }
 
+// NamedPoolKindItem is what a named pool holds of one kind of account: its accounts, and how many of
+// them can take a run now.
+type NamedPoolKindItem struct {
+	Kind     string `json:"kind" enum:"claude,codex"`
+	Accounts int    `json:"accounts"`
+	Ready    int    `json:"ready"`
+}
+
+// NamedPoolItem is a named pool that the caller's key may use; kinds holds both kinds, always.
+type NamedPoolItem struct {
+	Name  string              `json:"name"`
+	Title string              `json:"title"`
+	Kinds []NamedPoolKindItem `json:"kinds"`
+}
+
+// NamedPoolsItem is the named pools of the calling key, sorted by name. pooled: the key was made with
+// pools; without any left it reaches nothing. A key without pools and a browser session are not pooled.
+type NamedPoolsItem struct {
+	Pooled bool            `json:"pooled"`
+	Items  []NamedPoolItem `json:"items"`
+}
+
 // MintTokenRequest asks for a lease token: label is the client's, 1 to 200 of A-Z a-z 0-9 . _ : -;
 // leaseSeconds 60 to 3600, 900 when absent.
+// pool names the named pool the lease stays in; absent or empty: none is named.
 type MintTokenRequest struct {
 	Label        string `json:"label" validate:"required"`
 	LeaseSeconds *int   `json:"leaseSeconds,omitempty"`
+	Pool         string `json:"pool,omitempty"`
 }
 
-// MintedTokenItem is a minted lease token: the token's text is answered once.
+// MintedTokenItem is a minted lease token: the token's text is answered once. pool is the
+// named pool of the lease, empty without one.
 type MintedTokenItem struct {
 	ID         string    `json:"id"`
 	Token      string    `json:"token"`
 	Label      string    `json:"label"`
 	LeaseUntil time.Time `json:"leaseUntil"`
+	Pool       string    `json:"pool"`
 }
 
 // TokenParameters name a lease token.

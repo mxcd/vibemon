@@ -49,6 +49,13 @@ export function getAuditLog(client: runtime.Client, options?: runtime.RequestOpt
   return client.read(reads.auditLog, {}, options)
 }
 
+export type PoolsParameters = runtime.NoParameters
+
+/** GET /api/v1/pools (socket target 'pools'). */
+export function getPools(client: runtime.Client, options?: runtime.RequestOptions): Promise<types.NamedPoolsItem> {
+  return client.read(reads.pools, {}, options)
+}
+
 export interface UsageParameters {
   label?: string
 }
@@ -66,6 +73,7 @@ export const reads = {
   users: runtime.liveRead<UsersParameters, runtime.ListResponse<types.UserItem>>({ target: 'users', path: '/users', pathParameters: [], list: true }),
   apiKeys: runtime.liveRead<ApiKeysParameters, runtime.ListResponse<types.KeyItem>>({ target: 'apiKeys', path: '/keys', pathParameters: [], list: true }),
   auditLog: runtime.liveRead<AuditLogParameters, runtime.ListResponse<types.AuditItem>>({ target: 'auditLog', path: '/audit', pathParameters: [], list: true }),
+  pools: runtime.liveRead<PoolsParameters, types.NamedPoolsItem>({ target: 'pools', path: '/pools', pathParameters: [], list: false }),
   usage: runtime.liveRead<UsageParameters, types.LabelUsageItem>({ target: 'usage', path: '/usage', pathParameters: [], list: false }),
 } as const
 
@@ -77,6 +85,7 @@ export const live = {
   users: reads.users,
   apiKeys: reads.apiKeys,
   auditLog: reads.auditLog,
+  pools: reads.pools,
   usage: reads.usage,
 } as const
 

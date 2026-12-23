@@ -88,9 +88,11 @@ func NewLeaseService(options *LeaseServiceOptions) (*LeaseService, error) {
 }
 
 // MintedLeaseToken is a minted token and its text, which exists nowhere else and is answered once.
+// Pool is the name of the lease's named pool, empty without one.
 type MintedLeaseToken struct {
 	Token model.LeaseToken
 	Text  string
+	Pool  string
 }
 
 // leaseFor is the lease of leaseSeconds from now: 900 when absent, 60 to 3600.
@@ -105,9 +107,10 @@ func (s *LeaseService) leaseFor(leaseSeconds *int) (time.Time, error) {
 	return s.now().Add(time.Duration(seconds) * time.Second), nil
 }
 
-// Mint mints a token of the acting user with the label: model.ErrConflict when the user holds
+// Mint mints a token of the acting user with the label, in the named pool; empty: none is named.
+// model.ErrForbidden for a pool the key may not use, model.ErrConflict when the user holds
 // leaseLiveMaximum tokens whose lease runs and that are not revoked.
-func (s *LeaseService) Mint(ctx context.Context, label string, leaseSeconds *int) (*MintedLeaseToken, error) {
+func (s *LeaseService) Mint(ctx context.Context, label, pool string, leaseSeconds *int) (*MintedLeaseToken, error) {
 	who, err := acting(ctx)
 	if err != nil {
 		return nil, err
@@ -118,6 +121,10 @@ func (s *LeaseService) Mint(ctx context.Context, label string, leaseSeconds *int
 	until, err := s.leaseFor(leaseSeconds)
 	if err != nil {
 		return nil, err
+	}
+	// There are no named pools yet: no key may use one.
+	if pool != "" {
+		return nil, model.ErrForbidden
 	}
 	// The user's row is locked until the mutation commits: two mints of one user count and insert one
 	// after the other (SQLite's write lock serializes them anyway).

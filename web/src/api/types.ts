@@ -209,6 +209,7 @@ export interface MeItem {
 export interface MintTokenRequest {
   label: string
   leaseSeconds?: number
+  pool?: string
 }
 
 /** github.com/mxcd/vibemon/internal/api.MintedTokenItem */
@@ -217,6 +218,27 @@ export interface MintedTokenItem {
   token: string
   label: string
   leaseUntil: string
+  pool: string
+}
+
+/** github.com/mxcd/vibemon/internal/api.NamedPoolItem */
+export interface NamedPoolItem {
+  name: string
+  title: string
+  kinds: NamedPoolKindItem[] | null
+}
+
+/** github.com/mxcd/vibemon/internal/api.NamedPoolKindItem */
+export interface NamedPoolKindItem {
+  kind: 'claude' | 'codex'
+  accounts: number
+  ready: number
+}
+
+/** github.com/mxcd/vibemon/internal/api.NamedPoolsItem */
+export interface NamedPoolsItem {
+  pooled: boolean
+  items: NamedPoolItem[] | null
 }
 
 /** github.com/mxcd/vibemon/internal/api.OrderRequest */

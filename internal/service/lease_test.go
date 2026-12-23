@@ -80,7 +80,7 @@ func mintBoundUnderConcurrency(t *testing.T, db *database.Database) {
 					open.Done()
 					open.Wait()
 				}
-				_, err := leases.Mint(ctx, "race", nil)
+				_, err := leases.Mint(ctx, "race", "", nil)
 				return err
 			})
 			mu.Lock()
@@ -131,7 +131,7 @@ func TestLeaseUsageJudgesTheLapseBeforeTheInFlight(t *testing.T) {
 			t.Fatal(err)
 		}
 		sixty := 60
-		if _, err := leases.Mint(ctx, "w-1", &sixty); err != nil {
+		if _, err := leases.Mint(ctx, "w-1", "", &sixty); err != nil {
 			t.Fatal(err)
 		}
 		clock = minted.Add(59 * time.Second)

@@ -129,15 +129,19 @@ func newRegistry(c *controllers, observer livewire.Observer, startUnit livewire.
 			Description: "Revokes one of the caller's API keys; its next request is refused.",
 			Check:       authorization.CanManageKeys(), Handle: c.revokeKey,
 		}),
-		// The lease tokens (docs/plan/impl/lease-tokens.md): the scope lease opens these four and nothing
-		// else. Each has one 409, so a plain Conflict needs no reason.
+		livewire.NewObject("pools", "/pools", &livewire.ObjectOptions[api.NamedPoolsItem, livewire.NoParameters]{
+			Description: "The named pools the calling key may use, sorted by name, each with its accounts and those that are ready, by kind. pooled: the key was made with pools.",
+			Tables:      []string{repository.TableAPIKeys, TablePool}, Read: authorization.CanListPools(), Load: c.namedPools,
+		}),
+		// The lease tokens (docs/plan/impl/lease-tokens.md): the scope lease opens these four and /pools, and
+		// nothing else. Each has one 409, so a plain Conflict needs no reason.
 		livewire.NewMutation("mintToken", http.MethodPost, "/tokens", &livewire.MutationOptions[livewire.NoParameters, api.MintTokenRequest, api.MintedTokenItem]{
-			Description: "Mints a lease token of the caller's user with the client's label; the answer shows the token once. 409 at 256 live tokens.",
+			Description: "Mints a lease token of the caller's user with the client's label; the answer shows the token once. 403 for a named pool that the key may not use, 409 at 256 live tokens.",
 			Check:       authorization.CanLease(), Status: http.StatusCreated, SecretResponse: true, Handle: c.mintToken,
 		}),
 		livewire.NewMutation("extendToken", http.MethodPost, "/tokens/{id}/extend", &livewire.MutationOptions[api.TokenParameters, api.ExtendTokenRequest, api.TokenLeaseItem]{
-			Description: "Sets a lease token's lease to leaseSeconds from now, reviving a lapsed one. 409 for a revoked token.",
-			Check:       authorization.CanLease(), Handle: c.extendToken,
+			Description: "Sets a lease token's lease to leaseSeconds from now, reviving a lapsed one. With an API key only. 409 for a revoked token.",
+			Check:       authorization.CanExtendLease(), Handle: c.extendToken,
 		}),
 		livewire.NewMutation("revokeToken", http.MethodDelete, "/tokens/{id}", &livewire.MutationOptions[api.TokenParameters, livewire.NoBody, livewire.NoContent]{
 			Description: "Revokes a lease token: the proxy refuses its next request. No error for a token revoked or lapsed before.",
@@ -312,12 +316,18 @@ func (c *controllers) setActive(ctx context.Context, parameters *api.UserParamet
 	return new(toUserItem(*user)), nil
 }
 
+// namedPools: there are no named pools yet, so no key is pooled.
+func (c *controllers) namedPools(context.Context, *livewire.NoParameters) (*api.NamedPoolsItem, error) {
+	return &api.NamedPoolsItem{Items: []api.NamedPoolItem{}}, nil
+}
+
 func (c *controllers) mintToken(ctx context.Context, _ *livewire.NoParameters, body *api.MintTokenRequest) (*api.MintedTokenItem, error) {
-	minted, err := c.leases.Mint(ctx, body.Label, body.LeaseSeconds)
+	minted, err := c.leases.Mint(ctx, body.Label, body.Pool, body.LeaseSeconds)
 	if err != nil {
 		return nil, responseError(err)
 	}
-	return &api.MintedTokenItem{ID: minted.Token.ID, Token: minted.Text, Label: minted.Token.Label, LeaseUntil: minted.Token.LeaseUntil}, nil
+	return &api.MintedTokenItem{ID: minted.Token.ID, Token: minted.Text, Label: minted.Token.Label, LeaseUntil: minted.Token.LeaseUntil,
+		Pool: minted.Pool}, nil
 }
 
 func (c *controllers) extendToken(ctx context.Context, parameters *api.TokenParameters, body *api.ExtendTokenRequest) (*api.TokenLeaseItem, error) {

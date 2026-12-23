@@ -69,6 +69,19 @@ func CanLease() authz.Check {
 	return authz.All(authz.IsUser(), authz.HasPermission(ResourceLease, auth.AccessWrite))
 }
 
+// CanExtendLease passes an API key that may lease: whether a lease may be extended depends on the key,
+// and a browser session has none.
+func CanExtendLease() authz.Check {
+	return authz.All(IsAPIKey(), CanLease())
+}
+
+// CanListPools passes a user who may lease or send model requests: both have to know the named pools
+// they may use.
+func CanListPools() authz.Check {
+	return authz.All(authz.IsUser(), authz.Any(authz.HasPermission(ResourceLease, auth.AccessWrite),
+		authz.HasPermission(ResourceInference, auth.AccessWrite)))
+}
+
 // CanManageKeys passes a signed-in user, never an API key: a key cannot mint, list or revoke keys,
 // so it can never make a wider one.
 func CanManageKeys() authz.Check {
