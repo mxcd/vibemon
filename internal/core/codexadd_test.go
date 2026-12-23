@@ -157,3 +157,27 @@ func TestAdoptLeavesTheHomeWhenTheVaultDoesNotRead(t *testing.T) {
 		t.Error("an older login was written over the newer one")
 	}
 }
+
+// A named home that answers with a working login of somebody else is refused as it is: nothing is
+// filed, moved or signed in.
+func TestCodexAddRefusesAForeignLoginInTheNamedHome(t *testing.T) {
+	sandbox(t)
+	homes := codexHomes(t)
+	usageByToken(t, map[string]string{"tok-b": "b@x.io"})
+	_, ran := standInCodex(t)
+	path := filepath.Join(homes, "a@x.io", "auth.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	held := authJSON("tok-b", "2026-12-01T00:00:00Z")
+	if err := os.WriteFile(path, held, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdCodexAdd([]string{"a@x.io"}); err == nil || !strings.Contains(err.Error(), "b@x.io") {
+		t.Errorf("a foreign login: %v", err)
+	}
+	v, err := loadVault()
+	if err != nil || len(v) != 0 || ran() || !bytes.Equal(readFile(t, path), held) {
+		t.Errorf("filed %d, codex run %v, %v", len(v), ran(), err)
+	}
+}
