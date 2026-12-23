@@ -50,6 +50,7 @@ type made struct {
 	generation      int // of the pair that works
 	access, refresh string
 	revoked         bool
+	codex           bool // a ChatGPT login
 }
 
 // Call is one request the provider received: the digest of the token it brought, never the token.
@@ -136,6 +137,11 @@ func (p *Provider) renewLocked(name string, a *made) {
 	a.generation++
 	a.access = fmt.Sprintf("made-up-access-%s-%d", name, p.nextID)
 	a.refresh = fmt.Sprintf("made-up-refresh-%s-%d", name, p.nextID)
+	if a.codex {
+		// An access token of ChatGPT is a JWT: vibemon reads its expiry, which lies far away here.
+		claims, _ := json.Marshal(map[string]any{"exp": time.Now().Add(24 * time.Hour).Unix()})
+		a.access += "." + base64.RawURLEncoding.EncodeToString(claims) + ".made-up"
+	}
 	a.revoked = false
 	p.secrets = append(p.secrets, a.access, a.refresh)
 }
@@ -149,11 +155,8 @@ func (p *Provider) SignInCodex(name string) string {
 		a = &made{}
 		p.accounts[name] = a
 	}
+	a.codex = true
 	p.renewLocked(name, a)
-	// An access token of ChatGPT is a JWT: vibemon reads its expiry, which lies far away here.
-	claims, _ := json.Marshal(map[string]any{"exp": time.Now().Add(24 * time.Hour).Unix()})
-	a.access = "made-up-access-" + name + "-" + fmt.Sprint(p.nextID) + "." + base64.RawURLEncoding.EncodeToString(claims) + ".made-up"
-	p.secrets = append(p.secrets, a.access)
 	blob, _ := json.Marshal(map[string]any{"tokens": map[string]any{
 		"id_token": "made-up-id", "access_token": a.access, "refresh_token": a.refresh, "account_id": "made-up-" + name,
 	}})
@@ -280,11 +283,11 @@ func (p *Provider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.control(w, r)
 		return
 	}
-	if r.URL.Path != "/claude/token" { // token records its own call: the login is in the body
+	if r.URL.Path != "/claude/token" && r.URL.Path != "/codex/token" { // token records its own call: the login is in the body
 		defer p.arrived(r.URL.Path, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))()
 	}
 	switch r.URL.Path {
-	case "/claude/token":
+	case "/claude/token", "/codex/token":
 		p.token(w, r)
 	case "/claude/profile":
 		p.mu.Lock()
@@ -313,8 +316,7 @@ func (p *Provider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.holding(Models, "")
 		answer(w, http.StatusOK, map[string]any{"models": []any{map[string]any{"slug": "made-up-model"}}})
 	case "/backend-api/codex/responses":
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = w.Write([]byte("data: {\"type\":\"response.completed\"}\n\n"))
+		p.message(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -366,6 +368,9 @@ func (p *Provider) token(w http.ResponseWriter, r *http.Request) {
 	}
 	p.renewLocked(name, a)
 	pair := map[string]any{"access_token": a.access, "refresh_token": a.refresh, "expires_in": 8 * 3600}
+	if a.codex {
+		pair["id_token"] = "made-up-id"
+	}
 	p.mu.Unlock()
 	p.holding(Rotated, name)
 	answer(w, http.StatusOK, pair)
@@ -407,6 +412,11 @@ func (p *Provider) message(w http.ResponseWriter, r *http.Request) {
 	select {
 	case <-time.After(delay):
 	case <-r.Context().Done():
+		return
+	}
+	if r.URL.Path == "/backend-api/codex/responses" {
+		_, _ = w.Write([]byte("data: {\"type\":\"response.completed\",\"response\":{\"model\":\"made-up-model\"," +
+			"\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n"))
 		return
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{

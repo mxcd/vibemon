@@ -59,12 +59,24 @@ var faults = []struct {
 	}},
 }
 
-func TestFaultDuringARefresh(t *testing.T) {
+func TestFaultDuringARefresh(t *testing.T) { faultDuringARefresh(t, false) }
+
+func TestFaultDuringACodexRefresh(t *testing.T) { faultDuringARefresh(t, true) }
+
+func faultDuringARefresh(t *testing.T, codex bool) {
+	// The spread of the weekly windows would hold ChatGPT's accounts back; its own test has it on.
+	config := ""
+	if codex {
+		config = `{"drainSeconds":20,"spreadWindows":false}`
+	}
 	for _, place := range places {
 		for _, fault := range faults {
 			t.Run(fault.name+" "+place.name, func(t *testing.T) {
 				scenario(t)
-				c := newCluster(t, 2, "", "a", "b")
+				c := newCluster(t, 2, config)
+				c.codex = codex
+				c.addAccount("a")
+				c.addAccount("b")
 				holder := c.awaitActive(nil)
 				c.order("b")
 				c.answers("steady", "b")

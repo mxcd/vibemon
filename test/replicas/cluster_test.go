@@ -84,6 +84,7 @@ type cluster struct {
 	browser  *http.Client
 	key      string // an API key of the admin
 	requests int
+	codex    bool // the accounts and requests are ChatGPT's, not Claude's
 
 	mu         sync.Mutex
 	replicas   []*replica
@@ -338,6 +339,9 @@ func within(d time.Duration, done func() bool) bool {
 
 var direct = &http.Transport{DisableKeepAlives: true}
 
+// frontMark is the header of an answer that the service in front wrote itself.
+const frontMark = "X-Test-Front"
+
 // ServeHTTP is the service in front: it sends to the replicas that are ready, in turn, and to the next
 // one when a connection is not made.
 func (c *cluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -374,6 +378,7 @@ func (c *cluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	w.Header().Set(frontMark, "1")
 	http.Error(w, "no replica", http.StatusBadGateway)
 }
 
@@ -442,20 +447,33 @@ func (c *cluster) withKey(method, path string, body any, status int, into any) {
 
 func (c *cluster) addAccount(name string) {
 	c.t.Helper()
-	c.api(http.MethodPost, "/api/v1/accounts", map[string]any{"kind": "claude", "method": "login", "credential": c.provider.SignIn(name)},
-		http.StatusCreated, nil)
+	account := map[string]any{"kind": "claude", "method": "login"}
+	if c.codex {
+		account = map[string]any{"kind": "codex", "method": "login", "credential": c.provider.SignInCodex(name), "email": name + "@example.com"}
+	} else {
+		account["credential"] = c.provider.SignIn(name)
+	}
+	c.api(http.MethodPost, "/api/v1/accounts", account, http.StatusCreated, nil)
 }
 
 func (c *cluster) order(names ...string) {
 	c.t.Helper()
-	c.api(http.MethodPut, "/api/v1/order/claude", map[string]any{"keys": names}, http.StatusNoContent, nil)
+	kind, keys := "claude", names
+	if c.codex {
+		kind, keys = "codex", nil
+		for _, name := range names {
+			keys = append(keys, "codex:"+name+"@example.com")
+		}
+	}
+	c.api(http.MethodPut, "/api/v1/order/"+kind, map[string]any{"keys": keys}, http.StatusNoContent, nil)
 }
 
 // reply is what a client got: status 0 is no answer or a cut one.
 type reply struct {
-	status  int
-	account string
-	body    string
+	status     int
+	account    string
+	body       string
+	replica502 bool // a replica, not the service in front, answered 502
 }
 
 var requestNumber struct {
@@ -472,7 +490,11 @@ func (c *cluster) send(session, bearer, hold string) reply {
 	if bearer == "" {
 		bearer = c.key
 	}
-	request, _ := http.NewRequest(http.MethodPost, c.front.URL+"/v1/messages", strings.NewReader(`{"model":"claude-sonnet-5-5","messages":[]}`))
+	path, body := "/v1/messages", `{"model":"claude-sonnet-5-5","messages":[]}`
+	if c.codex {
+		path, body = "/backend-api/codex/responses", `{"model":"made-up-model","input":[],"stream":true}`
+	}
+	request, _ := http.NewRequest(http.MethodPost, c.front.URL+path, strings.NewReader(body))
 	request.Header.Set("Authorization", "Bearer "+bearer)
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("X-Claude-Code-Session-Id", session)
@@ -485,16 +507,18 @@ func (c *cluster) send(session, bearer, hold string) reply {
 		return reply{}
 	}
 	defer func() { _ = response.Body.Close() }()
-	body, err := io.ReadAll(response.Body)
+	answer, err := io.ReadAll(response.Body)
 	if err != nil {
 		return reply{}
 	}
 	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
 		c.mu.Lock()
-		c.unexpected = append(c.unexpected, "a client got "+strconv.Itoa(response.StatusCode)+": "+string(body))
+		c.unexpected = append(c.unexpected, "a client got "+strconv.Itoa(response.StatusCode)+": "+string(answer))
 		c.mu.Unlock()
 	}
-	return reply{status: response.StatusCode, account: c.provider.AnsweredBy(id), body: string(body)}
+	// The service in front marks what it answers itself; a 502 without the mark is a replica's.
+	return reply{status: response.StatusCode, account: c.provider.AnsweredBy(id), body: string(answer),
+		replica502: response.StatusCode == http.StatusBadGateway && response.Header.Get(frontMark) == ""}
 }
 
 // answers expects the session to be answered by the account.
