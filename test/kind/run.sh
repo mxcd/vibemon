@@ -267,6 +267,22 @@ eventually 300 "two replicas, one active, requests answered" settled
 report "the switch from files to replicas (the server stopped)" "$from"
 k -n vibemon get pods -o wide
 
+# What the manifests and the alerts promise, once: the public and the peer port are closed to monitoring, and
+# the active replica has the gauges the alerts read.
+read -r pod ip node <<<"$(active)"
+for port in 6661 6664; do
+  if k -n monitoring exec deployment/probe -- /standin get "http://$ip:$port/healthz" >/dev/null 2>&1; then
+    say "RED: the policy lets monitoring reach port $port" >&2
+    exit 1
+  fi
+done
+for gauge in vibemon_active vibemon_login_unstored vibemon_attempt_open_seconds; do
+  if ! metrics "$ip" | grep -q "^$gauge "; then
+    say "RED: the alerts read $gauge, which the active replica does not write" >&2
+    exit 1
+  fi
+done
+
 read -r pod ip node <<<"$(active)"
 from=$(now)
 k -n vibemon delete pod "$pod" --wait=false
