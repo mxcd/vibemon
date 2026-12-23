@@ -850,13 +850,15 @@ func fileLogin(p Profile, o OAuth, userID string, oauthAccount json.RawMessage) 
 			return nil, err
 		}
 	}
-	if err := saveVault(v); err != nil {
-		return nil, err
-	}
+	// Their logins go before the entries: after a failure they are still there, and filing again finds
+	// them.
 	for _, key := range merged {
 		if err := store.RemoveLogin(key); err != nil {
 			return nil, err
 		}
+	}
+	if err := saveVault(v); err != nil {
+		return nil, err
 	}
 	return a, nil
 }

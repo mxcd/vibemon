@@ -36,7 +36,7 @@ type memStore struct {
 	lostReply bool              // Dispatch writes and fails
 	lostSave  bool              // SaveRuns writes and fails
 	noReads   error             // what Read and Login answer, when set
-	noRemove  error             // what RemoveLogin answers, when set
+	noRemove  error             // what the next RemoveLogin answers, when set
 	noWrites  error             // what Write, FileLogin and RemoveLogin answer, when set
 }
 
@@ -98,8 +98,9 @@ func (m *memStore) FileLogin(key string, body []byte, _ string) error {
 func (m *memStore) RemoveLogin(key string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.noRemove != nil {
-		return m.noRemove
+	if err := m.noRemove; err != nil {
+		m.noRemove = nil
+		return err
 	}
 	if m.noWrites != nil {
 		return m.noWrites
