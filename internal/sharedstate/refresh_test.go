@@ -457,3 +457,44 @@ func TestWokenProcessDispatchesNothing(t *testing.T) {
 		t.Fatalf("%d rows", n)
 	}
 }
+
+// An empty refresh token is no credential: such logins exist side by side and are never refreshed.
+func TestLoginsWithoutARefreshToken(t *testing.T) {
+	w := newWorld(t)
+	a := w.active("a")
+	w.signIn(a, account, "first", "")
+	w.signIn(a, "u-other", "other", "")
+	generation := w.held(a).Generation
+	w.signIn(a, account, "first", "")
+	if got := w.held(a); got.Generation != generation {
+		t.Fatalf("the same login again changed something: %d, want %d", got.Generation, generation)
+	}
+	w.signIn(a, account, "second", "")
+	if got := w.held(a); string(got.Body) != "second" || got.Generation == generation {
+		t.Fatalf("a new sign-in: %q, %d", got.Body, got.Generation)
+	}
+	err := a.Refresh(account, func([]byte) ([]byte, string, error) {
+		t.Error("sent a login that has no refresh token")
+		return nil, "", errors.New("sent")
+	})
+	if !errors.Is(err, state.ErrRejected) {
+		t.Fatalf("a refresh: %v", err)
+	}
+	if n := w.count(`SELECT count(*) FROM logins WHERE attempt IS NOT NULL`); n != 0 {
+		t.Fatalf("%d attempts opened", n)
+	}
+	// One with a token takes its place, and gives it up again.
+	w.signIn(a, account, "with", "made-up token")
+	w.signIn(a, account, "without", "")
+	if err := a.FileLogin("u-other", []byte("with"), "made-up token"); !errors.Is(err, state.ErrSpent) {
+		t.Fatalf("the replaced token: %v", err)
+	}
+	// Removed while it waits, as an imported login does.
+	w.exec(`UPDATE logins SET not_before = clock_timestamp() + interval '1 minute'`)
+	if err := a.RemoveLogin(account); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Login(account); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal(err)
+	}
+}

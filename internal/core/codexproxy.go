@@ -355,7 +355,7 @@ func (p *codexProxy) order(pool []codexAccount, now time.Time, repick bool) []co
 // just rejected.
 func (p *codexProxy) load(a codexAccount, rejected string, now time.Time) (codexCreds, error) {
 	auth, err := readCodexAuth(a.Home)
-	if err == nil && (auth.Tokens.AccessToken == rejected || codexTokenStale(auth.Tokens.AccessToken, now)) {
+	if err == nil && (auth.Tokens.AccessToken == rejected || auth.due(now)) {
 		auth, err = refreshCodexAuth(a.Home, auth.Tokens.AccessToken, now)
 	}
 	if err != nil {

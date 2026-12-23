@@ -106,7 +106,7 @@ type LocalLogin struct {
 type Login struct {
 	AccountKey         string
 	Login              string
-	Digest             string
+	Digest             pgtype.Text
 	Generation         int64
 	RejectedGeneration pgtype.Int8
 	Attempt            pgtype.Text

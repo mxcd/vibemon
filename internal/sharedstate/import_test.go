@@ -486,3 +486,15 @@ func TestImportCleansReasons(t *testing.T) {
 		}
 	}
 }
+
+func TestImportTakesLoginsWithoutARefreshToken(t *testing.T) {
+	w := newWorld(t)
+	in := newInstallation(t, `"u-1":{"uuid":"u-1","email":"one@example.com","oauth":{"accessToken":"a","refreshToken":""}},
+"u-4":{"uuid":"u-4","email":"four@example.com","oauth":{"accessToken":"b","refreshToken":""}}`)
+	if err := in.run(w.importer(), false); err != nil {
+		t.Fatal(err)
+	}
+	if n := w.count(`SELECT count(*) FROM logins WHERE digest IS NULL`); n != 2 {
+		t.Fatalf("%d logins without a digest", n)
+	}
+}

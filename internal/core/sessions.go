@@ -423,7 +423,7 @@ func (p *authProxy) unplaceable(view poolView, activeKey string) []string {
 // one is no use. A dead login is flagged NeedsReauth by refreshParked, a throttle never is (rule 4).
 func (p *authProxy) parkedCreds(a *Account) (proxyCreds, error) {
 	o := a.OAuth
-	if o.expiresSoon() && !p.refreshHeld(a.UUID) {
+	if o.due() && !p.refreshHeld(a.UUID) {
 		fresh, err := p.refreshForSession(a, "")
 		switch {
 		case err == nil:

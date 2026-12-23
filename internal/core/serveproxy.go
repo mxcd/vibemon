@@ -116,7 +116,7 @@ func (s *server) credentials(kind string, a *Account, stale string) (credential,
 		return credential{bearer: a.HeadlessToken, kind: "token"}, nil
 	case kind == kindClaude:
 		o := a.OAuth
-		if stale == "" && !o.expiresSoon() {
+		if stale == "" && !o.due() {
 			return credential{bearer: o.AccessToken, kind: "login"}, nil
 		}
 		sent := o.AccessToken
@@ -140,7 +140,7 @@ func (s *server) credentials(kind string, a *Account, stale string) (credential,
 	}
 	home := codexHome(a.Email)
 	auth, err := readCodexAuth(home)
-	if err == nil && (stale != "" || codexTokenStale(auth.Tokens.AccessToken, s.now())) {
+	if err == nil && (stale != "" || auth.due(s.now())) {
 		sent := auth.Tokens.AccessToken
 		if stale != "" {
 			sent = stale
@@ -534,7 +534,7 @@ func freshOAuth(key, stale string, force bool) (OAuth, error) {
 	if a == nil || a.OAuth.AccessToken == "" {
 		return OAuth{}, fmt.Errorf("%s holds no login: %w", key, errNeedsReauth)
 	}
-	if a.OAuth.AccessToken != stale || !force && !a.OAuth.expiresSoon() {
+	if a.OAuth.AccessToken != stale || !force && !a.OAuth.due() {
 		return a.OAuth, nil
 	}
 	err = refreshLogin(v, a) // a rejected grant sets needsReauth and saves

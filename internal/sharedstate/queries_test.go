@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/mxcd/vibemon/internal/sharedstate/internal/sqlc"
 	"github.com/mxcd/vibemon/internal/testdatabase"
@@ -81,7 +82,7 @@ func TestAttemptsAndSpentLogins(t *testing.T) {
 	ctx, q := context.Background(), queries(t)
 	put := func(key, digest string) int64 {
 		t.Helper()
-		if err := q.PutLogin(ctx, sqlc.PutLoginParams{AccountKey: key, Login: "v1.sealed", Digest: digest}); err != nil {
+		if err := q.PutLogin(ctx, sqlc.PutLoginParams{AccountKey: key, Login: "v1.sealed", Digest: pgtype.Text{String: digest, Valid: true}}); err != nil {
 			t.Fatal(err)
 		}
 		return must[sqlc.Login](t)(q.GetLogin(ctx, key)).Generation

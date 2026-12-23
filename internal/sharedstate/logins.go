@@ -14,6 +14,7 @@ import (
 	"github.com/govengers/auth/seal"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/mxcd/vibemon/internal/sharedstate/internal/sqlc"
 	"github.com/mxcd/vibemon/internal/state"
@@ -40,6 +41,15 @@ func loginData(key string) seal.AssociatedData {
 func digest(refreshToken string) string {
 	sum := sha256.Sum256([]byte(refreshToken))
 	return hex.EncodeToString(sum[:])
+}
+
+// digestColumn is a login's digest as stored: none without a refresh token, which is no credential, so
+// that any number of logins may lack one.
+func digestColumn(refreshToken string) pgtype.Text {
+	if refreshToken == "" {
+		return pgtype.Text{}
+	}
+	return pgtype.Text{String: digest(refreshToken), Valid: true}
 }
 
 // Login returns the login of the account, or fs.ErrNotExist.
@@ -91,15 +101,23 @@ func (s *Store) FileLogin(key string, body []byte, refreshToken string) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	delete(s.logins, key)
-	filed := digest(refreshToken)
+	filed := digestColumn(refreshToken)
 	return s.write(ctx, func(q *sqlc.Queries) error {
 		row, err := q.LockLogin(ctx, key)
 		held := err == nil
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("sharedstate: login of %s: %w", key, err)
 		}
-		// the one already held: nothing changes
-		if held && row.Digest == filed {
+		// the one already held: nothing changes. Without a refresh token the body tells.
+		same := held && row.Digest == filed
+		if same && !filed.Valid {
+			current, err := s.sealer.Open(loginData(key), row.Login)
+			if err != nil {
+				return fmt.Errorf("sharedstate: login of %s: %w", key, err)
+			}
+			same = bytes.Equal(current, body)
+		}
+		if same {
 			switch {
 			case row.RejectedGeneration.Valid && row.RejectedGeneration.Int64 == row.Generation:
 				return state.ErrRejected
@@ -108,22 +126,13 @@ func (s *Store) FileLogin(key string, body []byte, refreshToken string) error {
 			}
 			return nil
 		}
-		spent, err := q.IsSpent(ctx, filed)
-		if err != nil {
-			return fmt.Errorf("sharedstate: login of %s: %w", key, err)
+		if filed.Valid {
+			if err := refuseUsed(ctx, q, key, filed); err != nil {
+				return err
+			}
 		}
-		if spent {
-			return state.ErrSpent
-		}
-		holder, err := q.GetLoginHolder(ctx, filed)
-		if err == nil {
-			return &state.HeldError{AccountKey: holder}
-		}
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return fmt.Errorf("sharedstate: login of %s: %w", key, err)
-		}
-		if held {
-			if err := q.SpendLogin(ctx, row.Digest); err != nil {
+		if held && row.Digest.Valid {
+			if err := q.SpendLogin(ctx, row.Digest.String); err != nil {
 				return fmt.Errorf("sharedstate: login of %s: %w", key, err)
 			}
 		}
@@ -132,6 +141,25 @@ func (s *Store) FileLogin(key string, body []byte, refreshToken string) error {
 		}
 		return nil
 	})
+}
+
+// refuseUsed refuses a refresh token that was used before or that another account holds.
+func refuseUsed(ctx context.Context, q *sqlc.Queries, key string, filed pgtype.Text) error {
+	spent, err := q.IsSpent(ctx, filed.String)
+	if err != nil {
+		return fmt.Errorf("sharedstate: login of %s: %w", key, err)
+	}
+	if spent {
+		return state.ErrSpent
+	}
+	holder, err := q.GetLoginHolder(ctx, filed)
+	if err == nil {
+		return &state.HeldError{AccountKey: holder}
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("sharedstate: login of %s: %w", key, err)
+	}
+	return nil
 }
 
 // RemoveLogin removes the account's login, if there is one.
@@ -210,7 +238,7 @@ func (s *Store) begin(key string) (attempt, error) {
 		if err != nil {
 			return fmt.Errorf("sharedstate: refresh of %s: %w", key, err)
 		}
-		sealed, begun.digest = row.Login, row.Digest
+		sealed, begun.digest = row.Login, row.Digest.String
 		return nil
 	})
 	if err != nil {
@@ -243,6 +271,8 @@ func (s *Store) whyNot(ctx context.Context, q *sqlc.Queries, key string, generat
 		return fmt.Errorf("sharedstate: refresh of %s: %w", key, err)
 	case row.Generation != generation:
 		return state.ErrChanged
+	case !row.Digest.Valid: // nothing to refresh it with: a person has to sign in
+		return state.ErrRejected
 	case row.RejectedGeneration.Valid && row.RejectedGeneration.Int64 == row.Generation:
 		return state.ErrRejected
 	case row.Attempt.Valid:

@@ -57,6 +57,15 @@ func (o OAuth) expiresSoon() bool {
 	return time.UnixMilli(o.ExpiresAt).Before(time.Now().Add(5 * time.Minute))
 }
 
+// due reports whether the login is to be refreshed now: shortly before it expires, and without a
+// refresh token only once it has, as all that is left then is to say that a person has to sign in.
+func (o OAuth) due() bool {
+	if o.RefreshToken == "" {
+		return o.expired()
+	}
+	return o.expiresSoon()
+}
+
 // expired: past its expiry, or of unknown expiry.
 func (o OAuth) expired() bool {
 	return o.ExpiresAt == 0 || !time.UnixMilli(o.ExpiresAt).After(time.Now())
@@ -1002,7 +1011,7 @@ func activeLoginDead(token string) bool {
 // for the active account (rule 3), and only under lockVault: two refreshes of one refresh token race
 // its rotation.
 func refreshParked(v Vault, a *Account) error {
-	if !a.OAuth.expiresSoon() {
+	if !a.OAuth.due() {
 		return nil
 	}
 	return refreshLogin(v, a)
@@ -1017,6 +1026,9 @@ func refreshLogin(v Vault, a *Account) error {
 		var held OAuth
 		if err := json.Unmarshal(body, &held); err != nil {
 			return nil, "", fmt.Errorf("the stored login of %s does not parse: %w", a.Email, err)
+		}
+		if held.RefreshToken == "" {
+			return nil, "", refusedLogin{fmt.Errorf("%s has no refresh token: %w", a.Email, errNeedsReauth)}
 		}
 		next, err := refreshToken(held.RefreshToken)
 		observeRefresh(kindClaude, err)

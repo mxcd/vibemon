@@ -118,6 +118,14 @@ type codexAuth struct {
 	} `json:"tokens"`
 }
 
+// due is OAuth.due for a ChatGPT login: stale, and without a refresh token only once it has expired.
+func (a codexAuth) due(now time.Time) bool {
+	if a.Tokens.RefreshToken == "" {
+		now = now.Add(-codexRefreshWindow)
+	}
+	return codexTokenStale(a.Tokens.AccessToken, now)
+}
+
 // readCodexAuth reads a home's auth.json. A missing file or an empty token is errNeedsReauth: the
 // account exists but has no usable login.
 func readCodexAuth(home string) (codexAuth, error) {

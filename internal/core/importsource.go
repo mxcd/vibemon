@@ -245,7 +245,7 @@ func (s *ImportSource) readVault() (Vault, error) {
 func (s *ImportSource) readLogins(v Vault, snapshot *state.Snapshot) error {
 	holders := map[string]string{} // by refresh token
 	add := func(a *Account, body []byte, refreshToken string) error {
-		if other, held := holders[refreshToken]; held {
+		if other, held := holders[refreshToken]; held && refreshToken != "" {
 			return fmt.Errorf("%s and %s hold the same refresh token: remove one of them on the old server", other, a.Email)
 		}
 		holders[refreshToken] = a.Email

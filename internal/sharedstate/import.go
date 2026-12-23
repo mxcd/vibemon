@@ -99,7 +99,7 @@ func (s *Store) sealSnapshot(snapshot state.Snapshot) (sealedSnapshot, error) {
 		if err != nil {
 			return sealed, fmt.Errorf("sharedstate: login of %s: %w", key, err)
 		}
-		sealed.logins = append(sealed.logins, sqlc.PutLoginParams{AccountKey: key, Login: value, Digest: digest(login.RefreshToken),
+		sealed.logins = append(sealed.logins, sqlc.PutLoginParams{AccountKey: key, Login: value, Digest: digestColumn(login.RefreshToken),
 			WaitSeconds: pgtype.Float8{Float64: importWait.Seconds(), Valid: true}})
 	}
 	for id, body := range snapshot.Runs {

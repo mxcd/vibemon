@@ -14,7 +14,7 @@ import (
 const beginAttempt = `-- name: BeginAttempt :one
 UPDATE logins SET attempt = $1::text, attempt_holder = $2::text, attempt_at = now()
 WHERE account_key = $3 AND generation = $4 AND attempt IS NULL
-  AND rejected_generation IS DISTINCT FROM generation
+  AND rejected_generation IS DISTINCT FROM generation AND digest IS NOT NULL
   AND (not_before IS NULL OR not_before <= clock_timestamp())
 RETURNING login, digest
 `
@@ -28,10 +28,10 @@ type BeginAttemptParams struct {
 
 type BeginAttemptRow struct {
 	Login  string
-	Digest string
+	Digest pgtype.Text
 }
 
-// No row: the generation is gone, refused, waiting or taken.
+// No row: the generation is gone, refused, waiting or taken, or has no refresh token.
 func (q *Queries) BeginAttempt(ctx context.Context, arg BeginAttemptParams) (BeginAttemptRow, error) {
 	row := q.db.QueryRow(ctx, beginAttempt,
 		arg.Attempt,
@@ -116,7 +116,7 @@ const getLoginHolder = `-- name: GetLoginHolder :one
 SELECT account_key FROM logins WHERE digest = $1
 `
 
-func (q *Queries) GetLoginHolder(ctx context.Context, digest string) (string, error) {
+func (q *Queries) GetLoginHolder(ctx context.Context, digest pgtype.Text) (string, error) {
 	row := q.db.QueryRow(ctx, getLoginHolder, digest)
 	var account_key string
 	err := row.Scan(&account_key)
@@ -176,7 +176,7 @@ FROM logins WHERE account_key = $1 FOR UPDATE
 type LockLoginRow struct {
 	AccountKey         string
 	Login              string
-	Digest             string
+	Digest             pgtype.Text
 	Generation         int64
 	RejectedGeneration pgtype.Int8
 	Attempt            pgtype.Text
@@ -216,7 +216,7 @@ ON CONFLICT (account_key) DO UPDATE SET login = EXCLUDED.login, digest = EXCLUDE
 type PutLoginParams struct {
 	AccountKey  string
 	Login       string
-	Digest      string
+	Digest      pgtype.Text
 	WaitSeconds pgtype.Float8
 }
 
@@ -255,7 +255,8 @@ const removeLogin = `-- name: RemoveLogin :execrows
 WITH gone AS (
     DELETE FROM logins WHERE account_key = $1 RETURNING digest, attempt, not_before
 ), spent AS (
-    INSERT INTO spent_logins (digest) SELECT gone.digest FROM gone WHERE gone.attempt IS NOT NULL OR gone.not_before > clock_timestamp()
+    INSERT INTO spent_logins (digest) SELECT gone.digest FROM gone
+    WHERE gone.digest IS NOT NULL AND (gone.attempt IS NOT NULL OR gone.not_before > clock_timestamp())
     ON CONFLICT (digest) DO NOTHING
 )
 SELECT gone.digest FROM gone

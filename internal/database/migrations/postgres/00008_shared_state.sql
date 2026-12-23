@@ -18,12 +18,13 @@ CREATE TABLE leadership (
 );
 INSERT INTO leadership DEFAULT VALUES;
 
--- A login is sealed. digest is the hash of its refresh token: one token never lies in two rows.
+-- A login is sealed. digest is the hash of its refresh token: one token never lies in two rows. A
+-- login without a refresh token has none, and no attempt is opened for it.
 CREATE SEQUENCE login_generation;
 CREATE TABLE logins (
     account_key         text   NOT NULL PRIMARY KEY CHECK (account_key <> ''),
     login               text   NOT NULL CHECK (login LIKE 'v1.%'),
-    digest              text   NOT NULL UNIQUE,
+    digest              text   UNIQUE,
     generation          bigint NOT NULL DEFAULT nextval('login_generation'),
     rejected_generation bigint, -- equal to generation: a person has to sign in
     attempt             text,

@@ -377,7 +377,7 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 			// No codex runs in a server's pooled homes: the poll refreshes a stale token itself, under
 			// the vault lock it holds (lock order: vault.lock, then the home's lock).
 			home := codexHome(a.Email)
-			if auth, err := readCodexAuth(home); err == nil && codexTokenStale(auth.Tokens.AccessToken, time.Now()) {
+			if auth, err := readCodexAuth(home); err == nil && auth.due(time.Now()) {
 				if _, err := refreshCodexAuth(home, auth.Tokens.AccessToken, time.Now()); err != nil {
 					log.Printf("vibemon: refresh of %s failed: %v", a.Email, err)
 				}

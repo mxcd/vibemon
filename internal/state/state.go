@@ -29,7 +29,9 @@ type Store interface {
 	Login(key string) (Login, error)
 	// FileLogin stores a login a person has signed in to. The one already held changes nothing, and is
 	// ErrRejected or ErrAttemptOpen while it is in that state. A login whose refresh token was used
-	// before is ErrSpent, one another account holds is a *HeldError.
+	// before is ErrSpent, one another account holds is a *HeldError. An empty refreshToken says the
+	// login has none: any number of accounts may hold such a login, and Refresh answers ErrRejected
+	// for it without calling send.
 	FileLogin(key string, body []byte, refreshToken string) error
 	// RemoveLogin removes the account's login; no login is not an error.
 	RemoveLogin(key string) error

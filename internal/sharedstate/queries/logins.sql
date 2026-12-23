@@ -27,10 +27,10 @@ ON CONFLICT (account_key) DO UPDATE SET login = EXCLUDED.login, digest = EXCLUDE
     attempt_at = NULL, not_before = EXCLUDED.not_before;
 
 -- name: BeginAttempt :one
--- No row: the generation is gone, refused, waiting or taken.
+-- No row: the generation is gone, refused, waiting or taken, or has no refresh token.
 UPDATE logins SET attempt = sqlc.arg(attempt)::text, attempt_holder = sqlc.arg(holder)::text, attempt_at = now()
 WHERE account_key = sqlc.arg(account_key) AND generation = sqlc.arg(generation) AND attempt IS NULL
-  AND rejected_generation IS DISTINCT FROM generation
+  AND rejected_generation IS DISTINCT FROM generation AND digest IS NOT NULL
   AND (not_before IS NULL OR not_before <= clock_timestamp())
 RETURNING login, digest;
 
@@ -65,7 +65,8 @@ WHERE account_key = sqlc.arg(account_key) AND generation = sqlc.arg(generation) 
 WITH gone AS (
     DELETE FROM logins WHERE account_key = sqlc.arg(account_key) RETURNING digest, attempt, not_before
 ), spent AS (
-    INSERT INTO spent_logins (digest) SELECT gone.digest FROM gone WHERE gone.attempt IS NOT NULL OR gone.not_before > clock_timestamp()
+    INSERT INTO spent_logins (digest) SELECT gone.digest FROM gone
+    WHERE gone.digest IS NOT NULL AND (gone.attempt IS NOT NULL OR gone.not_before > clock_timestamp())
     ON CONFLICT (digest) DO NOTHING
 )
 SELECT gone.digest FROM gone;
