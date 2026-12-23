@@ -25,7 +25,7 @@ func heldBack(t *testing.T) (*Serve, *memStore) {
 	return serve, m
 }
 
-// halfSent is a request whose body has not arrived in full: admitted, and not written down.
+// halfSent is a request whose body has not arrived in full: admitted, and not sent.
 func halfSent(t *testing.T, serve *Serve, url string) net.Conn {
 	t.Helper()
 	conn := slowBody(t, strings.TrimPrefix(url, "http://"), tokenFor(kindClaude, 1), "held")
@@ -58,7 +58,7 @@ func postStatus(t *testing.T, url, token string) int {
 	return response.StatusCode
 }
 
-// A planned stop refuses no request that was admitted and not yet written down, on either port.
+// A planned stop refuses no request that was admitted and not yet sent, on either port.
 func TestAHeldRequestIsAnsweredAcrossAPlannedStop(t *testing.T) {
 	for name, front := range map[string]func(*Serve) http.Handler{
 		"the public port": func(serve *Serve) http.Handler { return serve.server },
@@ -130,8 +130,8 @@ func TestHoldingBackIsBounded(t *testing.T) {
 	}
 }
 
-// A request that is written down holds nothing back, however long its answer takes.
-func TestAWrittenDownRequestHoldsNothingBack(t *testing.T) {
+// A request that is sent holds nothing back, however long its answer takes.
+func TestASentRequestHoldsNothingBack(t *testing.T) {
 	answer := make(chan struct{})
 	s, stub := proxyServe(t, claudeLogins("a@x.io"), ordered(nil, "a@x.io"), map[string]http.HandlerFunc{
 		"tok-a@x.io": func(w http.ResponseWriter, r *http.Request) { <-answer; ok200(w, r) },

@@ -307,10 +307,10 @@ func harnessPath(escapedPath string) bool {
 }
 
 func (s *server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
-	r, written := s.arrive(r)
-	defer written()
+	r, sent := s.arrive(r)
+	defer sent()
 	if s.pass != nil && !s.admitting.Load() {
-		written()
+		sent()
 		s.passOn(rw, r)
 		return
 	}
@@ -324,7 +324,7 @@ func (s *server) forHarness(r *http.Request) bool {
 
 type arrivalKey struct{}
 
-// arrive counts a harness request as arriving until written is called, which its first send (past the
+// arrive counts a harness request as arriving until sent is called, which its first send (past the
 // check in server.send) or its end does. Counting comes before the look at whether it is admitted, so that HoldBack, which
 // stops admitting and then reads the count, misses none.
 func (s *server) arrive(r *http.Request) (*http.Request, func()) {
@@ -332,14 +332,14 @@ func (s *server) arrive(r *http.Request) (*http.Request, func()) {
 		return r, func() {}
 	}
 	s.arriving.Add(1)
-	written := sync.OnceFunc(func() { s.arriving.Add(-1) })
-	return r.WithContext(context.WithValue(r.Context(), arrivalKey{}, written)), written
+	sent := sync.OnceFunc(func() { s.arriving.Add(-1) })
+	return r.WithContext(context.WithValue(r.Context(), arrivalKey{}, sent)), sent
 }
 
-// writtenDown ends the arriving of the request of ctx.
-func writtenDown(ctx context.Context) {
-	if written, ok := ctx.Value(arrivalKey{}).(func()); ok {
-		written()
+// goneOut ends the arriving of the request of ctx.
+func goneOut(ctx context.Context) {
+	if sent, ok := ctx.Value(arrivalKey{}).(func()); ok {
+		sent()
 	}
 }
 
