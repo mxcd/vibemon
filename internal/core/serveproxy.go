@@ -253,6 +253,7 @@ func (s *server) send(req *http.Request) (*http.Response, error) {
 	if !s.runStore.Active() {
 		return nil, &unsentError{state.ErrNotActive}
 	}
+	writtenDown(req.Context()) // past the check: a handover refuses it no more
 	return s.next.RoundTrip(req)
 }
 
@@ -410,7 +411,6 @@ attempts:
 			}
 			return nil, err
 		}
-		writtenDown(req.Context())
 		next, err := s.attempt(req, body, replay, kind, a, c)
 		if err != nil {
 			if resp != nil {

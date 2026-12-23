@@ -127,7 +127,8 @@ const (
 )
 
 // HoldBack passes every new request of the public listener on again and returns once those admitted
-// here are written down (their first Dispatch) or ended. It waits no longer for a process whose time
+// here have been sent for the first time (past the last check of the time as the active one) or have
+// ended. It waits no longer for a process whose time
 // as the active one is over: nothing is written down by it any more.
 func (s *Serve) HoldBack() {
 	s.server.admitting.Store(false)

@@ -305,9 +305,9 @@ func (r *Replica) settle() {
 func (r *Replica) holder(ctx context.Context) (peer.Holder, error) {
 	row, err := r.options.Store.Leadership(ctx)
 	if err != nil || row.Gone >= 0 {
-		return peer.Holder{Epoch: row.Epoch}, err
+		return peer.Holder{Epoch: row.Epoch, Released: row.Released}, err
 	}
-	return peer.Holder{Epoch: row.Epoch, Address: row.Address, Secret: row.Secret}, nil
+	return peer.Holder{Epoch: row.Epoch, Address: row.Address, Secret: row.Secret, Released: row.Released}, nil
 }
 
 func (r *Replica) note(wait time.Duration) {

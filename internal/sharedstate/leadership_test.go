@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/mxcd/vibemon/internal/sharedstate"
 )
 
 // swallowing passes connections on to the database. The first one that sends a statement holding lose
@@ -101,6 +103,36 @@ func (p *swallowing) pass(client, upstream net.Conn) {
 			}
 		}
 	}()
+}
+
+// The row tells a handover from a time that ran out, also once the next one won.
+func TestOnlyAHandoverReleases(t *testing.T) {
+	ctx, w := context.Background(), newWorld(t)
+	released := func(store *sharedstate.Store) int64 {
+		t.Helper()
+		row, err := store.Leadership(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return row.Released
+	}
+	a := w.active("a")
+	if err := a.HandOver(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b := w.active("b")
+	if got := released(b); got != a.Epoch() || got == 0 {
+		t.Fatalf("after a handover: released %d", got)
+	}
+	// b's time runs out; neither that nor a handover that comes too late releases it
+	w.expire()
+	if err := b.HandOver(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c := w.active("c")
+	if got := released(c); got != 1 {
+		t.Errorf("after a time that ran out: released %d", got)
+	}
 }
 
 // A try to become active whose answer is lost ends, and the next one gets an answer.
