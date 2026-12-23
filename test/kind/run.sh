@@ -213,6 +213,7 @@ report() {
       n++
       if ($4 != 200) {
         failed++; status[$4]++
+        if ($2 - from > latest) latest = $2 - from
         line = $0; sub(/^request [0-9]+ [0-9]+ [0-9]+ ?/, "", line)
         if (failed <= 3) why = why "\ntest/kind:   " (($2 - from) / 1000) " s in: " $4 " " line
       }
@@ -224,6 +225,7 @@ report() {
       others = ""; for (s in status) others = others " " status[s] "x" s
       printf "test/kind: RESULT %s: %d requests, %d not answered with 200 (%s ), longest without an answer %.1f s, slowest request %.1f s\n",
         what, n, failed, others, gap / 1000, slowest / 1000
+      if (failed) printf "test/kind:   the last of these began %.1f s in\n", latest / 1000
       if (why != "") print substr(why, 2)
     }'
 }
@@ -362,8 +364,11 @@ k -n vibemon rollout status deployment/vibemon --timeout=10m
 eventually 300 "settled after the way back" settled
 
 # The provider counts every use of a login: a second call with one signs a person out.
-faults=$(k -n monitoring exec deployment/probe -- /standin get "$provider/test/report" | grep -o '"faults":[^]]*]*')
-say "the provider's faults over the whole run: $faults"
+# Without a refresh in the run there was nothing to count, so the number of token calls is said beside them.
+answer=$(k -n monitoring exec deployment/probe -- /standin get "$provider/test/report")
+faults=$(grep -o '"faults":[^]]*]*' <<<"$answer")
+calls=$(grep -o '"path":"/[a-z]*/token"' <<<"$answer" | wc -l)
+say "the provider over the whole run: $calls token calls, $faults"
 case $faults in
   '"faults":null'*) ;;
   *) exit 1 ;;

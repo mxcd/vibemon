@@ -911,7 +911,7 @@ described above. More replicas add no throughput.
 You need:
 
 - **PostgreSQL** (tested with 18) with a **synchronous standby**: a failover that loses a commit can lose a login.
-- **At least two nodes.** The replicas spread over them; on one node the second pod stays `Pending`.
+- **At least two nodes.** The replicas spread over them; with a single node both run on it, and a lost node takes both.
 - **The environment** of [Run it](#run-it) without `VIBEMON_STATE` and `VIBEMON_CODEX_HOMES`, plus:
 
 | Variable | Default | |
@@ -975,8 +975,8 @@ same account while it is usable.
 
 Measured with the cluster test (`test/kind/run.sh`: three nodes on one machine, a small state, short requests every
 200 ms), so take them as the order of magnitude and not as a promise: deleting the active pod, draining its node and
-five rollouts in a row lost no request, with about 1 s at most without an answer. Powering off the active node left up
-to 10 s without an answer, and a part of the connections kept failing until Kubernetes had taken the lost node's pod
+ten rollouts in a row lost no request, with about 1 s at most without an answer. Powering off the active node left
+about 10 s without an answer (the time for which a replica that is silent stays the active one), and a part of the connections kept failing until Kubernetes had taken the lost node's pod
 out of the Service.
 
 Nothing moves a pod back: after a node drain or loss both replicas may share a node. With more than two nodes they do
