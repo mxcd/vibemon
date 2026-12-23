@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -185,7 +186,11 @@ func setUp(server string) error {
 // load starts a request each every, whether the earlier ones are answered or not, and writes a line for
 // each as it ends: when it began (ms), how long it took (ms), the status (0: no answer).
 func load(server, key string, every time.Duration) {
-	client := &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	// A connection to a pod whose node is gone is never answered: give it up as a client behind an ingress
+	// would, or such requests fill the bound below and nothing new is sent.
+	client := &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{
+		DisableKeepAlives: true, DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
+	}}
 	header := http.Header{"Content-Type": {"application/json"}, "Authorization": {"Bearer " + key},
 		"Anthropic-Version": {"2023-06-01"}}
 	body := []byte(`{"model":"claude-sonnet-4-5","max_tokens":16,"messages":[{"role":"user","content":"hello"}]}`)

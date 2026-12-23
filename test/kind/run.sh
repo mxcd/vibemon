@@ -38,7 +38,7 @@ cleanup() {
     docker network rm "$name" >/dev/null || status=1
   fi
   if docker container inspect "$name-files" >/dev/null 2>&1; then
-    docker rm "$name-files" >/dev/null || status=1
+    docker rm -v "$name-files" >/dev/null || status=1
   fi
   for image in "vibemon:$name" "standin:$name" "vibemon-release:$name" "standin-build:$name"; do
     if docker image inspect "$image" >/dev/null 2>&1; then
@@ -93,7 +93,7 @@ with_files() {
     docker cp "${pair%%=*}" "$container:${pair#*=}"
   done
   docker commit "$container" "$to" >/dev/null
-  docker rm "$container" >/dev/null
+  docker rm -v "$container" >/dev/null # and the volume the image declares
 }
 
 docker buildx create --name "$name" >/dev/null
@@ -327,6 +327,10 @@ if [ "$still" != "$pod" ] || ! two_ready || [ "$(comm -12 <(echo "$before") <(re
   exit 1
 fi
 report "a rollout with a missing sealing key, which stays stuck" "$from"
+# Why the new replica is not ready, in its own words.
+for new in $(comm -13 <(echo "$before") <(replicas | cut -d' ' -f1 | sort)); do
+  k -n vibemon logs "$new" --tail=3 | cut -c1-300
+done
 secret "one:$seal_key"
 k -n vibemon rollout undo deployment/vibemon
 k -n vibemon rollout status deployment/vibemon --timeout=10m
