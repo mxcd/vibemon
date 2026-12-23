@@ -360,15 +360,8 @@ func (s *NamedPoolService) admin(ctx context.Context) (userID string, err error)
 	if !who.Admin || who.KeyID != "" {
 		return "", model.ErrForbidden
 	}
-	user, err := s.users.Get(ctx, who.UserID)
-	if errors.Is(err, model.ErrNotFound) {
-		return "", model.ErrForbidden
-	}
-	if err != nil {
+	if err := activeAdmin(ctx, s.users, who.UserID); err != nil {
 		return "", err
-	}
-	if !user.Active || user.Role != model.RoleAdmin {
-		return "", model.ErrForbidden
 	}
 	return who.UserID, nil
 }

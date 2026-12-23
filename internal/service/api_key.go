@@ -134,8 +134,12 @@ func (s *APIKeyService) poolsForNewKey(ctx context.Context, who actor.Actor, sco
 	if len(names) == 0 {
 		return nil, nil
 	}
+	// the identity was read before the request's body: a demotion may lie between
 	if !who.Admin {
 		return nil, model.ErrForbidden
+	}
+	if err := activeAdmin(ctx, s.users, who.UserID); err != nil {
+		return nil, err
 	}
 	if containsScope(scopes, model.ScopeRead) || containsScope(scopes, model.ScopeWrite) {
 		return nil, model.Invalid("a key with pools has no scope but inference and lease")
@@ -152,6 +156,22 @@ func (s *APIKeyService) poolsForNewKey(ctx context.Context, who actor.Actor, sco
 		pools = append(pools, *pool)
 	}
 	return pools, nil
+}
+
+// activeAdmin reads the user's row: nil for an active admin, model.ErrForbidden for everybody else. An
+// identity may be older than a demotion.
+func activeAdmin(ctx context.Context, users *repository.UserRepository, userID string) error {
+	user, err := users.Get(ctx, userID)
+	if errors.Is(err, model.ErrNotFound) {
+		return model.ErrForbidden
+	}
+	if err != nil {
+		return err
+	}
+	if !user.Active || user.Role != model.RoleAdmin {
+		return model.ErrForbidden
+	}
+	return nil
 }
 
 // List returns the acting user's keys that are not revoked, expired ones included; a revoked key
