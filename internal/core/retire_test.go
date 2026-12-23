@@ -4,6 +4,8 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -84,5 +86,29 @@ func TestADrainClosesTheListenerUnderLoad(t *testing.T) {
 	stopClients()
 	if taken.Load() != answered.Load() {
 		t.Errorf("%d taken, %d answered", taken.Load(), answered.Load())
+	}
+}
+
+// Once retired a replica shows nothing of the accounts and their runs, which are the next one's.
+func TestARetiredReplicaForgetsTheAccountGauges(t *testing.T) {
+	m := sharedStore(t)
+	beforeSecrets := secrets
+	t.Cleanup(func() { secrets = beforeSecrets })
+	t.Setenv("VIBEMON_STATE", "")
+	serve, err := OpenServe(&ServeOptions{Listen: "127.0.0.1:0", Ops: "127.0.0.1:0", Shared: m})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serve.Listen(http.NotFoundHandler())
+	t.Cleanup(func() { serve.Drain(context.Background(), 0); serve.Exit() })
+	serve.Admit()
+	for _, name := range accountGauges {
+		serve.server.metrics.set(name, 1, "account", "made-up@example.com")
+	}
+	serve.Retire()
+	scraped := httptest.NewRecorder()
+	serve.server.opsHandler().ServeHTTP(scraped, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if body := scraped.Body.String(); strings.Contains(body, "made-up@example.com") {
+		t.Errorf("still shown:\n%s", body)
 	}
 }
