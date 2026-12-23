@@ -285,6 +285,8 @@ func (s *server) storedRuns() (runsFile, error) {
 // dispatch writes the request down before it goes to a, with its run; an unsentError says that it
 // must not go out.
 func (s *server) dispatch(tok runToken, a *Account) error {
+	s.saveMu.RLock()
+	defer s.saveMu.RUnlock()
 	s.mu.Lock()
 	var held run
 	if r := s.runs[tok.Worker]; r != nil {
@@ -303,6 +305,7 @@ func (s *server) dispatch(tok runToken, a *Account) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sent[tok.ID] = true
+	s.dispatched[tok.Worker], s.dirty = true, true
 	return nil
 }
 
@@ -350,6 +353,12 @@ func (s *server) saveRuns() error {
 	}
 	f := runsFile{Runs: map[string]*run{}, Spend: maps.Clone(s.spend), Batches: slices.Clone(s.leaseBatches)}
 	ended := slices.Clone(s.ended)
+	// What a dispatch wrote is not what the store took last: it is written again, or struck when the
+	// run is gone meanwhile.
+	for id := range s.dispatched {
+		s.savedRuns[id] = nil
+	}
+	clear(s.dispatched)
 	for w, r := range s.runs {
 		c := *r
 		c.Usage, c.Pending = cloneTotals(r.Usage), cloneTotals(r.Pending)

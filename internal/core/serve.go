@@ -207,14 +207,18 @@ type server struct {
 	stopped bool            // runs.json was written at the exit: TakeLeaseBatch takes nothing more
 	// leaseBatches: lease usage taken for the database, not yet acknowledged (in runs.json).
 	leaseBatches []model.LeaseBatch
-	saveMu       sync.Mutex // one saveRuns at a time
+	// saveMu: the runs are written under it: a save holds it from its snapshot to the end of SaveRuns,
+	// a dispatch shares it, so no save puts an older account back over one written down meanwhile.
+	saveMu sync.RWMutex
 	// runStore holds the run table and the meter's document; savedRuns is each run as it took it last.
 	runStore  state.Store
 	savedRuns map[string][]byte
 	// sent: the requests in flight that were written down (dispatch); ended: those over, for the next
 	// save to strike.
-	sent        map[string]bool
-	ended       []string
+	sent  map[string]bool
+	ended []string
+	// dispatched: runs the store took from a dispatch, which the next save writes again.
+	dispatched  map[string]bool
 	rankings    map[string]rankView  // by harness
 	benchedHere map[string]time.Time // by vault key: benched by this process
 	// refreshBackoff: accounts whose last refresh failed (not rejected), asked again after it.
@@ -242,7 +246,7 @@ type server struct {
 }
 
 func newServer(cfg *serverConfig) *server {
-	s := &server{cfg: cfg, metrics: newMetrics(), now: time.Now, runStore: &fileStore{}, sent: map[string]bool{}, upstream: defaultUpstream, next: http.DefaultTransport,
+	s := &server{cfg: cfg, metrics: newMetrics(), now: time.Now, runStore: &fileStore{}, sent: map[string]bool{}, dispatched: map[string]bool{}, savedRuns: map[string][]byte{}, upstream: defaultUpstream, next: http.DefaultTransport,
 		runs: map[string]*run{}, rankings: map[string]rankView{}, benchedHere: map[string]time.Time{},
 		spend: map[string]monthSpend{}, unpricedSeen: map[string]bool{}, standingAt: map[string]time.Time{}, promptedAt: map[string]time.Time{},
 		usable: map[string]usableAccounts{}, userInflight: map[string]int{}, bodyWait: time.Duration(cfg.BodySeconds) * time.Second}

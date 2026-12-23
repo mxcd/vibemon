@@ -270,3 +270,55 @@ func TestARequestIsWrittenDownBeforeItIsSent(t *testing.T) {
 		t.Errorf("refused: %v", err)
 	}
 }
+
+// stallingStore holds a save until it is let go.
+type stallingStore struct {
+	dispatchStore
+	saving, release chan struct{}
+	gone            []string
+}
+
+func (s *stallingStore) SaveRuns(changed map[string][]byte, gone []string, meter []byte, ended []string) error {
+	s.saving <- struct{}{}
+	<-s.release
+	s.gone = append(s.gone, gone...)
+	return s.dispatchStore.SaveRuns(changed, gone, meter, ended)
+}
+
+// A dispatch waits for a save under way: the save's older account must not land on top of it. What a
+// dispatch wrote is struck by the next save when the run is gone by then.
+func TestADispatchAndASaveDoNotCross(t *testing.T) {
+	sandbox(t)
+	d := &stallingStore{saving: make(chan struct{}), release: make(chan struct{})}
+	s := newServer(&serverConfig{})
+	s.runStore = d
+	s.runs["w"], s.dirty = &run{Account: "old"}, true
+	saved, sent := make(chan error, 1), make(chan error, 1)
+	go func() { saved <- s.saveRuns() }()
+	<-d.saving
+	go func() { sent <- s.dispatch(runToken{Worker: "w", ID: "r"}, &Account{UUID: "new"}) }()
+	select {
+	case <-sent:
+		t.Fatal("a dispatch passed a save under way")
+	case <-time.After(50 * time.Millisecond):
+	}
+	d.release <- struct{}{}
+	if err := <-saved; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-sent; err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	delete(s.runs, "w")
+	s.mu.Unlock()
+	go func() { saved <- s.saveRuns() }()
+	<-d.saving
+	d.release <- struct{}{}
+	if err := <-saved; err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(d.gone, []string{"w"}) {
+		t.Errorf("gone: %v", d.gone)
+	}
+}
