@@ -106,7 +106,10 @@ func (s *server) finish(results map[string]requestResult) {
 }
 
 // takeEarlier counts the requests earlier active processes sent and nobody has taken in as in flight:
-// they hold their run's and their user's bounds, and keep a lease's usage from being final.
+// they keep their run, and a lease's usage from being final. They hold neither their run's nor their
+// user's bound: those share this process out, and a request whose process was killed stays open for a
+// drain's time and more, in which its client could send nothing. So across a change a user can have up
+// to the bound on each of the two.
 func (s *server) takeEarlier(earlier []state.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -117,9 +120,7 @@ func (s *server) takeEarlier(earlier []state.Request) {
 			s.runs[request.RunID] = r
 		}
 		r.inflight++
-		if r.UserID != "" && !r.Lease {
-			s.userInflight[r.UserID]++
-		}
+		r.earlier++
 		s.earlier[request.ID] = request
 	}
 	s.earlierDeadline = s.now().Add(time.Duration(s.cfg.DrainSeconds)*time.Second + earlierGrace)
@@ -163,7 +164,10 @@ func (s *server) collectEarlier() error {
 		if stored {
 			s.ended = append(s.ended, id)
 		}
-		s.releaseLocked(request.RunID)
+		if r := s.runs[request.RunID]; r != nil {
+			r.inflight--
+			r.earlier--
+		}
 		delete(s.earlier, id)
 	}
 	tellChangeHooks()

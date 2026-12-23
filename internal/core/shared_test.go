@@ -284,7 +284,7 @@ func TestUsageOfAProcessThatStandsDownGoesIntoTheRows(t *testing.T) {
 	}
 }
 
-// The next active process holds an earlier request's place until it has its usage, and counts one
+// The next active process keeps an earlier request in flight until it has its usage, and counts one
 // that never brings it as unmetered.
 func TestEarlierRequestsCountUntilTakenIn(t *testing.T) {
 	m := sharedStore(t)
@@ -297,7 +297,7 @@ func TestEarlierRequestsCountUntilTakenIn(t *testing.T) {
 	if err := s.loadRuns(); err != nil {
 		t.Fatal(err)
 	}
-	if s.runs["w"].inflight != 1 || s.runs["l"].inflight != 1 || s.userInflight["u"] != 1 {
+	if s.runs["w"].inflight != 1 || s.runs["l"].inflight != 1 || s.userInflight["u"] != 0 {
 		t.Fatalf("in flight: %d %d, the user's %d", s.runs["w"].inflight, s.runs["l"].inflight, s.userInflight["u"])
 	}
 	body, err := json.Marshal(requestResult{Account: "key:k", Month: month(now), Lines: []usageTotal{{Model: "m", Billing: "billed",

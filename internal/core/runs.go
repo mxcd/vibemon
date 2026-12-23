@@ -43,7 +43,9 @@ type run struct {
 	// kept in runs.json until they are.
 	Pending          []usageTotal `json:"pending,omitempty"`
 	PendingUnmetered int64        `json:"pendingUnmetered,omitempty"`
-	inflight         int
+	// inflight is the requests under way; earlier counts those of them an earlier active process sent
+	// (takeEarlier), which hold no bound here.
+	inflight, earlier int
 }
 
 // usageTotal is a run's total for one model and billing, per kind (input, output, cache-read,
