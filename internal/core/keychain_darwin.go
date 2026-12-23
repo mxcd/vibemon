@@ -48,8 +48,8 @@ func keychainRefusal(testBinary bool) error {
 	case replicaTest:
 		reason = "this build is for tests of several replicas"
 	case os.Getenv("VIBEMON_STATE") != "":
-		// Only a lock that is surely not there opens the keychain.
-		switch _, err := os.Stat(filepath.Join(stateDir(), "serve.lock")); {
+		// Only a lock that is surely not there opens the keychain: a link whose target is gone is there.
+		switch _, err := os.Lstat(filepath.Join(stateDir(), "serve.lock")); {
 		case err == nil:
 			reason = "VIBEMON_STATE is a server's directory (" + stateDir() + ")"
 		case !errors.Is(err, fs.ErrNotExist):
