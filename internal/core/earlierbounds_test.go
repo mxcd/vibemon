@@ -54,7 +54,8 @@ func TestEarlierRequestsHoldNoBound(t *testing.T) {
 	if held, _ := (&Serve{server: s}).HeldLeaseUsage([]string{"l"}); held["l"].InFlight != 2 {
 		t.Errorf("the lease with two earlier requests open shows %d in flight", held["l"].InFlight)
 	}
-	lease("") // one of its own is under way while the earlier ones are taken in
+	lease("") // one of each is under way while the earlier ones are taken in
+	key("x", "")
 	for _, request := range m.earlier {
 		if err := m.Finish(request.ID, []byte("{}")); err != nil {
 			t.Fatal(err)
@@ -63,7 +64,12 @@ func TestEarlierRequestsHoldNoBound(t *testing.T) {
 	if err := s.collectEarlier(); err != nil {
 		t.Fatal(err)
 	}
-	s.leave(own[len(own)-1])
+	if s.userInflight["u"] != 1 {
+		t.Errorf("after the take-in the user has %d in flight, want the one of their own", s.userInflight["u"])
+	}
+	for _, tok := range own[len(own)-2:] {
+		s.leave(tok)
+	}
 	for worker, r := range s.runs {
 		if r.inflight != 0 || r.earlier != 0 {
 			t.Errorf("%s: %d in flight, %d of them earlier", worker, r.inflight, r.earlier)
