@@ -1,0 +1,88 @@
+package core
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// Requests that keep coming do not keep the listener open past the linger, none that was taken is
+// cut, and what came on the peer port is waited for.
+func TestADrainClosesTheListenerUnderLoad(t *testing.T) {
+	m := sharedStore(t)
+	beforeSecrets := secrets
+	t.Cleanup(func() { secrets = beforeSecrets })
+	t.Setenv("VIBEMON_STATE", "")
+	serve, err := OpenServe(&ServeOptions{Listen: "127.0.0.1:0", Ops: "127.0.0.1:0", Shared: m})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var taken, answered atomic.Int64
+	serve.Listen(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		taken.Add(1)
+		<-time.After(20 * time.Millisecond) // long enough that one is always under way
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(serve.Exit)
+	// one of the peer port, which is counted like one of the public listener
+	serve.server.inflight.Add(1)
+
+	stop := make(chan struct{})
+	var clients sync.WaitGroup
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 30 * time.Second}
+	for range 8 {
+		clients.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				response, err := client.Get("http://" + serve.PublicAddress + "/v1/x")
+				if err != nil {
+					<-time.After(time.Millisecond)
+					continue
+				}
+				_ = response.Body.Close()
+				answered.Add(1)
+			}
+		})
+	}
+	stopClients := sync.OnceFunc(func() { close(stop); clients.Wait() })
+	defer stopClients()
+	waitFor(t, func() bool { return answered.Load() > 20 })
+
+	cut, cutNow := context.WithCancel(context.Background())
+	defer cutNow()
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		serve.Drain(cut, 200*time.Millisecond)
+	}()
+	waitFor(t, func() bool {
+		conn, err := net.Dial("tcp", serve.PublicAddress)
+		if err == nil {
+			_ = conn.Close()
+		}
+		return err != nil
+	})
+	select {
+	case <-drained:
+		t.Fatal("drained with a request of the peer port under way")
+	case <-time.After(200 * time.Millisecond):
+	}
+	serve.server.inflight.Add(-1)
+	select {
+	case <-drained:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the drain does not end")
+	}
+	stopClients()
+	if taken.Load() != answered.Load() {
+		t.Errorf("%d taken, %d answered", taken.Load(), answered.Load())
+	}
+}

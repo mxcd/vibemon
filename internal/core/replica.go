@@ -142,27 +142,29 @@ func (s *Serve) Save() error { return s.server.saveLast() }
 func (s *Serve) Relinquish() { s.server.relinquish() }
 
 // Drain keeps the public listener for linger, passing on what still reaches it, then closes the
-// sockets passed on and keeps it for as long as requests are in flight, drainSeconds in all at most or until cut ends, and closes it. The ops
-// listener stays until Exit.
+// sockets passed on and the listener, lets what it took end, and waits for what came on the peer
+// port: drainSeconds in all at most or until cut ends. The ops listener stays until Exit.
 func (s *Serve) Drain(cut context.Context, linger time.Duration) {
 	ctx, cancel := context.WithTimeout(cut, time.Duration(s.server.cfg.DrainSeconds)*time.Second)
 	defer cancel()
+	select {
+	case <-ctx.Done():
+	case <-time.After(linger):
+	}
+	s.server.closeSockets()
+	// Also while requests keep coming: waiting for a moment without one first would keep it open.
+	if s.serving.public.Shutdown(ctx) != nil {
+		_ = s.serving.public.Close()
+		return
+	}
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
-	for began := time.Now(); time.Since(began) < linger || s.server.inflight.Load() > 0; {
-		if time.Since(began) >= linger {
-			s.server.closeSockets()
-		}
+	for s.server.inflight.Load() > 0 {
 		select {
 		case <-ctx.Done():
-			s.server.closeSockets()
-			_ = s.serving.public.Close()
 			return
 		case <-tick.C:
 		}
-	}
-	if s.serving.public.Shutdown(ctx) != nil {
-		_ = s.serving.public.Close()
 	}
 }
 
