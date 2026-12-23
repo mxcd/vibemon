@@ -40,6 +40,9 @@ func codexHome(email string) string {
 // codexEmailOK guards the one place an email becomes a path segment. "../../.codex" would otherwise
 // join to the user's own interactive home, which vibemon must never touch, so both the typed
 // argument and the address the endpoint reports are checked before they reach codexHome.
+// errNoReportedEmail stands for what the usage endpoint answered where a usable address belongs: it is not repeated.
+var errNoReportedEmail = errors.New("the endpoint reported no usable email address")
+
 func codexEmailOK(email string) error {
 	if !strings.Contains(email, "@") {
 		return fmt.Errorf("%q is not an email address", email)
@@ -56,8 +59,8 @@ func codexEmailOK(email string) error {
 // account take over the home, and its sessions, of the one that was asked for. Only a temporary
 // login home is moved into place, and never over an existing one.
 func placeCodexHome(home string, temporary bool, reported, asked string) (string, error) {
-	if err := codexEmailOK(reported); err != nil {
-		return "", fmt.Errorf("the endpoint reported %w", err)
+	if codexEmailOK(reported) != nil {
+		return "", errNoReportedEmail
 	}
 	want := codexHome(reported)
 	if cleanPath(home) == cleanPath(want) {
@@ -453,8 +456,8 @@ func registerCodex(v Vault, home string) (*Account, Usage, error) {
 		}
 		return nil, Usage{}, err
 	}
-	if err := codexEmailOK(r.Email); err != nil {
-		return nil, Usage{}, fmt.Errorf("%s: the endpoint reported %w", home, err)
+	if codexEmailOK(r.Email) != nil {
+		return nil, Usage{}, fmt.Errorf("%s: %w", home, errNoReportedEmail)
 	}
 	if want := codexHome(r.Email); cleanPath(home) != cleanPath(want) {
 		return nil, Usage{}, fmt.Errorf("%s is logged in as %s, whose home belongs at %s", home, r.Email, want)
@@ -520,8 +523,8 @@ func adoptCodexAuthAs(raw []byte, asked string, check Admit, replaced func(home 
 	if err != nil {
 		return "", fmt.Errorf("identify the login: %w", err)
 	}
-	if err := codexEmailOK(r.Email); err != nil {
-		return "", fmt.Errorf("the endpoint reported %w", err)
+	if codexEmailOK(r.Email) != nil {
+		return "", errNoReportedEmail
 	}
 	if asked != "" && !strings.EqualFold(asked, r.Email) {
 		return "", fmt.Errorf("that login is %s, not %s; nothing was filed", r.Email, asked)

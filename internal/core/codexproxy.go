@@ -392,7 +392,6 @@ func codexLimit(resp *http.Response, body []byte, now time.Time) (until time.Tim
 		Error struct {
 			Type     string `json:"type"`
 			Code     string `json:"code"`
-			Message  string `json:"message"`
 			ResetsAt int64  `json:"resets_at"`
 		} `json:"error"`
 	}
@@ -400,12 +399,13 @@ func codexLimit(resp *http.Response, body []byte, now time.Time) (until time.Tim
 	if e.Error.Type == "rate_limit_exceeded" || e.Error.Code == "rate_limit_exceeded" {
 		return time.Time{}, "", false
 	}
-	reason = "usage limit"
-	for _, s := range []string{e.Error.Message, e.Error.Type, e.Error.Code} {
-		if s != "" {
-			reason = s
-			break
-		}
+	switch errorCode(body) {
+	case "usage_not_included":
+		reason = "usage not included in the plan"
+	case "insufficient_quota":
+		reason = "no quota left"
+	default:
+		reason = "usage limit"
 	}
 	return limitBench(e.Error.ResetsAt, resp, now), reason, true
 }

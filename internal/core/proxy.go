@@ -541,17 +541,18 @@ func claudeLimit(resp *http.Response, now time.Time) (until time.Time, reason st
 	return limitBench(int64(math.Round(reset)), resp, now), limitName(h.Get("Anthropic-Ratelimit-Unified-Representative-Claim")), true
 }
 
-// limitName says which window a claim is, the way the panel names them.
+// limitName says which window a claim is, the way the panel names them. The claim is the provider's text: one that
+// is not listed here is not repeated.
 func limitName(claim string) string {
 	switch claim {
-	case "":
-		return "usage limit"
 	case "five_hour":
 		return "5h limit"
 	case "seven_day":
 		return "weekly limit"
+	case "seven_day_opus", "seven_day_sonnet":
+		return claim + " limit"
 	}
-	return claim + " limit"
+	return "usage limit"
 }
 
 // moveOffLimit benches the Claude account upstream has just refused for a limit (limited, the
