@@ -312,7 +312,7 @@ func (s *server) startWindow(ctx context.Context, a *Account) error {
 		}
 		req.Header.Set("Originator", "vibemon")
 		req.Header.Set("User-Agent", "vibemon/"+version)
-		resp, err := s.next.RoundTrip(req)
+		resp, err := s.send(req)
 		if err != nil {
 			return nil, err
 		}

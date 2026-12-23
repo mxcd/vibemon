@@ -20,6 +20,9 @@ const (
 // first and its own copy second. Missing things are fs.ErrNotExist. A write by a process that is not
 // active any more is ErrNotActive, except where a method says otherwise.
 type Store interface {
+	// Active reports whether this process may act for the installation now. It is asked right before
+	// every call to a provider.
+	Active() bool
 	// Read returns the document.
 	Read(name string) ([]byte, error)
 	// Write replaces the document.

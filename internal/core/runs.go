@@ -325,10 +325,10 @@ func (s *server) dispatch(tok runToken, a *Account) error {
 	return nil
 }
 
-// unsentError: the store did not take the request, so it does not go out.
+// unsentError: the store did not take the request, or the process has stood down: it does not go out.
 type unsentError struct{ err error }
 
-func (e *unsentError) Error() string { return "not written down: " + e.err.Error() }
+func (e *unsentError) Error() string { return "not sent: " + e.err.Error() }
 func (e *unsentError) Unwrap() error { return e.err }
 
 // resetRuns sets a runs.json that does not parse aside and starts with an empty table, so a crash

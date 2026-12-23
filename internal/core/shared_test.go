@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,7 +30,10 @@ type memStore struct {
 	earlier   []state.Request
 	finished  map[string][]byte // by request id
 	unread    error             // what Login answers, when set
+	stoodDown atomic.Bool       // another process is the active one
 }
+
+func (m *memStore) Active() bool { return !m.stoodDown.Load() }
 
 func (m *memStore) Read(name string) ([]byte, error) {
 	m.mu.Lock()
