@@ -88,7 +88,7 @@ func TestAtRandomUnderLoad(t *testing.T) {
 	for n, end := 0, time.Now().Add(randomFor); time.Now().Before(end) && !t.Failed(); n++ {
 		active := c.awaitActive(nil)
 		if chance.IntN(2) == 0 {
-			c.provider.revoke(names[chance.IntN(len(names))])
+			c.provider.Revoke(names[chance.IntN(len(names))])
 		}
 		time.Sleep(time.Duration(chance.IntN(1500)) * time.Millisecond) // not an event: the moment of the fault
 		began := time.Now()
