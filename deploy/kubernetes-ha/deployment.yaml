@@ -32,7 +32,7 @@ spec:
       # Above drainSeconds (100) plus what a replica still has to finish: a refresh call of 20 s, and up to 60 s to
       # write the usage of ended answers. A pod that is killed during a refresh can lose that login.
       terminationGracePeriodSeconds: 180
-      # One replica per node, or a lost node takes both. With a single node the second pod stays Pending.
+      # One replica per node, or a lost node takes both. With a single node that can run them, both run on it.
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
