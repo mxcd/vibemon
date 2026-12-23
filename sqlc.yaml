@@ -13,3 +13,14 @@ sql:
         sql_package: database/sql
         emit_json_tags: false
         emit_empty_slices: true
+  # The state replicas share (internal/sharedstate) is PostgreSQL only.
+  - engine: postgresql
+    schema: internal/database/migrations/postgres
+    queries: internal/sharedstate/queries
+    gen:
+      go:
+        package: sqlc
+        out: internal/sharedstate/internal/sqlc
+        sql_package: pgx/v5
+        emit_json_tags: false
+        emit_empty_slices: true

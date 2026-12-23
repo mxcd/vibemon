@@ -30,7 +30,7 @@ generate:
 
 # Fails when a query or migration changed and generate was not run.
 generate-check: generate
-    git diff --exit-code -- internal/repository/internal/sqlc
+    git diff --exit-code -- internal/repository/internal/sqlc internal/sharedstate/internal/sqlc
 
 # The dashboard (web/): its TypeScript client from the API, then the build into internal/web/dist,
 # which the binary embeds. The build output is committed, so a Go build needs no bun.
