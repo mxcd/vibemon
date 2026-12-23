@@ -2,12 +2,15 @@ package core
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
 	"strings"
+	"testing"
 )
 
 // On macOS both secrets are generic passwords in the login keychain, written through security(1).
@@ -21,6 +24,9 @@ func (keychain) write(service, secret string) error { return keychainWrite(servi
 
 // remove treats an item that is already gone as removed, like fileSecrets does a missing file.
 func (keychain) remove(service string) error {
+	if testing.Testing() {
+		return fmt.Errorf("keychain delete %q: %w", service, errNotInATest)
+	}
 	cmd := exec.Command("/usr/bin/security", "delete-generic-password", "-s", service)
 	var errb bytes.Buffer
 	cmd.Stderr = &errb
@@ -52,7 +58,15 @@ func keychainAccount() (string, error) {
 	return u.Username, nil
 }
 
+// errNotInATest: the login keychain holds real logins and no HOME a test sets moves it, so no test binary of any
+// package gets to /usr/bin/security. To a test the keychain is empty and takes nothing; one that needs a vault puts a
+// file store in secrets.
+var errNotInATest = errors.New("a test does not touch the keychain")
+
 func keychainRead(service string) (string, error) {
+	if testing.Testing() {
+		return "", fmt.Errorf("keychain read %q: %w: %w", service, errNotInATest, fs.ErrNotExist)
+	}
 	acct, err := keychainAccount()
 	if err != nil {
 		return "", err
@@ -72,6 +86,9 @@ func keychainRead(service string) (string, error) {
 // ends up storing an *empty* password. Trusting the exit code here would silently wipe the user's
 // Claude Code credentials. Verified writes are the only safe kind.
 func keychainWrite(service, secret string) error {
+	if testing.Testing() {
+		return fmt.Errorf("keychain write %q: %w", service, errNotInATest)
+	}
 	if secret == "" {
 		return fmt.Errorf("keychain write %q: refusing to store an empty secret", service)
 	}
