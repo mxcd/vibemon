@@ -30,7 +30,7 @@ export const appMessages = {
         noPool: 'no pool, reaches nothing', revokePooled: 'The requests of this key are refused at once. Runs with a lease go on only while another key of this user that is not revoked and has the scope lease holds the pool.',
         poolsGone: 'No longer there: {names}. Take it out of the choice to make the key.' },
       pools: {
-        badge: 'pool {name}',
+        badge: 'pool {name}', gone: 'The pool {name} was deleted meanwhile.',
         intro: 'A pool is a named set of accounts. A key with pools reaches their accounts and no others.',
         create: 'New pool', none: 'No pool yet.', noneHint: 'Make one, put accounts in it, then make an API key for it under API keys.',
         name: 'Name', nameHint: 'What clients send: up to 63 of a-z, 0-9 and "-", not first or last. It cannot change.', nameTaken: 'This name is taken.',

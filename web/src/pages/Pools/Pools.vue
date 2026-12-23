@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // Named pools (admins): one card per pool with how many of its accounts are ready, its accounts and
 // the pooled keys authorized on it, each put in and taken out on its own.
-import { computed, reactive, ref } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { calls, live } from '@/api/api'
 import { ApiError } from '@/api/runtime'
@@ -68,10 +68,16 @@ async function withdraw(): Promise<void> {
   if (await attempt(() => connection.value.call(calls.removeNamedPoolKey, { id: asked.pool.id, keyId: asked.key.id }, undefined))) withdrawing.value = undefined
 }
 const deleting = ref<NamedPoolSettingItem>()
+// The list may lose the pool before the call of our own delete has answered: that is no news to say.
+let removing = false
 async function remove(): Promise<void> {
   const pool = deleting.value
   if (pool === undefined) return
-  if (await attempt(() => connection.value.call(calls.deleteNamedPool, { id: pool.id }, undefined))) deleting.value = undefined
+  removing = true
+  const done = await attempt(() => connection.value.call(calls.deleteNamedPool, { id: pool.id }, undefined))
+  removing = false
+  if (done) deleting.value = undefined
+  else closeGone()
 }
 
 // One dialog makes a pool and renames one: a name is chosen once, the title can change.
@@ -88,6 +94,27 @@ function edit(pool?: NamedPoolSettingItem): void {
   failure.value = ''
   editing.value = true
 }
+// A dialog is about one pool, by id. Deleted meanwhile, also when another of its name took its place,
+// the dialog closes and says so.
+function closeGone(): void {
+  if (settings.data.value === undefined) return
+  const gone = (pool: NamedPoolSettingItem) => !pools.value.some((known) => known.id === pool.id)
+  const lost: NamedPoolSettingItem[] = []
+  if (editing.value && renamed.value !== undefined && gone(renamed.value)) {
+    lost.push(renamed.value)
+    editing.value = false
+  }
+  if (withdrawing.value !== undefined && gone(withdrawing.value.pool)) {
+    lost.push(withdrawing.value.pool)
+    withdrawing.value = undefined
+  }
+  if (!removing && deleting.value !== undefined && gone(deleting.value)) {
+    lost.push(deleting.value)
+    deleting.value = undefined
+  }
+  for (const pool of lost) toast({ message: t('app.pools.gone', { name: pool.name }), variant: 'danger' })
+}
+watch(pools, closeGone)
 async function save(): Promise<void> {
   saving.value = true
   errors.value = {}

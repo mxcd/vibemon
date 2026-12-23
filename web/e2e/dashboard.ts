@@ -203,24 +203,41 @@ try {
   await page.click('[data-action="submitPool"]')
   check(await seen(card.getByRole('heading', { name: 'Night builders' })), 'a pool is renamed')
   // A pool that another admin deletes while it is chosen for a new key stays in sight and holds Create back.
-  const asAdmin = (method: string, path: string, body?: object) => page.evaluate(async ([method, path, body]) =>
-    (await fetch(`/api/v1${path}`, { method: method as string, headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() }, ...(body ? { body: JSON.stringify(body) } : {}) })).status,
-  [method, path, body] as const)
+  const asAdmin = (method: string, path: string, body?: object) => page.evaluate(async ([method, path, body]) => {
+    const answer = await fetch(`/api/v1${path}`, { method: method as string, headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() }, ...(body ? { body: JSON.stringify(body) } : {}) })
+    return { status: answer.status, id: answer.status === 201 ? ((await answer.json()) as { id: string }).id : '' }
+  }, [method, path, body] as const)
   await page.goto(`${base}/keys`)
   check(await page.getByText('X-Vibemon-Pool').count() > 0, 'the client setup says how a key with several pools names one')
-  check(await asAdmin('POST', '/pools', { name: 'scrap', title: 'Scrap' }) === 201, 'a second pool is made')
+  const scrap = await asAdmin('POST', '/pools', { name: 'scrap', title: 'Scrap' })
+  check(scrap.status === 201, 'a second pool is made')
   await page.getByRole('button', { name: /new api key/i }).click()
   const form = page.getByRole('dialog')
   await form.getByRole('checkbox', { name: /scrap/i }).check()
-  check(await asAdmin('DELETE', '/pools/scrap') === 204, 'it is deleted while it is chosen')
+  check((await asAdmin('DELETE', `/pools/${scrap.id}`)).status === 204, 'it is deleted while it is chosen')
   check(await seen(form.locator('[data-pools-gone]', { hasText: 'scrap' })) && await form.getByRole('button', { name: /create/i }).isDisabled(), 'a chosen pool that is gone is named and no key is made')
   await form.getByRole('checkbox', { name: /scrap/i }).click() // it leaves the list once unchecked
   check(await gone(form.locator('[data-pools-gone]')) && await form.getByRole('button', { name: /create/i }).isEnabled(), 'taking it out lets the key be made')
   await form.getByRole('button', { name: 'Cancel' }).click()
+  // A dialog is about the pool it was opened for: one deleted and made again under its name is another.
   await page.goto(`${base}/pools`)
+  // a toast of a failure stays, so the second one is the second
+  for (const [said, action] of ['renamePool', 'deletePool'].entries()) {
+    const first = await asAdmin('POST', '/pools', { name: 'twice', title: 'First' })
+    const twice = page.locator('[data-pool-card="twice"]')
+    await twice.locator(`[data-action="${action}"]`).click()
+    await page.getByRole('dialog').waitFor()
+    check((await asAdmin('DELETE', `/pools/${first.id}`)).status === 204, `${action}: the pool is deleted while the dialog is open`)
+    const second = await asAdmin('POST', '/pools', { name: 'twice', title: 'Second' })
+    check(await gone(page.getByRole('dialog')) && await seen(page.getByText('The pool twice was deleted meanwhile.').nth(said)), `${action}: the dialog closes and says why`)
+    check(await seen(twice.getByRole('heading', { name: 'Second' })), `${action}: the pool made again under the name is untouched`)
+    await asAdmin('DELETE', `/pools/${second.id}`)
+    await twice.waitFor({ state: 'hidden' })
+  }
   await card.locator('[data-action="deletePool"]').click()
   await page.click('[data-action="confirmDeletePool"]')
   check(await gone(card), 'a deleted pool is gone')
+  check(await page.getByText(/The pool builders was deleted meanwhile/).count() === 0, 'deleting it oneself is not told as news')
 
   // Users and audit.
   await page.goto(`${base}/users`)
