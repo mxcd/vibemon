@@ -35,10 +35,11 @@ var testUsers = []oidctest.User{
 // through an in-test IdP.
 type testApplication struct {
 	*application
-	server *httptest.Server
-	issuer *oidctest.Issuer
-	pool   *fakePool
-	meter  *fakeMeter
+	server     *httptest.Server
+	issuer     *oidctest.Issuer
+	pool       *fakePool
+	meter      *fakeMeter
+	sqlitePath string // where the application's SQLite is, when it has no database URL
 }
 
 func startTestApplication(t testing.TB, databaseURL string) *testApplication {
@@ -61,12 +62,13 @@ func startWrappedApplication(t testing.TB, databaseURL string, wrap func(app *te
 	}))
 	origin := "http://" + server.Listener.Addr().String()
 	pool, meter := newFakePool(time.Now()), newFakeMeter()
+	sqlitePath := filepath.Join(t.TempDir(), "vibemon.db")
 	ctx, cancel := context.WithCancel(context.Background())
 	app, err := newApplication(ctx, &applicationOptions{
 		Configuration: &configuration{DatabaseURL: databaseURL, PublicURL: origin, OIDCIssuer: issuer.URL(), OIDCClientID: "vibemon",
 			OIDCClientSecret: "secret", SessionKey: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=", AdminEmails: []string{"ada@example.com"},
 			InsecureCookie: true},
-		Pool: pool, Leases: meter, SQLitePath: filepath.Join(t.TempDir(), "vibemon.db"),
+		Pool: pool, Leases: meter, SQLitePath: sqlitePath,
 		Events: io.Discard,
 	})
 	if err != nil {
@@ -74,7 +76,7 @@ func startWrappedApplication(t testing.TB, databaseURL string, wrap func(app *te
 		t.Fatal(err)
 	}
 	pool.onChange = func() { app.database.Feed().Publish(controller.TablePool) }
-	running := &testApplication{application: app, server: server, issuer: issuer, pool: pool, meter: meter}
+	running := &testApplication{sqlitePath: sqlitePath, application: app, server: server, issuer: issuer, pool: pool, meter: meter}
 	router := app.router
 	if wrap != nil {
 		router = wrap(running, router)

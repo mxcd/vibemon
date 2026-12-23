@@ -1185,6 +1185,9 @@
             "nullable": true,
             "type": "array"
           },
+          "id": {
+            "type": "string"
+          },
           "keys": {
             "items": {
               "type": "string"
@@ -1207,6 +1210,7 @@
           }
         },
         "required": [
+          "id",
           "name",
           "title",
           "kinds",
@@ -3002,14 +3006,14 @@
         }
       }
     },
-    "/api/v1/pools/{name}": {
+    "/api/v1/pools/{id}": {
       "delete": {
         "description": "Deletes a named pool: its keys and leases reach it no more. Admins in a browser session.",
         "operationId": "deleteNamedPool",
         "parameters": [
           {
             "in": "path",
-            "name": "name",
+            "name": "id",
             "required": true,
             "schema": {
               "type": "string"
@@ -3064,7 +3068,7 @@
         "parameters": [
           {
             "in": "path",
-            "name": "name",
+            "name": "id",
             "required": true,
             "schema": {
               "type": "string"
@@ -3131,14 +3135,14 @@
         }
       }
     },
-    "/api/v1/pools/{name}/accounts/{id}": {
+    "/api/v1/pools/{id}/accounts/{accountId}": {
       "delete": {
         "description": "Takes an account out of a named pool. Admins in a browser session.",
         "operationId": "removeNamedPoolAccount",
         "parameters": [
           {
             "in": "path",
-            "name": "name",
+            "name": "id",
             "required": true,
             "schema": {
               "type": "string"
@@ -3146,7 +3150,7 @@
           },
           {
             "in": "path",
-            "name": "id",
+            "name": "accountId",
             "required": true,
             "schema": {
               "type": "string"
@@ -3201,7 +3205,7 @@
         "parameters": [
           {
             "in": "path",
-            "name": "name",
+            "name": "id",
             "required": true,
             "schema": {
               "type": "string"
@@ -3209,7 +3213,7 @@
           },
           {
             "in": "path",
-            "name": "id",
+            "name": "accountId",
             "required": true,
             "schema": {
               "type": "string"
@@ -3259,14 +3263,14 @@
         }
       }
     },
-    "/api/v1/pools/{name}/keys/{id}": {
+    "/api/v1/pools/{id}/keys/{keyId}": {
       "delete": {
         "description": "Withdraws a named pool from a key. Admins in a browser session.",
         "operationId": "removeNamedPoolKey",
         "parameters": [
           {
             "in": "path",
-            "name": "name",
+            "name": "id",
             "required": true,
             "schema": {
               "type": "string"
@@ -3274,7 +3278,7 @@
           },
           {
             "in": "path",
-            "name": "id",
+            "name": "keyId",
             "required": true,
             "schema": {
               "type": "string"
@@ -3329,7 +3333,7 @@
         "parameters": [
           {
             "in": "path",
-            "name": "name",
+            "name": "id",
             "required": true,
             "schema": {
               "type": "string"
@@ -3337,7 +3341,7 @@
           },
           {
             "in": "path",
-            "name": "id",
+            "name": "keyId",
             "required": true,
             "schema": {
               "type": "string"

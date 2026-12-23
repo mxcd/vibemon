@@ -9,13 +9,13 @@ import (
 	"testing"
 )
 
-// recordSecurity puts a program in the place of security(1) that only records that it ran, so that a broken guard
-// fails the test and reaches no keychain.
-func recordSecurity(t *testing.T) (ran func() bool) {
+// recordSecurity puts a program in the place of security(1) that records that it ran and then does then, so that a
+// broken guard fails the test and reaches no keychain.
+func recordSecurity(t *testing.T, then ...string) (ran func() bool) {
 	t.Helper()
 	dir := t.TempDir()
 	tool, record := filepath.Join(dir, "security"), filepath.Join(dir, "ran")
-	if err := os.WriteFile(tool, []byte("#!/bin/sh\necho \"$1\" >> '"+record+"'\n"), 0o700); err != nil {
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\necho \"$1\" >> '"+record+"'\n"+strings.Join(then, "\n")+"\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	before := securityTool
@@ -29,8 +29,7 @@ func recordSecurity(t *testing.T) (ran func() bool) {
 
 func assertClosed(t *testing.T, call string, err error) {
 	t.Helper()
-	if !errors.Is(err, errKeychainClosed) || errors.Is(err, fs.ErrNotExist) ||
-		strings.Contains(err.Error(), "could not be found") {
+	if !errors.Is(err, errKeychainClosed) || errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("%s: %v; want a refusal that loadVault does not take for an empty vault", call, err)
 	}
 }
@@ -131,6 +130,99 @@ func TestServeKeepsItsVaultInTheStateDirectory(t *testing.T) {
 	if secrets.write(ccService, "x") == nil || secrets.remove(ccService) == nil {
 		t.Error("Claude Code's login can be changed")
 	}
+	if ran() {
+		t.Fatal("security was run")
+	}
+}
+
+// openOntoStandIn lets the keychain's functions past a guard of the test's choice, with security(1) replaced first.
+func openOntoStandIn(t *testing.T, guard func() error, then ...string) (ran func() bool) {
+	t.Helper()
+	ran = recordSecurity(t, then...)
+	withFreshStore(t)
+	before := keychainOpen
+	keychainOpen = guard
+	t.Cleanup(func() { keychainOpen = before })
+	return ran
+}
+
+// outsideATest is the guard as the program itself has it.
+func outsideATest() error { return keychainRefusal(false) }
+
+func TestOnlySecuritysOwnWordMakesAnItemMissing(t *testing.T) {
+	for _, status := range []struct {
+		exit    string
+		missing bool
+	}{{"exit 44", true}, {"echo 'the item could not be found' >&2; exit 1", false}, {"exit 51", false}} {
+		t.Run(status.exit, func(t *testing.T) {
+			ran := openOntoStandIn(t, func() error { return nil }, status.exit)
+			vault, err := loadVault()
+			if status.missing && (err != nil || len(vault) != 0) {
+				t.Errorf("a missing item: %v, %v; want an empty vault", vault, err)
+			}
+			if !status.missing && (err == nil || errors.Is(err, fs.ErrNotExist)) {
+				t.Errorf("another failure read as a missing item: %v, %v", vault, err)
+			}
+			if !ran() {
+				t.Error("the stand-in was not run")
+			}
+		})
+	}
+}
+
+// A directory's name says nothing about a vault, whatever it holds.
+func TestARefusalIsNoEmptyVault(t *testing.T) {
+	sandbox(t)
+	state := filepath.Join(t.TempDir(), "could not be found")
+	t.Setenv("VIBEMON_STATE", state)
+	ran := openOntoStandIn(t, outsideATest, "exit 44")
+	servesHere.Store(false)
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "serve.lock"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := loadVault()
+	assertClosed(t, "loadVault", err)
+	if err == nil || !strings.Contains(err.Error(), state) {
+		t.Errorf("the refusal does not name the directory: %v", err)
+	}
+	assertClosed(t, "add-key", addKeyFromStdin(t))
+	if ran() {
+		t.Fatal("security was run")
+	}
+}
+
+func TestKeychainStaysClosedWhenTheLockCannotBeLookedFor(t *testing.T) {
+	for name, make := range map[string]func(state string) error{
+		"a directory that cannot be entered": func(state string) error { return os.Mkdir(state, 0) },
+		"a file in the directory's place":    func(state string) error { return os.WriteFile(state, nil, 0o600) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			sandbox(t)
+			state := filepath.Join(t.TempDir(), "state")
+			t.Setenv("VIBEMON_STATE", state)
+			ran := openOntoStandIn(t, outsideATest)
+			servesHere.Store(false)
+			if err := make(state); err != nil {
+				t.Fatal(err)
+			}
+			_, err := secrets.read(vaultService)
+			assertClosed(t, "read", err)
+			assertClosed(t, "write", secrets.write(vaultService, "x"))
+			assertClosed(t, "remove", secrets.remove(vaultService))
+			if ran() {
+				t.Fatal("security was run")
+			}
+		})
+	}
+}
+
+func TestServeOnAMacLeavesAnUnreadableVaultAlone(t *testing.T) {
+	ran := recordSecurity(t)
+	withFreshStore(t)
+	assertUnreadableVaultStaysShut(t)
 	if ran() {
 		t.Fatal("security was run")
 	}

@@ -514,6 +514,7 @@ your IdP (OIDC), or as a local user an admin created, add their accounts, share 
 client send through it, both with a credential of a user, on the accounts that user may use:
 
 - **Claude Code and codex with an API key** of the scope `inference`.
+  An admin can bind such a key to [named pools](#named-pools), a chosen set of accounts.
 - **A client that runs units of work** (an agent factory) with a [lease token](#lease-tokens) per
   unit: it mints the token with a key of the scope `lease`, extends it while the work lives, revokes
   it at the end and reads its usage. Its sessions hold no login, only the server's URL and the token.
@@ -683,8 +684,81 @@ from about four days to under two.
   `VIBEMON_PUBLIC_URL` to the vite origin.
 - API keys (`vmk_...`) act as their user, capped by their scopes: `read` (usage, runs, history,
   accounts), `write` (accounts, reserves, shares; includes read), `inference` (send model requests
-  through the pool), `lease` (the [lease tokens](#lease-tokens)' four routes and nothing else). A key
-  never manages keys. Every change is in the audit log.
+  through the pool), `lease` (the [lease tokens](#lease-tokens)' four routes and `GET /pools`, nothing
+  else). A key never manages keys. Every change is in the audit log.
+- **An API key with `write` of an admin can create an admin and reset a local admin's password.** Give
+  it to nobody who may not be one.
+
+### Named pools
+
+An admin groups accounts into named pools on the dashboard (Pools) and makes API keys for them
+(Keys). Such a key reaches the accounts of its pools and no others, through every request, retry and
+move after a limit.
+
+- **A key is pooled or not from its making.** A pooled key is made by an admin with at least one pool;
+  its pools can change later. A key made without pools never gets one.
+- **A pooled key without a pool left reaches nothing** (403), never all accounts of its user.
+- **A pooled key holds only the scopes `inference` and `lease`,** so it can neither list nor change
+  accounts. `vibemon remote status` needs `read` and is not for such a key; `GET /api/v1/pools` says
+  what it reaches.
+- **A lease is its user's.** It uses its pool while any key of its user that is not revoked and has
+  the scope `lease` is on that pool. So a key is replaced without ending a run: make the new one with
+  the same pools, save it at the client, revoke the old one. An expired key still counts.
+- Pools change neither ownership nor sharing; an admin may put any account into a pool. A pool holds
+  an account as it was filed: one removed and added again, also under the same name, is not in it.
+
+A key with one pool needs to say nothing. A key with several names the pool of a request in the header
+`X-Vibemon-Pool`, which the server removes before it sends the request on:
+
+```sh
+export ANTHROPIC_CUSTOM_HEADERS="X-Vibemon-Pool: fast"   # Claude Code
+codex -c 'model_providers.vibemon={name="vibemon",base_url="https://vibemon.example.com/backend-api/codex",env_key="VIBEMON_SERVER_KEY",wire_api="responses",http_headers={"X-Vibemon-Pool"="fast"}}' -c model_provider=vibemon
+```
+
+`GET /api/v1/pools` (scope `inference` or `lease`) says which pools the calling key may use:
+
+```json
+{"pooled": true, "items": [{"name": "fast", "title": "Fast", "kinds": [
+  {"kind": "claude", "accounts": 3, "ready": 2}, {"kind": "codex", "accounts": 0, "ready": 0}]}]}
+```
+
+`pooled` true with no items is a key that lost its last pool; false is a key without pools. `ready`
+counts the accounts that can take a run now. A server without named pools answers 404.
+
+What the proxy refuses (a lease may send the header too, and it must then name the lease's pool):
+
+| Answer | When |
+|--------|------|
+| 400 `invalid_request_error` | the key has several pools and names none, or the request has two such headers |
+| 403 `permission_error` | the pool is not open to this key or lease, or the key has none left |
+| 401 `authentication_error` | the lease's pool may not be used any more (checked before the lapse of the lease) |
+| 503 `overloaded_error` | no account of the pool can take the request (never the provider's 429 or 401), or the key or its pool could not be read |
+
+A change holds from the next request on: an account taken out of a pool moves its runs to another one
+of the pool; a pool deleted or withdrawn ends what was opened by it. A pool shows an account that a
+manual order does not name as not ready, since it is not used, here as elsewhere.
+
+Admins manage pools in a browser session only, never with a key: `GET /api/v1/pools/settings`,
+`POST /api/v1/pools` `{name, title}` (a name is 1 to 63 of a-z, 0-9 and `-`), `PUT` and `DELETE
+/api/v1/pools/{name}`, `PUT` and `DELETE /api/v1/pools/{name}/accounts/{id}` and `.../keys/{id}`.
+
+#### Going back to a version without named pools
+
+**Such a version opens pooled keys and leases of a pool to every account of their user,** since it does
+not know the pools. Revoke them first. Stop the server, run this on its database (PostgreSQL, or the
+SQLite file `$VIBEMON_STATE/vibemon.db`), and only then start the old version. Lapsed leases are
+included.
+
+```sql
+BEGIN;
+UPDATE api_keys SET revoked_at = CURRENT_TIMESTAMP WHERE pooled AND revoked_at IS NULL;
+UPDATE lease_tokens SET revoked_at = CURRENT_TIMESTAMP WHERE pool_id IS NOT NULL AND revoked_at IS NULL;
+COMMIT;
+SELECT (SELECT count(*) FROM api_keys WHERE pooled AND revoked_at IS NULL)
+     + (SELECT count(*) FROM lease_tokens WHERE pool_id IS NOT NULL AND revoked_at IS NULL);
+```
+
+Start the old version only if the last line says 0.
 
 ### Lease tokens
 
@@ -696,8 +770,8 @@ routes are under `/api/v1` with `Authorization: Bearer <key>`:
 
 | Route | Answers |
 |-------|---------|
-| `POST /tokens` `{label, leaseSeconds}` | 201 `{id, token, label, leaseUntil}`: the token's text once. `label` 1 to 200 of `A-Za-z0-9._:-`; `leaseSeconds` 60 to 3600, 900 when absent. 409 when the user holds 256 tokens whose lease runs and that are not revoked |
-| `POST /tokens/{id}/extend` `{leaseSeconds}` | 200 `{id, leaseUntil}`: the lease from now, also for a token whose lease ran out (it is revived, outside the bound of 256). 409 for a revoked token, 404 for an unknown one or another user's. The body is required (`{}` takes the default) |
+| `POST /tokens` `{label, leaseSeconds, pool}` | 201 `{id, token, label, leaseUntil, pool}`: the token's text once. `label` 1 to 200 of `A-Za-z0-9._:-`; `leaseSeconds` 60 to 3600, 900 when absent. `pool`: a [pooled key](#named-pools)'s lease stays in the pool it names, or in the key's only one; `""` in the answer of a key without pools. 400 when the key has several and names none, 403 for a pool the key may not use. 409 when the user holds 256 tokens whose lease runs and that are not revoked |
+| `POST /tokens/{id}/extend` `{leaseSeconds}` | 200 `{id, leaseUntil}`: the lease from now, also for a token whose lease ran out (it is revived, outside the bound of 256). 409 for a revoked token, 404 for an unknown one or another user's. The body is required (`{}` takes the default). By an API key only: a key without pools extends a lease without a pool, a pooled key one of a pool it is on, else 403 |
 | `DELETE /tokens/{id}` | 204, also for a token revoked or lapsed before: the proxy refuses it from its next request on; requests in flight end with their client and are counted. 404 for an unknown one or another user's |
 | `GET /usage?label=<label>` | `{label, final, unmetered, entries: [{model, kind, billing, tokens, costMicroUsd, unpriced}]}`: the totals of every token of the user with that label, whatever account answered |
 

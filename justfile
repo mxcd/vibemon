@@ -22,8 +22,8 @@ test:
 # node_modules.
 check: test
     out=$(gofmt -l cmd internal) && [ -z "$out" ] || { printf '%s\n' "$out"; false; }
-    # Only keychain_darwin.go may name security(1): its functions ask keychainOpen first. CI has no macOS job.
-    ! grep -rl --include='*.go' '/usr/bin/security' cmd internal | grep -v '^internal/core/keychain_darwin\.go$'
+    # Only keychain_darwin.go may run security(1): its functions ask keychainOpen first. CI has no macOS job.
+    ! grep -rlE --include='*.go' '/usr/bin/security|-generic-password' cmd internal | grep -v '^internal/core/keychain_darwin\.go$'
     go vet ./...
 
 # sqlc: the repository's queries, generated against the SQLite schema (plan D3); the output is committed.
@@ -165,6 +165,7 @@ no-autostart:
 # Forget every stored account. Does not touch Claude Code's own credentials.
 [macos]
 reset-vault:
+    @[ -z "${VIBEMON_STATE:-}" ] || { echo "VIBEMON_STATE is set: a server's vault is the file vault.json in that directory" >&2; exit 1; }
     -security delete-generic-password -s vibemon-accounts
     @echo 'vault cleared: run vibemon capture to re-add accounts'
 

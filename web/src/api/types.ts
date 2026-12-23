@@ -265,6 +265,7 @@ export interface NamedPoolKindItem {
 
 /** github.com/mxcd/vibemon/internal/api.NamedPoolSettingItem */
 export interface NamedPoolSettingItem {
+  id: string
   name: string
   title: string
   kinds: NamedPoolKindItem[] | null

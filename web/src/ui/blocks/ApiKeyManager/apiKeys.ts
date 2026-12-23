@@ -32,6 +32,8 @@ export interface ApiKeyPools {
   label: string
   /** Said under the choice: what it means, and that it cannot be changed later. */
   hint: string
+  /** Said when chosen pools are no longer there; no key is made until they are taken out. */
+  gone: (names: string[]) => string
   options: readonly { value: string; label: string }[]
   scopes: readonly string[]
 }
@@ -47,6 +49,16 @@ export interface ApiKeyRequest {
 /** The scopes on offer: with a pool chosen, only those a pooled key may hold. */
 export function scopesFor<Scope extends { value: string }>(scopes: readonly Scope[], pooled: boolean, allowed: readonly string[]): Scope[] {
   return scopes.filter((scope) => !pooled || allowed.includes(scope.value))
+}
+
+/** The chosen pools that are no longer on offer: deleted while the choice was being made. */
+export function goneFrom(chosen: readonly string[], options: readonly { value: string }[]): string[] {
+  return chosen.filter((value) => !options.some((option) => option.value === value))
+}
+
+/** The reasons of a refusal that belong to no field on screen, to be said above them; empty: none. */
+export function unshown(fields: Readonly<Record<string, string>>, shown: readonly string[]): string {
+  return Object.entries(fields).filter(([field, reason]) => !shown.includes(field) && reason !== '').map(([, reason]) => reason).join('; ')
 }
 
 export type ApiKeyState = 'active' | 'expiring' | 'expired'

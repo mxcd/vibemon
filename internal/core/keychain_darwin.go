@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"os/user"
@@ -22,6 +23,9 @@ type keychain struct{}
 // records being run: a broken guard then shows, and reaches nothing.
 var securityTool = "/usr/bin/security"
 
+// securityNoSuchItem is security's exit status for an item that is not there: errSecItemNotFound (-25300), cut to a byte.
+const securityNoSuchItem = 44
+
 var errKeychainClosed = errors.New("the login keychain is closed to this process")
 
 // servesHere is set by OpenServe and never cleared: a server keeps its logins in its state directory.
@@ -31,11 +35,12 @@ var servesHere atomic.Bool
 func claimServer() { servesHere.Store(true) }
 
 // keychainOpen is the first thing every function that runs securityTool asks. The login keychain holds the real
-// logins of the person at this Mac, and neither HOME nor VIBEMON_STATE leads away from it.
-func keychainOpen() error { return keychainRefusal(testing.Testing()) }
+// logins of the person at this Mac, and neither HOME nor VIBEMON_STATE leads away from it. A variable only so that a
+// test can open the guard onto its stand-in for securityTool.
+var keychainOpen = func() error { return keychainRefusal(testing.Testing()) }
 
-// keychainRefusal says why not. Its texts avoid what security says of a missing item, and it matches no
-// fs.ErrNotExist: loadVault reads both as an empty vault, and the next save would replace every stored account.
+// keychainRefusal says why not. It matches no fs.ErrNotExist: loadVault reads that as an empty vault, and the next save
+// would replace every stored account.
 func keychainRefusal(testBinary bool) error {
 	reason := ""
 	switch {
@@ -46,8 +51,12 @@ func keychainRefusal(testBinary bool) error {
 	case replicaTest:
 		reason = "this build is for tests of several replicas"
 	case os.Getenv("VIBEMON_STATE") != "":
-		if _, err := os.Stat(filepath.Join(stateDir(), "serve.lock")); err == nil {
+		// Only a lock that is surely not there opens the keychain.
+		switch _, err := os.Stat(filepath.Join(stateDir(), "serve.lock")); {
+		case err == nil:
 			reason = "VIBEMON_STATE is a server's directory (" + stateDir() + ")"
+		case !errors.Is(err, fs.ErrNotExist):
+			reason = "cannot tell whether VIBEMON_STATE is a server's directory: " + err.Error()
 		}
 	}
 	if reason == "" {
@@ -111,6 +120,11 @@ func keychainRead(service string) (string, error) {
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == securityNoSuchItem {
+			// Only here is a failed read an empty one, and only on security's own word.
+			return "", fmt.Errorf("keychain read %q: no such item: %w", service, fs.ErrNotExist)
+		}
 		return "", fmt.Errorf("keychain read %q: %w: %s", service, err, strings.TrimSpace(errb.String()))
 	}
 	return strings.TrimRight(out.String(), "\r\n"), nil

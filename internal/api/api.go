@@ -448,6 +448,8 @@ type LabelUsageItem struct {
 // NamedPoolSettingItem is a named pool as an admin manages it: its accounts by filing id and the
 // pooled keys authorized on it, by id.
 type NamedPoolSettingItem struct {
+	// ID is what the admin routes name the pool by: a pool made again under a name has another one.
+	ID       string              `json:"id"`
 	Name     string              `json:"name"`
 	Title    string              `json:"title"`
 	Kinds    []NamedPoolKindItem `json:"kinds"`
@@ -481,15 +483,22 @@ type NamedPoolSettingsItem struct {
 	Keys     []NamedPoolKeyItem     `json:"keys"`
 }
 
-// NamedPoolParameters name one named pool.
+// NamedPoolParameters name one named pool by its id, so that an action on a pool deleted meanwhile
+// never reaches one made again under its name.
 type NamedPoolParameters struct {
-	Name string `path:"name"`
+	ID string `path:"id"`
 }
 
-// NamedPoolMemberParameters name one account (by filing id) or one key of a named pool.
-type NamedPoolMemberParameters struct {
-	Name string `path:"name"`
-	ID   string `path:"id"`
+// NamedPoolAccountParameters name one account of a named pool, by its filing id.
+type NamedPoolAccountParameters struct {
+	ID        string `path:"id"`
+	AccountID string `path:"accountId"`
+}
+
+// NamedPoolKeyParameters name one key of a named pool.
+type NamedPoolKeyParameters struct {
+	ID    string `path:"id"`
+	KeyID string `path:"keyId"`
 }
 
 // CreateNamedPoolRequest makes a named pool. Name is what clients send: 1 to 63 of a-z 0-9 and -,

@@ -150,27 +150,27 @@ func newRegistry(c *controllers, observer livewire.Observer, startUnit livewire.
 			Description: "Makes a named pool. 409 for a name taken. Admins in a browser session.",
 			Check:       authorization.CanManageNamedPools(), Status: http.StatusCreated, Handle: c.createNamedPool,
 		}),
-		livewire.NewMutation("renameNamedPool", http.MethodPut, "/pools/{name}", &livewire.MutationOptions[api.NamedPoolParameters, api.NamedPoolTitleRequest, api.NamedPoolSettingItem]{
+		livewire.NewMutation("renameNamedPool", http.MethodPut, "/pools/{id}", &livewire.MutationOptions[api.NamedPoolParameters, api.NamedPoolTitleRequest, api.NamedPoolSettingItem]{
 			Description: "Sets a named pool's title. Admins in a browser session.",
 			Check:       authorization.CanManageNamedPools(), Handle: c.renameNamedPool,
 		}),
-		livewire.NewMutation("deleteNamedPool", http.MethodDelete, "/pools/{name}", &livewire.MutationOptions[api.NamedPoolParameters, livewire.NoBody, livewire.NoContent]{
+		livewire.NewMutation("deleteNamedPool", http.MethodDelete, "/pools/{id}", &livewire.MutationOptions[api.NamedPoolParameters, livewire.NoBody, livewire.NoContent]{
 			Description: "Deletes a named pool: its keys and leases reach it no more. Admins in a browser session.",
 			Check:       authorization.CanManageNamedPools(), Handle: c.deleteNamedPool,
 		}),
-		livewire.NewMutation("addNamedPoolAccount", http.MethodPut, "/pools/{name}/accounts/{id}", &livewire.MutationOptions[api.NamedPoolMemberParameters, livewire.NoBody, livewire.NoContent]{
+		livewire.NewMutation("addNamedPoolAccount", http.MethodPut, "/pools/{id}/accounts/{accountId}", &livewire.MutationOptions[api.NamedPoolAccountParameters, livewire.NoBody, livewire.NoContent]{
 			Description: "Puts an account, by its filing id, into a named pool. 404 when no account has this id any more. Admins in a browser session.",
 			Check:       authorization.CanManageNamedPools(), Handle: c.addNamedPoolAccount,
 		}),
-		livewire.NewMutation("removeNamedPoolAccount", http.MethodDelete, "/pools/{name}/accounts/{id}", &livewire.MutationOptions[api.NamedPoolMemberParameters, livewire.NoBody, livewire.NoContent]{
+		livewire.NewMutation("removeNamedPoolAccount", http.MethodDelete, "/pools/{id}/accounts/{accountId}", &livewire.MutationOptions[api.NamedPoolAccountParameters, livewire.NoBody, livewire.NoContent]{
 			Description: "Takes an account out of a named pool. Admins in a browser session.",
 			Check:       authorization.CanManageNamedPools(), Handle: c.removeNamedPoolAccount,
 		}),
-		livewire.NewMutation("addNamedPoolKey", http.MethodPut, "/pools/{name}/keys/{id}", &livewire.MutationOptions[api.NamedPoolMemberParameters, livewire.NoBody, livewire.NoContent]{
+		livewire.NewMutation("addNamedPoolKey", http.MethodPut, "/pools/{id}/keys/{keyId}", &livewire.MutationOptions[api.NamedPoolKeyParameters, livewire.NoBody, livewire.NoContent]{
 			Description: "Opens a named pool to a pooled key. 400 for a key made without pools or revoked. Admins in a browser session.",
 			Check:       authorization.CanManageNamedPools(), Handle: c.addNamedPoolKey,
 		}),
-		livewire.NewMutation("removeNamedPoolKey", http.MethodDelete, "/pools/{name}/keys/{id}", &livewire.MutationOptions[api.NamedPoolMemberParameters, livewire.NoBody, livewire.NoContent]{
+		livewire.NewMutation("removeNamedPoolKey", http.MethodDelete, "/pools/{id}/keys/{keyId}", &livewire.MutationOptions[api.NamedPoolKeyParameters, livewire.NoBody, livewire.NoContent]{
 			Description: "Withdraws a named pool from a key. Admins in a browser session.",
 			Check:       authorization.CanManageNamedPools(), Handle: c.removeNamedPoolKey,
 		}),

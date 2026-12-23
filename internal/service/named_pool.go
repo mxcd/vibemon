@@ -231,8 +231,8 @@ func (s *NamedPoolService) Create(ctx context.Context, name, title string) (*mod
 }
 
 // Rename sets what the pool is called for people.
-func (s *NamedPoolService) Rename(ctx context.Context, name, title string) (*model.NamedPoolState, error) {
-	pool, _, err := s.managed(ctx, name)
+func (s *NamedPoolService) Rename(ctx context.Context, id, title string) (*model.NamedPoolState, error) {
+	pool, _, err := s.managed(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -242,25 +242,25 @@ func (s *NamedPoolService) Rename(ctx context.Context, name, title string) (*mod
 	if err := s.pools.SetTitle(ctx, pool.ID, pool.Title); err != nil {
 		return nil, err
 	}
-	auditnote.Note(ctx, "renamed the named pool %s to %s", name, pool.Title)
+	auditnote.Note(ctx, "renamed the named pool %s to %s", pool.Name, pool.Title)
 	return s.state(ctx, *pool)
 }
 
 // Delete removes the pool: its keys and leases reach it no more, and a pool made again under the
 // name is another one.
-func (s *NamedPoolService) Delete(ctx context.Context, name string) error {
-	pool, _, err := s.managed(ctx, name)
+func (s *NamedPoolService) Delete(ctx context.Context, id string) error {
+	pool, _, err := s.managed(ctx, id)
 	if err != nil {
 		return err
 	}
-	auditnote.Note(ctx, "deleted the named pool %s", name)
+	auditnote.Note(ctx, "deleted the named pool %s", pool.Name)
 	return s.pools.Delete(ctx, pool.ID)
 }
 
 // AddAccount puts the account filed under the id into the pool: model.ErrNotFound when the vault
 // holds that id no more, so that an account filed again since the page was read is not put in.
-func (s *NamedPoolService) AddAccount(ctx context.Context, name, filingID string) error {
-	pool, who, err := s.managed(ctx, name)
+func (s *NamedPoolService) AddAccount(ctx context.Context, id, filingID string) error {
+	pool, who, err := s.managed(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -270,14 +270,14 @@ func (s *NamedPoolService) AddAccount(ctx context.Context, name, filingID string
 	}
 	added, err := s.pools.AddAccount(ctx, &model.PoolMember{PoolID: pool.ID, AccountID: filingID, CreatedBy: who, CreatedAt: s.now()})
 	if added {
-		auditnote.Note(ctx, "put the account %s into the named pool %s", filing.Name, name)
+		auditnote.Note(ctx, "put the account %s into the named pool %s", filing.Name, pool.Name)
 	}
 	return err
 }
 
 // RemoveAccount takes the account out of the pool; no error when it was not in it.
-func (s *NamedPoolService) RemoveAccount(ctx context.Context, name, filingID string) error {
-	pool, _, err := s.managed(ctx, name)
+func (s *NamedPoolService) RemoveAccount(ctx context.Context, id, filingID string) error {
+	pool, _, err := s.managed(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -287,14 +287,14 @@ func (s *NamedPoolService) RemoveAccount(ctx context.Context, name, filingID str
 		if filing, err := s.filing(filingID); err == nil {
 			named = filing.Name
 		}
-		auditnote.Note(ctx, "took the account %s out of the named pool %s", named, name)
+		auditnote.Note(ctx, "took the account %s out of the named pool %s", named, pool.Name)
 	}
 	return err
 }
 
 // AddKey opens the pool to a key that was made with pools and is not revoked.
-func (s *NamedPoolService) AddKey(ctx context.Context, name, keyID string) error {
-	pool, who, err := s.managed(ctx, name)
+func (s *NamedPoolService) AddKey(ctx context.Context, id, keyID string) error {
+	pool, who, err := s.managed(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -310,14 +310,14 @@ func (s *NamedPoolService) AddKey(ctx context.Context, name, keyID string) error
 	}
 	added, err := s.pools.AddKey(ctx, &model.PoolKey{PoolID: pool.ID, APIKeyID: keyID, CreatedBy: who, CreatedAt: s.now()})
 	if added {
-		auditnote.Note(ctx, "opened the named pool %s to the API key %s", name, key.Name)
+		auditnote.Note(ctx, "opened the named pool %s to the API key %s", pool.Name, key.Name)
 	}
 	return err
 }
 
 // RemoveKey withdraws the pool from the key; no error when the key was not on it.
-func (s *NamedPoolService) RemoveKey(ctx context.Context, name, keyID string) error {
-	pool, _, err := s.managed(ctx, name)
+func (s *NamedPoolService) RemoveKey(ctx context.Context, id, keyID string) error {
+	pool, _, err := s.managed(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -327,7 +327,7 @@ func (s *NamedPoolService) RemoveKey(ctx context.Context, name, keyID string) er
 	}
 	removed, err := s.pools.RemoveKey(ctx, pool.ID, keyID)
 	if removed {
-		auditnote.Note(ctx, "withdrew the named pool %s from the API key %s", name, key.Name)
+		auditnote.Note(ctx, "withdrew the named pool %s from the API key %s", pool.Name, key.Name)
 	}
 	return err
 }
@@ -345,13 +345,13 @@ func (s *NamedPoolService) admin(ctx context.Context) (userID string, err error)
 	return who.UserID, nil
 }
 
-// managed is the pool with the name for an admin who changes it, and the admin's user id.
-func (s *NamedPoolService) managed(ctx context.Context, name string) (*model.NamedPool, string, error) {
+// managed is the pool with the id for an admin who changes it, and the admin's user id.
+func (s *NamedPoolService) managed(ctx context.Context, id string) (*model.NamedPool, string, error) {
 	who, err := s.admin(ctx)
 	if err != nil {
 		return nil, "", err
 	}
-	pool, err := s.pools.GetByName(ctx, name)
+	pool, err := s.pools.Get(ctx, id)
 	return pool, who, err
 }
 

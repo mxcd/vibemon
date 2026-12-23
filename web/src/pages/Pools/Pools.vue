@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // Named pools (admins): one card per pool with how many of its accounts are ready, its accounts and
 // the pooled keys authorized on it, each put in and taken out on its own.
-import { computed, reactive, ref } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { calls, live } from '@/api/api'
 import { ApiError } from '@/api/runtime'
@@ -43,35 +43,41 @@ async function attempt(action: () => Promise<unknown>): Promise<boolean> {
 const accountOptions = (pool: NamedPoolSettingItem) => candidatesOf(accounts.value, pool.accounts)
   .map((account) => ({ value: account.id, label: `${account.name} (${account.kind})` }))
 const keyOptions = (pool: NamedPoolSettingItem) => candidatesOf(keys.value, pool.keys)
-  .map((key) => ({ value: key.id, label: `${key.name} (${key.user})` }))
+  .map((key) => ({ value: key.id, label: `${key.name} ${key.prefix} (${key.user})` }))
 
-// What each card's two selects hold, by pool name.
+// What each card's two selects hold, by pool id.
 const accountToAdd = reactive<Record<string, string | null>>({})
 const keyToAdd = reactive<Record<string, string | null>>({})
 async function addAccount(pool: NamedPoolSettingItem): Promise<void> {
-  const id = accountToAdd[pool.name]
+  const id = accountToAdd[pool.id]
   if (!id) return
-  if (await attempt(() => connection.value.call(calls.addNamedPoolAccount, { name: pool.name, id }, undefined))) accountToAdd[pool.name] = null
+  if (await attempt(() => connection.value.call(calls.addNamedPoolAccount, { id: pool.id, accountId: id }, undefined))) accountToAdd[pool.id] = null
 }
 async function addKey(pool: NamedPoolSettingItem): Promise<void> {
-  const id = keyToAdd[pool.name]
+  const id = keyToAdd[pool.id]
   if (!id) return
-  if (await attempt(() => connection.value.call(calls.addNamedPoolKey, { name: pool.name, id }, undefined))) keyToAdd[pool.name] = null
+  if (await attempt(() => connection.value.call(calls.addNamedPoolKey, { id: pool.id, keyId: id }, undefined))) keyToAdd[pool.id] = null
 }
-const removeAccount = (pool: NamedPoolSettingItem, id: string) => attempt(() => connection.value.call(calls.removeNamedPoolAccount, { name: pool.name, id }, undefined))
+const removeAccount = (pool: NamedPoolSettingItem, id: string) => attempt(() => connection.value.call(calls.removeNamedPoolAccount, { id: pool.id, accountId: id }, undefined))
 
 // Taking a key off a pool and deleting a pool end runs, so both are confirmed first.
 const withdrawing = ref<{ pool: NamedPoolSettingItem, key: NamedPoolKeyItem }>()
 async function withdraw(): Promise<void> {
   const asked = withdrawing.value
   if (asked === undefined) return
-  if (await attempt(() => connection.value.call(calls.removeNamedPoolKey, { name: asked.pool.name, id: asked.key.id }, undefined))) withdrawing.value = undefined
+  if (await attempt(() => connection.value.call(calls.removeNamedPoolKey, { id: asked.pool.id, keyId: asked.key.id }, undefined))) withdrawing.value = undefined
 }
 const deleting = ref<NamedPoolSettingItem>()
+// The list may lose the pool before the call of our own delete has answered: that is no news to say.
+let removing = false
 async function remove(): Promise<void> {
   const pool = deleting.value
   if (pool === undefined) return
-  if (await attempt(() => connection.value.call(calls.deleteNamedPool, { name: pool.name }, undefined))) deleting.value = undefined
+  removing = true
+  const done = await attempt(() => connection.value.call(calls.deleteNamedPool, { id: pool.id }, undefined))
+  removing = false
+  if (done) deleting.value = undefined
+  else closeGone()
 }
 
 // One dialog makes a pool and renames one: a name is chosen once, the title can change.
@@ -88,6 +94,27 @@ function edit(pool?: NamedPoolSettingItem): void {
   failure.value = ''
   editing.value = true
 }
+// A dialog is about one pool, by id. Deleted meanwhile, also when another of its name took its place,
+// the dialog closes and says so.
+function closeGone(): void {
+  if (settings.data.value === undefined) return
+  const gone = (pool: NamedPoolSettingItem) => !pools.value.some((known) => known.id === pool.id)
+  const lost: NamedPoolSettingItem[] = []
+  if (editing.value && renamed.value !== undefined && gone(renamed.value)) {
+    lost.push(renamed.value)
+    editing.value = false
+  }
+  if (withdrawing.value !== undefined && gone(withdrawing.value.pool)) {
+    lost.push(withdrawing.value.pool)
+    withdrawing.value = undefined
+  }
+  if (!removing && deleting.value !== undefined && gone(deleting.value)) {
+    lost.push(deleting.value)
+    deleting.value = undefined
+  }
+  for (const pool of lost) toast({ message: t('app.pools.gone', { name: pool.name }), variant: 'danger' })
+}
+watch(pools, closeGone)
 async function save(): Promise<void> {
   saving.value = true
   errors.value = {}
@@ -95,7 +122,7 @@ async function save(): Promise<void> {
   const pool = renamed.value
   try {
     if (pool === undefined) await connection.value.call(calls.createNamedPool, {}, { name: form.name.trim(), title: form.title.trim() })
-    else await connection.value.call(calls.renameNamedPool, { name: pool.name }, { title: form.title.trim() })
+    else await connection.value.call(calls.renameNamedPool, { id: pool.id }, { title: form.title.trim() })
     editing.value = false
   } catch (error) {
     if (error instanceof ApiError && error.status === 409) errors.value = { name: t('app.pools.nameTaken') }
@@ -120,7 +147,7 @@ async function save(): Promise<void> {
     <Banner v-if="settings.error.value" variant="danger">{{ settings.error.value.message }}</Banner>
     <EmptyState v-else-if="!settings.loading.value && pools.length === 0" :title="t('app.pools.none')" :description="t('app.pools.noneHint')" icon="folder" />
     <div class="pools__list">
-      <Card v-for="pool in pools" :key="pool.name" :data-pool-card="pool.name">
+      <Card v-for="pool in pools" :key="pool.id" :data-pool-card="pool.name">
         <template #header>
           <div class="pools__heading-block">
             <h2 class="pools__title">{{ pool.title }}</h2>
@@ -143,9 +170,9 @@ async function save(): Promise<void> {
             </ul>
             <form v-if="accountOptions(pool).length > 0" class="pools__row" @submit.prevent="addAccount(pool)">
               <Field :label="t('app.pools.addAccount')">
-                <Select v-model="accountToAdd[pool.name]" :options="accountOptions(pool)" placeholder="-" name="poolAccount" size="sm" />
+                <Select v-model="accountToAdd[pool.id]" :options="accountOptions(pool)" placeholder="-" name="poolAccount" size="sm" />
               </Field>
-              <Button type="submit" size="sm" :disabled="!accountToAdd[pool.name]" data-action="addPoolAccount">{{ t('app.pools.add') }}</Button>
+              <Button type="submit" size="sm" :disabled="!accountToAdd[pool.id]" data-action="addPoolAccount">{{ t('app.pools.add') }}</Button>
             </form>
           </section>
 
@@ -162,9 +189,9 @@ async function save(): Promise<void> {
             </ul>
             <form v-if="keyOptions(pool).length > 0" class="pools__row" @submit.prevent="addKey(pool)">
               <Field :label="t('app.pools.addKey')">
-                <Select v-model="keyToAdd[pool.name]" :options="keyOptions(pool)" placeholder="-" name="poolKey" size="sm" />
+                <Select v-model="keyToAdd[pool.id]" :options="keyOptions(pool)" placeholder="-" name="poolKey" size="sm" />
               </Field>
-              <Button type="submit" size="sm" :disabled="!keyToAdd[pool.name]" data-action="addPoolKey">{{ t('app.pools.add') }}</Button>
+              <Button type="submit" size="sm" :disabled="!keyToAdd[pool.id]" data-action="addPoolKey">{{ t('app.pools.add') }}</Button>
             </form>
           </section>
         </div>
@@ -197,7 +224,7 @@ async function save(): Promise<void> {
       </template>
     </Dialog>
 
-    <Dialog :model-value="withdrawing !== undefined" :title="t('app.pools.withdrawTitle', { name: withdrawing?.key.name ?? '' })" :description="t('app.pools.withdrawText')" variant="danger" size="sm"
+    <Dialog :model-value="withdrawing !== undefined" :title="t('app.pools.withdrawTitle', { name: withdrawing?.key.name ?? '', prefix: withdrawing?.key.prefix ?? '' })" :description="t('app.pools.withdrawText')" variant="danger" size="sm"
       @update:model-value="(open: boolean) => { if (!open) withdrawing = undefined }">
       <template #actions>
         <Button @click="withdrawing = undefined">{{ t('ui.cancel') }}</Button>

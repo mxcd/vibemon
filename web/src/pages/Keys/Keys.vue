@@ -31,6 +31,7 @@ const settings = admin ? useLive(live.namedPoolSettings) : undefined
 const pools = computed<ApiKeyPools | undefined>(() => settings && {
   label: t('app.keys.pools'),
   hint: t('app.keys.poolsHint'),
+  gone: (names) => t('app.keys.poolsGone', { names: names.join(', ') }),
   options: (settings.data.value?.pools ?? []).map((pool) => ({ value: pool.name, label: `${pool.title} (${pool.name})` })),
   scopes: ['inference', 'lease'],
 })
@@ -57,6 +58,10 @@ export ANTHROPIC_API_KEY="$VIBEMON_SERVER_KEY"
 claude</code></pre>
       <pre><code>codex -c model_provider=vibemon \
   -c 'model_providers.vibemon={name="vibemon",base_url="{{ origin }}/backend-api/codex",env_key="VIBEMON_SERVER_KEY",wire_api="responses"}'</code></pre>
+      <p>{{ t('app.clientSetupPools') }}</p>
+      <pre><code>export ANTHROPIC_CUSTOM_HEADERS="X-Vibemon-Pool: &lt;pool&gt;"   # Claude Code</code></pre>
+      <pre><code>codex -c model_provider=vibemon \
+  -c 'model_providers.vibemon={name="vibemon",base_url="{{ origin }}/backend-api/codex",env_key="VIBEMON_SERVER_KEY",wire_api="responses",http_headers={"X-Vibemon-Pool"="&lt;pool&gt;"}}'</code></pre>
     </Card>
   </Page>
 </template>
