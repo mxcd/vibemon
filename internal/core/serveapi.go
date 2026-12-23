@@ -255,8 +255,22 @@ func (s *Serve) TakeLeaseBatch() (model.LeaseBatch, error) {
 		}
 		return batch, nil
 	}
+	batch := s.server.takePendingLocked()
+	s.server.mu.Unlock()
+	if len(batch.Usage) == 0 {
+		return model.LeaseBatch{}, nil
+	}
+	if err := s.server.saveRuns(); err != nil {
+		return model.LeaseBatch{}, fmt.Errorf("the batch of lease usage is not in %s yet: %w", runsPath(), err)
+	}
+	return batch, nil
+}
+
+// takePendingLocked moves the lease runs' pending usage into a new batch for the next save; a batch
+// without usage is none.
+func (s *server) takePendingLocked() model.LeaseBatch {
 	var batch model.LeaseBatch
-	for id, r := range s.server.runs {
+	for id, r := range s.runs {
 		if !r.Lease || len(r.Pending) == 0 && r.PendingUnmetered == 0 {
 			continue
 		}
@@ -264,19 +278,14 @@ func (s *Serve) TakeLeaseBatch() (model.LeaseBatch, error) {
 		r.Pending, r.PendingUnmetered = nil, 0
 	}
 	if len(batch.Usage) == 0 {
-		s.server.mu.Unlock()
-		return model.LeaseBatch{}, nil
+		return batch
 	}
 	id := make([]byte, 16)
 	rand.Read(id)
 	batch.ID = hex.EncodeToString(id)
-	s.server.leaseBatches = append(s.server.leaseBatches, batch)
-	s.server.dirty = true
-	s.server.mu.Unlock()
-	if err := s.server.saveRuns(); err != nil {
-		return model.LeaseBatch{}, fmt.Errorf("the batch of lease usage is not in %s yet: %w", runsPath(), err)
-	}
-	return batch, nil
+	s.leaseBatches = append(s.leaseBatches, batch)
+	s.dirty = true
+	return batch
 }
 
 // AckLeaseBatch forgets a batch the database committed.

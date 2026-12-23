@@ -51,9 +51,7 @@ type Store interface {
 	// SaveRuns stores, in one step, the changed runs, removes the gone ones, replaces the meter's
 	// document and removes the requests with the ended ids.
 	SaveRuns(changed map[string][]byte, gone []string, meter []byte, ended []string) error
-	// Dispatch writes a request down before it is sent to a provider, with its run: run is stored as
-	// it is when the store has none by the id; of a stored one only "account" changes, to the
-	// request's AccountKey. Unless it answers
+	// Dispatch writes a request down before it is sent to a provider, with its run. Unless it answers
 	// nil the request must not be sent; ErrNotActive says this process may not send at all. For a
 	// request that moves to another account it is called again with the same id.
 	Dispatch(request Request, run []byte) error

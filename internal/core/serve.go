@@ -210,6 +210,8 @@ type server struct {
 	// saveMu: the runs are written under it: a save holds it from its snapshot to the end of SaveRuns,
 	// a dispatch shares it, so no save puts an older account back over one written down meanwhile.
 	saveMu sync.RWMutex
+	// saveFailed: the last save answered an error and may have been taken (saveMu).
+	saveFailed bool
 	// runStore holds the run table and the meter's document; savedRuns is each run as it took it last.
 	runStore  state.Store
 	savedRuns map[string][]byte

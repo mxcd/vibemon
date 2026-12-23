@@ -34,6 +34,7 @@ type memStore struct {
 	failRead  string            // the document whose next Read fails
 	failSave  bool              // SaveRuns fails
 	lostReply bool              // Dispatch writes and fails
+	lostSave  bool              // SaveRuns writes and fails
 	noReads   error             // what Read and Login answer, when set
 	noRemove  error             // what RemoveLogin answers, when set
 	noWrites  error             // what Write, FileLogin and RemoveLogin answer, when set
@@ -137,24 +138,15 @@ func (m *memStore) SaveRuns(changed map[string][]byte, gone []string, meter []by
 	}
 	m.meter = meter
 	m.earlier = slices.DeleteFunc(m.earlier, func(r state.Request) bool { return slices.Contains(ended, r.ID) })
+	if m.lostSave {
+		return errors.New("no answer")
+	}
 	return nil
 }
 
 func (m *memStore) Dispatch(request state.Request, run []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if stored := m.runs[request.RunID]; stored != nil { // of a stored run only the account changes
-		body := map[string]any{}
-		if err := json.Unmarshal(stored, &body); err != nil {
-			return err
-		}
-		body["account"] = request.AccountKey
-		changed, err := json.Marshal(body)
-		if err != nil {
-			return err
-		}
-		run = changed
-	}
 	m.runs[request.RunID] = slices.Clone(run)
 	m.earlier = append(slices.DeleteFunc(m.earlier, func(r state.Request) bool { return r.ID == request.ID }), request)
 	if m.lostReply {
@@ -664,7 +656,8 @@ func TestARequestBeforeTheSaveLeavesTheStoredTotals(t *testing.T) {
 	c.counted(c.next(), 3, 3)
 }
 
-// The batch is taken out of the run, and the process loses its turn before the save that holds it.
+// A request is dispatched after a lease batch took the run's pending usage and before the save that
+// holds the batch, and the process ends there: the usage is still pending.
 func TestARequestBeforeALeaseBatchIsSavedLeavesItInTheRun(t *testing.T) {
 	c := newCountedRuns(t)
 	first := c.next()
@@ -672,58 +665,57 @@ func TestARequestBeforeALeaseBatchIsSavedLeavesItInTheRun(t *testing.T) {
 	if err := first.saveRuns(); err != nil {
 		t.Fatal(err)
 	}
-	c.m.failSave = true
-	if _, err := (&Serve{server: first}).TakeLeaseBatch(); err == nil {
-		t.Fatal("the batch was saved")
+	first.mu.Lock()
+	batch := first.takePendingLocked()
+	first.mu.Unlock()
+	if len(batch.Usage) != 1 {
+		t.Fatalf("taken: %+v", batch)
 	}
 	open := c.start(first, "open")
 	first.relinquish()
 	c.count(first, open)
-	c.m.failSave = false
 	c.counted(c.next(), 2, 2)
 }
 
-// A run the store has not got is stored as the dispatch sends it: without what is counted.
-func TestADispatchCarriesNoTotals(t *testing.T) {
+// The store takes a save and does not answer. The next request does it again before it writes its
+// run, so the totals of before that save are not written back.
+func TestASaveWithoutAnAnswerIsDoneAgainBeforeADispatch(t *testing.T) {
 	c := newCountedRuns(t)
-	s := c.next()
-	lines := []usageTotal{{Model: "m", Billing: "billed", Tokens: map[string]int64{"input": 10}}}
-	s.runs["w"] = &run{Lease: true, Usage: lines, Unmetered: 1, Pending: lines, PendingUnmetered: 1}
-	c.start(s, "q")
-	var stored run
-	if err := json.Unmarshal(c.m.runs["w"], &stored); err != nil {
-		t.Fatal(err)
+	first := c.next()
+	c.count(first, c.start(first, "saved"))
+	c.m.lostSave = true
+	if err := first.saveRuns(); err == nil {
+		t.Fatal("saved")
 	}
-	if !stored.Lease || stored.Account != "key:k" || stored.Usage != nil || stored.Unmetered != 0 || stored.Pending != nil || stored.PendingUnmetered != 0 {
-		t.Errorf("stored: %s", c.m.runs["w"])
+	first.runs["w"].inflight++
+	if err := first.dispatch(runToken{Worker: "w", ID: "while"}, c.account); !errors.As(err, new(*unsentError)) {
+		t.Errorf("dispatched while the save fails: %v", err)
+	}
+	c.m.lostSave = false
+	c.start(first, "open") // and the process ends here
+	if r := c.next().runs["w"]; len(r.Usage) != 1 || r.Usage[0].Tokens["input"] != 10 {
+		t.Errorf("the usage of the saved request: %+v", r.Usage)
 	}
 }
 
-// A dispatch the store took and did not answer leaves no row behind: the next save strikes it, and a
-// process that stands down before that says that it used nothing.
-func TestAFailedDispatchIsStruck(t *testing.T) {
-	for _, standsDown := range []bool{false, true} {
-		c := newCountedRuns(t)
-		s := c.next()
-		c.m.lostReply = true
-		s.runs["w"] = &run{Lease: true, inflight: 1}
-		tok := &runToken{Worker: "w", ID: "q"}
-		if err := s.dispatch(*tok, c.account); err == nil {
-			t.Fatal("dispatched")
-		}
-		s.leave(tok)
-		if standsDown {
-			s.relinquish()
-			if got := string(c.m.finished["q"]); got != "{}" {
-				t.Errorf("written into the row: %q", got)
-			}
-			continue
-		}
-		if err := s.saveRuns(); err != nil {
-			t.Fatal(err)
-		}
-		if len(c.m.earlier) != 0 {
-			t.Errorf("rows left: %+v", c.m.earlier)
-		}
+// A request that moved and whose second dispatch fails leaves no run behind: the save before it had
+// struck the run, and the store may have written it again.
+func TestAFailedSecondDispatchCountsAsDispatched(t *testing.T) {
+	c := newCountedRuns(t)
+	s := c.next()
+	tok := c.start(s, "q")
+	delete(s.runs, "w") // gone before the first save
+	if err := s.saveRuns(); err != nil {
+		t.Fatal(err)
+	}
+	c.m.lostReply = true
+	if err := s.dispatch(*tok, c.account); err == nil {
+		t.Fatal("dispatched")
+	}
+	if err := s.saveRuns(); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.m.runs) != 0 {
+		t.Errorf("rows left: %v", slices.Sorted(maps.Keys(c.m.runs)))
 	}
 }

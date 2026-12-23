@@ -16,10 +16,10 @@ func TestRunsAndRequests(t *testing.T) {
 	a := w.active("a")
 	a.StopSettling()
 	request := state.Request{ID: "q1", RunID: "run", UserID: "u", AccountKey: "one"}
-	if err := a.Dispatch(request, []byte(`{"account":"one","usage":[1]}`)); err != nil {
+	if err := a.Dispatch(request, []byte(`{"account":"one"}`)); err != nil {
 		t.Fatal(err)
 	}
-	// moved to another account before the second send: of the stored run that alone changes
+	// moved to another account before the second send
 	request.AccountKey = "two"
 	if err := a.Dispatch(request, []byte(`{"account":"two"}`)); err != nil {
 		t.Fatal(err)
@@ -34,7 +34,7 @@ func TestRunsAndRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	runs, meter, earlier, err := a.Runs()
-	if err != nil || len(runs) != 1 || string(runs["run"]) != `{"usage": [1], "account": "two"}` || string(meter) != `{"spend":1}` || len(earlier) != 0 {
+	if err != nil || len(runs) != 1 || string(runs["run"]) != `{"account":"two"}` || string(meter) != `{"spend":1}` || len(earlier) != 0 {
 		t.Fatalf("Runs = %s, %s, %+v, %v", runs, meter, earlier, err)
 	}
 

@@ -297,7 +297,16 @@ func (s *server) storedRuns() (runsFile, map[string][]byte, []state.Request, err
 // dispatch writes the request down before it goes to a, with its run; an unsentError says that it
 // must not go out.
 func (s *server) dispatch(tok runToken, a *Account) error {
+	// A save that failed may have been taken all the same: savedRuns is then older than the store,
+	// whose rows are struck already, and its totals would be written back. So it is done again first.
 	s.saveMu.RLock()
+	for s.saveFailed {
+		s.saveMu.RUnlock()
+		if err := s.saveRuns(); err != nil {
+			return &unsentError{err}
+		}
+		s.saveMu.RLock()
+	}
 	defer s.saveMu.RUnlock()
 	s.mu.Lock()
 	var held run
@@ -306,11 +315,19 @@ func (s *server) dispatch(tok runToken, a *Account) error {
 	}
 	s.mu.Unlock()
 	held.Account = a.UUID
-	// The store takes this for a run it has not got. What is counted stays out: it goes in with the save
-	// that strikes its requests, in one step. Otherwise a process that loses its turn before that save
-	// leaves it in the run and in the requests' rows, and the next one counts it twice.
-	held.Usage, held.Unmetered, held.Pending, held.PendingUnmetered = nil, 0, nil, 0
-	body, err := json.Marshal(held)
+	// What is counted goes into the store with the save that strikes its requests, in one step: here the
+	// run keeps the totals the store took last. Otherwise a process that loses its turn before that save
+	// leaves them in the run and in the requests' rows, and the next one counts them twice.
+	var taken run
+	var err error
+	if body := s.savedRuns[tok.Worker]; body != nil {
+		err = json.Unmarshal(body, &taken)
+	}
+	held.Usage, held.Unmetered, held.Pending, held.PendingUnmetered = taken.Usage, taken.Unmetered, taken.Pending, taken.PendingUnmetered
+	var body []byte
+	if err == nil {
+		body, err = json.Marshal(held)
+	}
 	if err == nil {
 		err = s.runStore.Dispatch(state.Request{ID: tok.ID, RunID: tok.Worker, UserID: held.UserID, AccountKey: a.UUID}, body)
 	}
@@ -327,12 +344,13 @@ func (s *server) dispatch(tok runToken, a *Account) error {
 
 // struckUnsent ends a request whose dispatch failed: the store may have taken it all the same, so
 // its row is struck with the next save, as of a request that used nothing. One that was written down
-// before, for another account, ends with its request.
+// before, for another account, ends with its request. The run counts as dispatched either way.
 func (s *server) struckUnsent(tok runToken) {
 	s.mu.Lock()
 	var late map[string]requestResult
+	s.dispatched[tok.Worker], s.dirty = true, true
 	if !s.sent[tok.ID] {
-		s.sent[tok.ID], s.dispatched[tok.Worker] = true, true
+		s.sent[tok.ID] = true
 		late = s.endLocked(tok.ID, requestResult{})
 	}
 	s.mu.Unlock()
@@ -391,6 +409,8 @@ func (s *server) saveRuns() error {
 	s.dirty = false
 	s.mu.Unlock()
 	err := s.storeRuns(f, ended)
+	_, files := s.runStore.(*fileStore) // a file is written whole or not at all, and dispatch writes none
+	s.saveFailed = err != nil && !files
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {
