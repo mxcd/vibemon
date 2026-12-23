@@ -51,7 +51,10 @@ func (s *Serve) Listen(pass http.Handler) <-chan error {
 // again. While this process does not admit, unavailable answers them.
 func (s *Serve) Local(unavailable http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.server.admitting.Load() {
+		r, written := s.server.arrive(r)
+		defer written()
+		if !s.server.takesPassed.Load() {
+			written()
 			unavailable.ServeHTTP(w, r)
 			return
 		}
@@ -111,12 +114,42 @@ func (s *Serve) BodyDeadline(w http.ResponseWriter, r *http.Request) {
 func (s *Serve) Load() error { return s.server.loadState() }
 
 // Admit makes this process answer the requests itself.
-func (s *Serve) Admit() { s.server.admitting.Store(true) }
+func (s *Serve) Admit() {
+	s.server.takesPassed.Store(true)
+	s.server.admitting.Store(true)
+}
+
+// The bounds of HoldBack: the least for what is under way on a connection proven before, the most for
+// a body that arrives slowly.
+const (
+	holdAtLeast = 100 * time.Millisecond
+	holdAtMost  = 2 * time.Second
+)
+
+// HoldBack passes every new request of the public listener on again and returns once those admitted
+// here are written down (their first Dispatch) or ended. It waits no longer for a process whose time
+// as the active one is over: nothing is written down by it any more.
+func (s *Serve) HoldBack() {
+	s.server.admitting.Store(false)
+	began := time.Now()
+	for time.Since(began) < holdAtMost && s.server.runStore.Active() {
+		if s.server.arriving.Load() == 0 && time.Since(began) >= holdAtLeast {
+			return
+		}
+		<-time.After(10 * time.Millisecond)
+	}
+}
+
+// DrainWithin is how long Drain gives what is under way (drainSeconds).
+func (s *Serve) DrainWithin() time.Duration {
+	return time.Duration(s.server.cfg.DrainSeconds) * time.Second
+}
 
 // Retire admits nothing more: requests are passed on again, the poll ends after its current account.
 // It waits for nobody who scrapes: the next scrape drops what /metrics says of the accounts.
 func (s *Serve) Retire() {
 	s.server.admitting.Store(false)
+	s.server.takesPassed.Store(false)
 	s.server.mon.stop()
 }
 
