@@ -296,7 +296,7 @@ func (s *PoolService) AddAccount(ctx context.Context, input AddAccountInput) (*m
 	err = s.unitOfWork.Exclusive(ctx, func(claimContext context.Context) error {
 		admit := func(key string, exists bool) error {
 			if !exists {
-				return claimFresh(claimContext, s.accounts, key, who.UserID, s.now())
+				return claimFresh(claimContext, s.unitOfWork, s.accounts, key, who.UserID, s.now())
 			}
 			if err := writableBy(claimContext, s.accounts, s.users, who, key); err != nil {
 				return err
@@ -422,6 +422,9 @@ func (s *PoolService) SetOrder(ctx context.Context, kind string, keys []string) 
 		return model.ErrForbidden
 	}
 	if err := s.pool.SetOrder(kind, keys); err != nil {
+		if errors.Is(err, model.ErrBusy) {
+			return err
+		}
 		return model.Invalid(err.Error())
 	}
 	names := make([]string, 0, len(keys))

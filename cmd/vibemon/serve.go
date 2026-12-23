@@ -122,6 +122,8 @@ func runServe(args []string) error {
 		defer store.Close()
 		// The database's clock: what has expired for one replica has expired for the next.
 		options.Shared, options.Now, applicationOptions.Clock = store, store.Now, store.Now
+		// Its writes of the engine's state are fenced by the store, those of the API by the database.
+		applicationOptions.Epoch = store.Epoch
 	}
 	engine, err := core.OpenServe(options)
 	if err != nil {
@@ -207,6 +209,8 @@ type applicationOptions struct {
 	Events io.Writer
 	// Clock is the services' time; nil is this computer's.
 	Clock service.Clock
+	// Epoch fences the database's writes in shared mode (database.Fence); nil without it.
+	Epoch func() int64
 }
 
 // application is the dashboard and its API: what serve mounts and the tests drive.
@@ -251,6 +255,7 @@ func newApplication(ctx context.Context, options *applicationOptions) (*applicat
 	if err != nil {
 		return nil, err
 	}
+	db.Fence(options.Epoch)
 	app, err := wireApplication(ctx, options, db, emitter, metrics)
 	if err != nil {
 		return nil, errors.Join(err, db.Close())

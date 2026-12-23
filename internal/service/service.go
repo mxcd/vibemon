@@ -75,14 +75,18 @@ var notYours = model.Invalid("an account of that email or name exists and is not
 // claimFresh makes the user the owner of a key the vault does not hold. Every row of that key, an
 // owner or a share, outlived its account (the vault forgot it outside the dashboard) and is dropped
 // first, so none of them reaches the next account under that key (review rounds 2 and 3, D and 2).
-// The caller holds vault.lock and runs it before the vault is written.
-func claimFresh(ctx context.Context, accounts *repository.AccountRepository, key, userID string, at time.Time) error {
-	if err := accounts.Forget(ctx, key); err != nil {
+// The caller holds vault.lock and runs it before the vault is written. Both happen in one transaction,
+// committed when it returns (on SQLite it joins the mutation's), so that the database's fence covers
+// them: a process that is not active any more takes nobody's account.
+func claimFresh(ctx context.Context, unitOfWork UnitOfWork, accounts *repository.AccountRepository, key, userID string, at time.Time) error {
+	return unitOfWork.InTransaction(ctx, func(ctx context.Context) error {
+		if err := accounts.Forget(ctx, key); err != nil {
+			return err
+		}
+		claimed, err := accounts.Claim(ctx, key, userID, at)
+		if err == nil && !claimed {
+			err = errors.New("the account's owner could not be recorded")
+		}
 		return err
-	}
-	claimed, err := accounts.Claim(ctx, key, userID, at)
-	if err == nil && !claimed {
-		err = errors.New("the account's owner could not be recorded")
-	}
-	return err
+	})
 }
