@@ -19,6 +19,8 @@ const (
 	// stepDownAfter: an active process whose last renewal that succeeded began longer ago steps down
 	// without asking, before another can take over.
 	stepDownAfter = 7 * time.Second
+	// slowRenewal: the database's time of a renewal longer under way than this is not taken over.
+	slowRenewal = time.Second
 )
 
 // leading is what a process knows of its own time as the active one.
@@ -30,6 +32,7 @@ type leading struct {
 	renewed time.Time        // when the last renewal that succeeded began
 	// The database's time and the local instant it was measured at.
 	databaseTime, measuredAt time.Time
+	latest                   time.Time // the latest database's time given out
 }
 
 // now is this computer's time.
@@ -94,10 +97,14 @@ func (s *Store) BecomeActive(ctx context.Context, address, secret string) (bool,
 	return true, nil
 }
 
-// measured records a renewal that began at began and the database's time it answered.
+// measured records a renewal that began at began and the database's time it answered. The first one
+// sets the clock however long it took, for want of any other.
 func (l *leading) measured(began, databaseTime time.Time) {
 	l.renewed = began
-	l.databaseTime, l.measuredAt = databaseTime, began.Add(l.clock().Sub(began)/2)
+	took := l.clock().Sub(began)
+	if l.databaseTime.IsZero() || took <= slowRenewal {
+		l.databaseTime, l.measuredAt = databaseTime, began.Add(took/2)
+	}
 }
 
 // Renew extends the time of the active one; state.ErrNotActive when it is over. Another error leaves
@@ -191,8 +198,8 @@ func (s *Store) HandOver(ctx context.Context) error {
 }
 
 // Now is the database's time as measured at the last renewal, carried on by this computer's clock,
-// so that what has expired for one replica has expired for the next. Before the first measurement it
-// is this computer's time.
+// so that what has expired for one replica has expired for the next. It never goes back. Before the
+// first measurement it is this computer's time.
 func (s *Store) Now() time.Time {
 	l := &s.leading
 	l.mutex.Lock()
@@ -200,5 +207,8 @@ func (s *Store) Now() time.Time {
 	if l.databaseTime.IsZero() {
 		return l.clock()
 	}
-	return l.databaseTime.Add(l.clock().Sub(l.measuredAt)).UTC()
+	if now := l.databaseTime.Add(l.clock().Sub(l.measuredAt)).UTC(); now.After(l.latest) {
+		l.latest = now
+	}
+	return l.latest
 }
