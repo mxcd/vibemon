@@ -328,13 +328,13 @@ eventually 600 "settled after the node came back" settled
 
 # Several in a row: one request that goes astray at a rollout is rare.
 from=$(now)
-for _ in 1 2 3 4 5; do
+for _ in 1 2 3 4 5 6 7 8 9 10; do
   k -n vibemon rollout restart deployment/vibemon
   k -n vibemon rollout status deployment/vibemon --timeout=10m
   eventually 300 "settled after the rollout" settled
 done
 sleep 5
-report "five rollouts under load" "$from"
+report "ten rollouts under load" "$from"
 
 read -r pod ip node <<<"$(active)"
 before=$(replicas | cut -d' ' -f1 | sort)
