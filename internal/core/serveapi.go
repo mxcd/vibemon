@@ -162,7 +162,7 @@ func (s *Serve) Runs() []model.PoolRun {
 	defer s.server.mu.Unlock()
 	runs := make([]model.PoolRun, 0, len(s.server.runs))
 	for id, r := range s.server.runs {
-		run := model.PoolRun{ID: id, Account: r.Account, UserID: r.UserID, APIKeyID: r.APIKeyID,
+		run := model.PoolRun{ID: id, Account: r.Account, UserID: r.UserID, APIKeyID: r.APIKeyID, Pool: r.Pool,
 			FirstAt: r.FirstAt, LastAt: r.LastAt, InFlight: r.inflight, Live: s.server.liveLocked(r, now)}
 		for _, u := range r.Usage {
 			c := u.clone()
@@ -172,6 +172,21 @@ func (s *Serve) Runs() []model.PoolRun {
 	}
 	slices.SortFunc(runs, func(a, b model.PoolRun) int { return b.LastAt.Compare(a.LastAt) })
 	return runs
+}
+
+// Filings is every account the vault holds now under its filing id, which is what a named pool
+// holds, and whether it can take a run.
+func (s *Serve) Filings() ([]model.PoolFiling, error) {
+	v, err := loadVault()
+	if err != nil {
+		return nil, err
+	}
+	rows := s.server.readinessNow()
+	filings := make([]model.PoolFiling, 0, len(v))
+	for _, a := range v.sorted() {
+		filings = append(filings, model.PoolFiling{ID: a.ID, Key: a.UUID, Kind: a.kind(), Name: a.Email, Ready: rows[a.UUID].ready})
+	}
+	return filings, nil
 }
 
 // TakeLeaseBatch answers the lease usage to move into the database as one batch: the oldest batch

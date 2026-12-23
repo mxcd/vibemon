@@ -137,8 +137,36 @@ func (s *server) collectGauges() {
 		s.metrics.set("vibemon_proxy_inflight", float64(s.inflightOf[h].Load()), "harness", h)
 	}
 	accounts := []string{"vibemon_runs", "vibemon_account_usable", "vibemon_account_needs_login", "vibemon_account_window_percent"}
-	// The rows come from the ranking that judges every model's window (its reasons, its usage); an
-	// account is usable when a request of some model can have it, as pick judges by the request's
+	rows := s.readinessNow()
+	s.mu.Lock()
+	live := s.liveCountsLocked("", now)
+	s.mu.Unlock()
+
+	s.metrics.reset(accounts...) // a vault that cannot be read leaves them empty, not stale
+	for _, r := range rows {
+		a := r.c.Account
+		l := []string{"harness", a.kind(), "account", a.Email}
+		s.metrics.set("vibemon_runs", float64(live[a.UUID]), l...)
+		s.metrics.set("vibemon_account_usable", b2f(r.ready), l...)
+		s.metrics.set("vibemon_account_needs_login", b2f(needsLogin(a, r.c.Reason)), l...)
+		if u := r.c.Usage; u != nil {
+			s.metrics.set("vibemon_account_window_percent", u.Session.Percent, append(l, "window", "session")...)
+			s.metrics.set("vibemon_account_window_percent", u.Weekly.Percent, append(l, "window", "weekly")...)
+		}
+	}
+}
+
+// readiness is an account as the ranking sees it now, and whether it can take a new run.
+type readiness struct {
+	c     candidate
+	ready bool
+}
+
+// readinessNow is every ranked account by vault key: what the metric vibemon_account_usable and a named
+// pool's count of ready accounts are both read from.
+func (s *server) readinessNow() map[string]readiness {
+	// The candidates come from the ranking that judges every model's window (its reasons, its usage);
+	// an account is ready when a request of some model can have it, as pick judges by the request's
 	// model (package 5): one full per-model window does not make it unusable.
 	views := map[string]rankView{}
 	var byFamily []rankView
@@ -152,39 +180,23 @@ func (s *server) collectGauges() {
 			byFamily = append(byFamily, view)
 		}
 	}
+	now := s.now()
 	s.mu.Lock()
-	live := s.liveCountsLocked("", now)
-	type row struct {
-		c      candidate
-		usable bool
-	}
+	defer s.mu.Unlock()
 	runnable := map[string]bool{}
 	for _, view := range append(byFamily, views[kindClaude], views[kindCodex]) {
 		for _, c := range view.runnable {
 			runnable[c.Account.UUID] = true
 		}
 	}
-	var rows []row
+	rows := map[string]readiness{}
 	for _, view := range views {
 		for _, c := range append(view.runnable, view.skipped...) {
 			a := c.Account
-			rows = append(rows, row{c, runnable[a.UUID] && !now.Before(s.benchedHere[a.UUID]) && !s.overBudgetLocked(a, now)})
+			rows[a.UUID] = readiness{c, runnable[a.UUID] && !now.Before(s.benchedHere[a.UUID]) && !s.overBudgetLocked(a, now)}
 		}
 	}
-	s.mu.Unlock()
-
-	s.metrics.reset(accounts...) // a vault that cannot be read leaves them empty, not stale
-	for _, r := range rows {
-		a := r.c.Account
-		l := []string{"harness", a.kind(), "account", a.Email}
-		s.metrics.set("vibemon_runs", float64(live[a.UUID]), l...)
-		s.metrics.set("vibemon_account_usable", b2f(r.usable), l...)
-		s.metrics.set("vibemon_account_needs_login", b2f(needsLogin(a, r.c.Reason)), l...)
-		if u := r.c.Usage; u != nil {
-			s.metrics.set("vibemon_account_window_percent", u.Session.Percent, append(l, "window", "session")...)
-			s.metrics.set("vibemon_account_window_percent", u.Weekly.Percent, append(l, "window", "weekly")...)
-		}
-	}
+	return rows
 }
 
 // needsLogin: the account's credential must be renewed or replaced. A dead login (needsReauth, or

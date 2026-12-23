@@ -177,7 +177,7 @@ func TestLeaseExtendAndRevoke(t *testing.T) {
 		if !admission.LooksLikeLease(live.Token) || admission.LooksLikeLease("vmk_"+live.Token[4:]) || admission.LooksLikeKey(live.Token) {
 			t.Fatal("the forms of a key and a lease token")
 		}
-		if _, _, _, err := admission.ResolveLease(ctx, lapsed.Token); !errors.Is(err, core.ErrLeaseLapsed) {
+		if _, err := admission.ResolveLease(ctx, lapsed.Token); !errors.Is(err, core.ErrLeaseLapsed) {
 			t.Fatalf("a lapsed token on the proxy: %v", err)
 		}
 		var extended struct {
@@ -190,9 +190,9 @@ func TestLeaseExtendAndRevoke(t *testing.T) {
 				t.Fatalf("extended %+v", extended)
 			}
 		}
-		userID, tokenID, until, err := admission.ResolveLease(ctx, lapsed.Token)
-		if err != nil || userID != bob.me() || tokenID != lapsed.ID || !until.Equal(extended.LeaseUntil) {
-			t.Fatalf("a revived token on the proxy: %q %q %v %v", userID, tokenID, until, err)
+		grant, err := admission.ResolveLease(ctx, lapsed.Token)
+		if err != nil || grant.UserID != bob.me() || grant.TokenID != lapsed.ID || !grant.Until.Equal(extended.LeaseUntil) || grant.Pool != nil {
+			t.Fatalf("a revived token on the proxy: %+v %v", grant, err)
 		}
 		if got, _ := key.do(http.MethodPost, "/api/v1/tokens/"+live.ID+"/extend", nil); got != http.StatusBadRequest {
 			t.Errorf("an extension without a body (livewire wants one, {} at least): %d", got)
@@ -221,16 +221,16 @@ func TestLeaseExtendAndRevoke(t *testing.T) {
 		if got, _ := key.do(http.MethodPost, "/api/v1/tokens/"+live.ID+"/extend", map[string]any{}); got != http.StatusConflict {
 			t.Fatalf("extending a revoked token: %d", got)
 		}
-		if _, _, _, err := admission.ResolveLease(ctx, live.Token); !errors.Is(err, core.ErrKeyRefused) {
+		if _, err := admission.ResolveLease(ctx, live.Token); !errors.Is(err, core.ErrKeyRefused) {
 			t.Fatalf("a revoked token on the proxy: %v", err)
 		}
 		// A lapsed token's revocation is a 204 too, and the proxy refuses it as revoked from then on.
 		app.lapse(t, lapsed.ID, time.Minute)
 		key.must(http.MethodDelete, "/api/v1/tokens/"+lapsed.ID, nil, http.StatusNoContent, nil)
-		if _, _, _, err := admission.ResolveLease(ctx, lapsed.Token); !errors.Is(err, core.ErrKeyRefused) {
+		if _, err := admission.ResolveLease(ctx, lapsed.Token); !errors.Is(err, core.ErrKeyRefused) {
 			t.Fatalf("a revoked lapsed token on the proxy: %v", err)
 		}
-		if _, _, _, err := admission.ResolveLease(ctx, live.Token[:40]+strings.Repeat("A", 39)); !errors.Is(err, core.ErrKeyRefused) {
+		if _, err := admission.ResolveLease(ctx, live.Token[:40]+strings.Repeat("A", 39)); !errors.Is(err, core.ErrKeyRefused) {
 			t.Fatalf("a wrong secret: %v", err)
 		}
 	})
@@ -262,13 +262,13 @@ func TestLeaseTokenBelongsToTheUser(t *testing.T) {
 		if got, _ := first.do(http.MethodGet, "/api/v1/usage?label=run-2", nil); got != http.StatusUnauthorized {
 			t.Fatalf("the revoked key: %d", got)
 		}
-		if _, id, _, err := admission.ResolveLease(ctx, two.Token); err != nil || id != two.ID {
+		if grant, err := admission.ResolveLease(ctx, two.Token); err != nil || grant.TokenID != two.ID {
 			t.Fatalf("a token of a revoked key: %v", err)
 		}
 		second.must(http.MethodPost, "/api/v1/tokens/"+two.ID+"/extend", map[string]any{}, http.StatusOK, nil)
 
 		ada.must(http.MethodPut, "/api/v1/users/"+bob.me()+"/active", map[string]any{"active": false}, http.StatusOK, nil)
-		if _, _, _, err := admission.ResolveLease(ctx, two.Token); !errors.Is(err, core.ErrKeyRefused) {
+		if _, err := admission.ResolveLease(ctx, two.Token); !errors.Is(err, core.ErrKeyRefused) {
 			t.Fatalf("a deactivated user's token: %v", err)
 		}
 	})

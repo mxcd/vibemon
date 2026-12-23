@@ -34,6 +34,7 @@ type run struct {
 	UserID    string       `json:"userId,omitempty"` // the key's or the token's user, whose accounts it runs on
 	APIKeyID  string       `json:"apiKeyId,omitempty"`
 	Lease     bool         `json:"lease,omitempty"` // a lease token's run: its id is the token's
+	Pool      string       `json:"pool,omitempty"`  // the name of the pool it runs in
 	Usage     []usageTotal `json:"usage,omitempty"`
 	Unmetered int64        `json:"unmetered,omitempty"` // answers whose usage is not complete (recordUsage)
 	// A lease run's usage not yet taken into a batch for the database (TakeLeaseBatch): increments,
@@ -109,7 +110,7 @@ func (s *server) pick(worker, kind, family string, refused map[string]bool) (*Ac
 }
 
 // pickFor is pick among the accounts placeable allows; nil allows every one.
-func (s *server) pickFor(worker, kind, family string, refused map[string]bool, placeable func(key string) bool) (*Account, error) {
+func (s *server) pickFor(worker, kind, family string, refused map[string]bool, placeable func(a *Account) bool) (*Account, error) {
 	view, err := s.ranking(kind, family)
 	if err != nil {
 		return nil, err
@@ -122,7 +123,10 @@ func (s *server) pickFor(worker, kind, family string, refused map[string]bool, p
 		return nil, errors.New("no run " + worker)
 	}
 	var sort *bool // a codex run on an account stays on its sort: login or key (8.2)
-	if cur := view.v[r.Account]; kind == kindCodex && cur != nil {
+	// The sort comes only from a codex account that may still be used: a pool that has the other sort
+	// alone left would otherwise answer nothing for good, as would a run whose last request was Claude's
+	// (both harnesses without a session id share the key's "default" run).
+	if cur := view.v[r.Account]; kind == kindCodex && cur != nil && cur.kind() == kindCodex && (placeable == nil || placeable(cur)) {
 		isKey := cur.APIKey != ""
 		sort = &isKey
 	}
@@ -130,7 +134,7 @@ func (s *server) pickFor(worker, kind, family string, refused map[string]bool, p
 	for _, c := range view.runnable {
 		a := c.Account
 		if refused[a.UUID] || now.Before(s.benchedHere[a.UUID]) || sort != nil && (a.APIKey != "") != *sort ||
-			s.overBudgetLocked(a, now) || placeable != nil && !placeable(a.UUID) {
+			s.overBudgetLocked(a, now) || placeable != nil && !placeable(a) {
 			continue
 		}
 		if a.UUID == r.Account {
@@ -167,9 +171,11 @@ func (s *server) pickFor(worker, kind, family string, refused map[string]bool, p
 		}
 		return choose(best)
 	}
-	until, _ := earliestReturn(view.skipped)
+	// The time a refusal names is of an account this request may use.
+	mayUse := func(a *Account) bool { return placeable == nil || a != nil && placeable(a) }
+	until, _ := earliestReturn(slices.DeleteFunc(slices.Clone(view.skipped), func(c candidate) bool { return !mayUse(c.Account) }))
 	for _, c := range view.runnable {
-		if s.overBudgetLocked(c.Account, now) {
+		if mayUse(c.Account) && s.overBudgetLocked(c.Account, now) {
 			y, m, _ := now.UTC().Date()
 			if next := time.Date(y, m+1, 1, 0, 0, 0, 0, time.UTC); until.IsZero() || next.Before(until) {
 				until = next
@@ -177,7 +183,7 @@ func (s *server) pickFor(worker, kind, family string, refused map[string]bool, p
 		}
 	}
 	for k, t := range s.benchedHere {
-		if refused[k] || !now.Before(t) {
+		if refused[k] || !now.Before(t) || !mayUse(view.v[k]) {
 			continue
 		}
 		if until.IsZero() || t.Before(until) {

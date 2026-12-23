@@ -58,11 +58,18 @@ type PoolRun struct {
 	Account  string
 	UserID   string
 	APIKeyID string
+	Pool     string // the name of the named pool it runs in, "" for none
 	FirstAt  time.Time
 	LastAt   time.Time
 	InFlight int
 	Live     bool
 	Usage    []RunUsage
+}
+
+// PoolFiling is one account the vault holds, under the id a named pool refers to (Account.ID).
+type PoolFiling struct {
+	ID, Key, Kind, Name string
+	Ready               bool // it can take a run now
 }
 
 // RunUsage is a run's tokens and cost of one model since its first request.

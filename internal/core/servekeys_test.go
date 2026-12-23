@@ -22,16 +22,16 @@ import (
 func keyAdmission(usableReads *atomic.Int32, bobAccounts map[string]bool) *KeyAdmission {
 	return withLeases(&KeyAdmission{
 		LooksLikeKey: func(text string) bool { return strings.HasPrefix(text, "vmk_") },
-		Resolve: func(_ context.Context, text string) (string, string, error) {
+		Resolve: func(_ context.Context, text string) (KeyGrant, error) {
 			switch text {
 			case "vmk_ada":
-				return "user-ada", "key-ada", nil
+				return KeyGrant{UserID: "user-ada", KeyID: "key-ada"}, nil
 			case "vmk_bob":
-				return "user-bob", "key-bob", nil
+				return KeyGrant{UserID: "user-bob", KeyID: "key-bob"}, nil
 			case "vmk_read":
-				return "", "", ErrKeyNotForInference
+				return KeyGrant{}, ErrKeyNotForInference
 			}
-			return "", "", ErrKeyRefused
+			return KeyGrant{}, ErrKeyRefused
 		},
 		Usable: func(_ context.Context, userID string) (map[string]bool, error) {
 			usableReads.Add(1)

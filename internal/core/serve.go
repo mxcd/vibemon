@@ -177,6 +177,11 @@ var refusals = map[string]struct {
 	"no-account":   {http.StatusServiceUnavailable, "overloaded_error", "no account can answer", 60},
 	"key":          {http.StatusUnauthorized, "authentication_error", "API key refused", 0},
 	"key-scope":    {http.StatusForbidden, "permission_error", "the API key may not send model requests (scope inference)", 0},
+	"key-unread":   {http.StatusServiceUnavailable, "overloaded_error", "the key or its pool could not be read", 1},
+	// An unknown pool and a forbidden one look the same.
+	"pool":         {http.StatusForbidden, "permission_error", "the pool is not open to this key or lease", 0},
+	"pool-unnamed": {http.StatusBadRequest, "invalid_request_error", "the key may use several pools, name one in " + poolHeader, 0},
+	"lease-pool":   {http.StatusUnauthorized, "authentication_error", "the lease's pool may not be used any more", 0},
 }
 
 type server struct {
@@ -512,10 +517,24 @@ func serveLock() (release func(), err error) {
 // every login, and setting it aside would lose them (its message names the way out). A torn runs.json
 // is set aside instead (resetRuns).
 func (s *server) loadState() error {
-	if _, err := loadVault(); err != nil {
+	if err := fileVault(); err != nil {
 		return err
 	}
 	return s.loadRuns()
+}
+
+// fileVault reads the vault and, when an entry from before filing ids lacks one, saves it with them.
+func fileVault() error {
+	unlock, err := vaultLock(true)
+	if err != nil {
+		return fmt.Errorf("vault.lock: %w", err)
+	}
+	defer unlock()
+	v, err := loadVault()
+	if err != nil || !v.giveFilingIDs() {
+		return err
+	}
+	return saveVault(v)
 }
 
 // cmdServe is gone from here: cmd/vibemon bootstraps vibemon serve (OpenServe, Serve.Run) with the

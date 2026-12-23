@@ -278,7 +278,7 @@ func (s *server) RoundTrip(req *http.Request) (*http.Response, error) {
 		family = modelFamily(requestModel(body)) // codex's body is zstd: nothing is read from it
 	}
 	refused := map[string]bool{}
-	placeable, err := s.placeableFor(req.Context(), tok.Worker)
+	placeable, err := s.placeableFor(req.Context(), tok)
 	if err != nil {
 		return nil, err
 	}
@@ -288,6 +288,8 @@ func (s *server) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	var resp *http.Response
 	note, stale, forced, resent := "", "", false, false
+	turnedDown := false   // resp refuses its account: a usage limit or a dead credential
+	var returns time.Time // when the first account comes back, once none is left
 	// moveOn benches a and picks the run's next account; false when there is none. A why of "" benches
 	// nothing (a refresh backing off): the account is refused for this request only, so a fresh login
 	// filed meanwhile, or the poll's refresh, is used by the next request at once.
@@ -301,6 +303,10 @@ func (s *server) RoundTrip(req *http.Request) (*http.Response, error) {
 		refused[a.UUID], stale, forced, resent = true, "", false, false
 		next, err := s.pickFor(tok.Worker, kind, family, refused, placeable)
 		if err != nil {
+			var none *noAccountError
+			if errors.As(err, &none) {
+				returns = none.until
+			}
 			note += "; " + err.Error()
 			return false
 		}
@@ -315,6 +321,28 @@ attempts:
 		}
 		c, err := s.credentials(kind, a, stale)
 		var backingOff *refreshWaitError
+		if tok.Pool != nil {
+			// The credential was read by the account's name, up to 5 s after the pick. A pool holds a
+			// filing, so the vault is read after the credential (a codex login writes its home first): an
+			// account removed and filed again meanwhile is another one.
+			filed, ferr := stillFiled(a)
+			if ferr != nil {
+				if resp != nil {
+					break
+				}
+				return nil, ferr
+			}
+			if !filed {
+				s.dropRankings()
+				if !moveOn(time.Time{}, "filed anew", "") {
+					if resp == nil {
+						return nil, &noAccountError{until: returns}
+					}
+					break
+				}
+				continue
+			}
+		}
 		switch {
 		case err == nil:
 		case errors.Is(err, errNeedsReauth):
@@ -356,7 +384,9 @@ attempts:
 			resp.Body.Close()
 		}
 		resp = next
-		if until, reason, limited := limitOf(kind, a, resp, s.now()); limited {
+		until, reason, limited := limitOf(kind, a, resp, s.now())
+		turnedDown = limited || resp.StatusCode == http.StatusUnauthorized
+		if limited {
 			if !moveOn(until, reason, "limit") {
 				break
 			}
@@ -388,6 +418,12 @@ attempts:
 		note = " (" + strings.TrimPrefix(note, "; ") + ")"
 	}
 	log.Printf("vibemon serve: %s %s %d worker=%s account=%s%s", req.Method, logPath(req), resp.StatusCode, tok.Worker, a.Email, note)
+	if tok.Pool != nil && turnedDown {
+		// An exhausted pool is no account, not the provider's refusal of the last one: a 401 would make
+		// a harness throw its own key away.
+		resp.Body.Close()
+		return nil, &noAccountError{until: returns}
+	}
 	s.standingFromHeaders(a, resp)
 	if metered(req) && resp.StatusCode/100 == 2 {
 		answered, worker := a, tok.Worker
@@ -449,6 +485,16 @@ func (s *server) standingFromHeaders(a *Account, resp *http.Response) {
 	s.mu.Unlock()
 	cacheUsage(map[string]Usage{a.UUID: {Session: session, Weekly: weekly, FetchedAt: now}})
 	s.dropRankings()
+}
+
+// stillFiled reports whether the vault holds, at this moment, the filing a was picked as.
+func stillFiled(a *Account) (bool, error) {
+	v, err := loadVault()
+	if err != nil {
+		return false, err
+	}
+	now := v[a.UUID]
+	return now != nil && now.ID == a.ID, nil
 }
 
 // freshOAuth returns a login's token, refreshed when it is stale (the token the caller saw expiring
