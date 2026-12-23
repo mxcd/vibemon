@@ -981,6 +981,10 @@ remove the old one once `vibemon_seal_key_retirable` is 1.
 | A standby stopped | end within `drainSeconds`, then are cut | reach another replica |
 | PostgreSQL away | go on, up to `drainSeconds` | 503, and soon the ingress's own error, since no replica is ready |
 
+At a planned stop (a rollout, a drain, a deleted pod) requests are held or finished, also those that a standby passed on
+and that still wait for the provider's first byte. Only one whose body is still arriving when the handover is 2 s old, or
+that has to change its account after the handover, can get a 503 with `Retry-After`.
+
 A replica that was told to end, a standby too, is not ready from then on and keeps its public listener for 5 s,
 passing requests on, so that none finds it gone before Kubernetes has taken it out of the Service. It exits only when
 nothing would be lost with it: no refresh of its own is running or still open in the database, and no pair of tokens is

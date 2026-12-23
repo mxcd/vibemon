@@ -216,7 +216,8 @@ func dialNotingPort(ctx context.Context, network, address string) (net.Conn, err
 	return conn, err
 }
 
-// load starts a request each every, whether the earlier ones are answered or not, and writes a line for
+// load starts a request each every, whether the earlier ones are answered or not, every third one to a
+// provider that takes 2 s until its first byte, as a model may before it answers. It writes a line for
 // each as it ends: when it began (ms), how long it took (ms), the status (0: no answer), its source port,
 // and, unless the status is 200, why: the error or the first 200 characters of the answer.
 func load(server, key string, every time.Duration) {
@@ -228,12 +229,20 @@ func load(server, key string, every time.Duration) {
 	header := http.Header{"Content-Type": {"application/json"}, "Authorization": {"Bearer " + key},
 		"Anthropic-Version": {"2023-06-01"}}
 	body := []byte(`{"model":"claude-sonnet-4-5","max_tokens":16,"messages":[{"role":"user","content":"hello"}]}`)
+	slow := header.Clone()
+	slow.Set("X-Test-Think", "2s")
 	var open atomic.Int64
+	sent := 0
 	for range time.Tick(every) {
 		if open.Load() >= 14 {
 			continue // below the bound per user (userInflight 16): held requests must not turn into 429s
 		}
 		open.Add(1)
+		sent++
+		header := header
+		if sent%3 == 0 {
+			header = slow
+		}
 		go func() {
 			defer open.Add(-1)
 			began := time.Now()

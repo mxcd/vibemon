@@ -207,6 +207,10 @@ start_load
 requests() { k -n traefik logs load | grep '^request '; }
 answered_now() { requests | tail -1 | awk '{exit !($4 == 200)}'; }
 eventually 60 "a request is answered" answered_now
+# A planned stop also has to keep the requests that wait for their first byte: without them in the load the
+# run would not say so.
+slow_answered() { requests | awk '$4 == 200 && $3 >= 2000 {found = 1} END {exit !found}'; }
+eventually 60 "a request to the slow provider is answered" slow_answered
 
 # report <what> <from in ms> [planned]: of the requests begun since then. With "planned" it fails unless
 # there were requests and every one was answered with 200.

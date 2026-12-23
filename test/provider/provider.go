@@ -72,6 +72,7 @@ type Provider struct {
 	faults   []string
 	secrets  []string // every token that exists: none may show up in a log
 	nextID   int
+	think    time.Duration     // before the headers of an answer, unless a request says otherwise
 	redirect map[string]string // by account: where its next token call is sent on to
 	throttle map[string]bool   // by account: its next token call is answered 429
 }
@@ -79,6 +80,24 @@ type Provider struct {
 func New() *Provider {
 	return &Provider{accounts: map[string]*made{}, uses: map[string]int{}, served: map[string]string{}, holds: map[string]*Barrier{},
 		redirect: map[string]string{}, throttle: map[string]bool{}}
+}
+
+// Think sets how long the provider takes before the headers of an answer, as a real one does: for
+// every request that does not say itself in X-Test-Think (a Go duration, "0s" for at once).
+func (p *Provider) Think(d time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.think = d
+}
+
+// thinkingOn is how long the provider takes to the headers of r's answer.
+func (p *Provider) thinkingOn(r *http.Request) time.Duration {
+	if said, err := time.ParseDuration(r.Header.Get("X-Test-Think")); err == nil {
+		return said
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.think
 }
 
 // Close releases every barrier, so that no call waits for ever.
@@ -378,6 +397,7 @@ func (p *Provider) token(w http.ResponseWriter, r *http.Request) {
 
 // message answers a request that brings the access token that works. As a long answer does, it sends
 // its headers first and then waits: at the barrier X-Test-Hold names, or for the time X-Test-Delay gives.
+// How long the headers take is Think's and X-Test-Think's.
 func (p *Provider) message(w http.ResponseWriter, r *http.Request) {
 	// An API key of the tests says by its last part who it belongs to.
 	if owner, isKey := strings.CutPrefix(r.Header.Get("X-Api-Key"), "sk-ant-api03-made-up-"); isKey {
@@ -398,6 +418,11 @@ func (p *Provider) message(w http.ResponseWriter, r *http.Request) {
 	p.mu.Unlock()
 	if !works {
 		refused(w, http.StatusUnauthorized, "authentication_error")
+		return
+	}
+	select {
+	case <-time.After(p.thinkingOn(r)): // before the headers, as a provider that takes long to answer
+	case <-r.Context().Done():
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
