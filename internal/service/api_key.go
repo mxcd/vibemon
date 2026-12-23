@@ -37,7 +37,9 @@ const (
 type APIKeyServiceOptions struct {
 	APIKeyRepository *repository.APIKeyRepository
 	UserRepository   *repository.UserRepository
-	Clock            Clock
+	// NamedPoolRepository keeps the pools of pooled keys.
+	NamedPoolRepository *repository.NamedPoolRepository
+	Clock               Clock
 }
 
 // APIKeyService issues, lists and revokes a user's API keys and resolves a presented key to its
@@ -47,15 +49,17 @@ type APIKeyServiceOptions struct {
 type APIKeyService struct {
 	keys  *repository.APIKeyRepository
 	users *repository.UserRepository
+	pools *repository.NamedPoolRepository
 	now   Clock
 }
 
 // NewAPIKeyService builds the service.
 func NewAPIKeyService(options *APIKeyServiceOptions) (*APIKeyService, error) {
-	if options == nil || options.APIKeyRepository == nil || options.UserRepository == nil {
-		return nil, errors.New("service: APIKeyServiceOptions needs the APIKeyRepository and the UserRepository")
+	if options == nil || options.APIKeyRepository == nil || options.UserRepository == nil || options.NamedPoolRepository == nil {
+		return nil, errors.New("service: APIKeyServiceOptions needs the APIKeyRepository, the UserRepository and the NamedPoolRepository")
 	}
-	return &APIKeyService{keys: options.APIKeyRepository, users: options.UserRepository, now: clockOr(options.Clock)}, nil
+	return &APIKeyService{keys: options.APIKeyRepository, users: options.UserRepository, pools: options.NamedPoolRepository,
+		now: clockOr(options.Clock)}, nil
 }
 
 // secretHash is how a key's secret is stored: its SHA-256 in hex.
@@ -64,11 +68,13 @@ func secretHash(secret string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// CreateAPIKeyInput is a key to issue: a name, its scopes, and when it expires (nil: never).
+// CreateAPIKeyInput is a key to issue: a name, its scopes, when it expires (nil: never) and, for a
+// pooled key, the names of its named pools.
 type CreateAPIKeyInput struct {
 	Name      string
 	Scopes    []model.Scope
 	ExpiresAt *time.Time
+	Pools     []string
 }
 
 // CreatedAPIKey is an issued key and its text, which exists nowhere else and is shown once.
@@ -95,17 +101,57 @@ func (s *APIKeyService) Create(ctx context.Context, input CreateAPIKeyInput) (*C
 	if input.ExpiresAt != nil && !input.ExpiresAt.After(now) {
 		return nil, model.Invalid("a key's expiry lies ahead")
 	}
+	pools, err := s.poolsForNewKey(ctx, who, scopes, input.Pools)
+	if err != nil {
+		return nil, err
+	}
 	id, secret := make([]byte, keyIDBytes), make([]byte, keySecretBytes)
 	rand.Read(id)
 	rand.Read(secret)
 	encodedSecret := base64.RawURLEncoding.EncodeToString(secret)
 	key := model.APIKey{ID: hex.EncodeToString(id), UserID: who.UserID, Name: name, Scopes: scopes, SecretHash: secretHash(encodedSecret),
-		CreatedAt: now, ExpiresAt: input.ExpiresAt}
+		CreatedAt: now, ExpiresAt: input.ExpiresAt, Pooled: len(pools) > 0}
 	if err := s.keys.Create(ctx, &key); err != nil {
 		return nil, err
 	}
-	auditnote.Note(ctx, "issued the API key %s (%s)", key.Name, strings.ReplaceAll(model.JoinScopes(scopes), ",", ", "))
+	for _, pool := range pools {
+		if _, err := s.pools.AddKey(ctx, &model.PoolKey{PoolID: pool.ID, APIKeyID: key.ID, CreatedBy: who.UserID, CreatedAt: now}); err != nil {
+			return nil, err
+		}
+		key.Pools = append(key.Pools, pool.Name)
+	}
+	sentence := strings.ReplaceAll(model.JoinScopes(scopes), ",", ", ")
+	if key.Pooled {
+		sentence += "; pools " + strings.Join(key.Pools, ", ")
+	}
+	auditnote.Note(ctx, "issued the API key %s (%s)", key.Name, sentence)
 	return &CreatedAPIKey{Key: key, Text: APIKeyPrefix + key.ID + "." + encodedSecret}, nil
+}
+
+// poolsForNewKey is the pools of the names, by name, for a new key of who: admins only, and a pooled key
+// lists and changes no accounts, so it takes neither read nor write. nil for no names.
+func (s *APIKeyService) poolsForNewKey(ctx context.Context, who actor.Actor, scopes []model.Scope, names []string) ([]model.NamedPool, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	if !who.Admin {
+		return nil, model.ErrForbidden
+	}
+	if containsScope(scopes, model.ScopeRead) || containsScope(scopes, model.ScopeWrite) {
+		return nil, model.Invalid("a key with pools has no scope but inference and lease")
+	}
+	var pools []model.NamedPool
+	for _, name := range slices.Compact(slices.Sorted(slices.Values(names))) {
+		pool, err := s.pools.GetByName(ctx, name)
+		if errors.Is(err, model.ErrNotFound) {
+			return nil, model.Invalid("there is no such pool")
+		}
+		if err != nil {
+			return nil, err
+		}
+		pools = append(pools, *pool)
+	}
+	return pools, nil
 }
 
 // List returns the acting user's keys that are not revoked, expired ones included; a revoked key
@@ -119,7 +165,20 @@ func (s *APIKeyService) List(ctx context.Context) ([]model.APIKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	return slices.DeleteFunc(keys, func(key model.APIKey) bool { return key.RevokedAt != nil }), nil
+	keys = slices.DeleteFunc(keys, func(key model.APIKey) bool { return key.RevokedAt != nil })
+	for i := range keys {
+		if !keys[i].Pooled {
+			continue
+		}
+		pools, err := s.pools.OfKey(ctx, keys[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, pool := range pools {
+			keys[i].Pools = append(keys[i].Pools, pool.Name)
+		}
+	}
+	return keys, nil
 }
 
 // Revoke revokes one of the acting user's keys; its next request is refused (the row is read on
@@ -150,34 +209,40 @@ func (s *APIKeyService) signedIn(ctx context.Context) (actor.Actor, error) {
 // malformed, unknown, wrong, revoked or expired key and one of a deactivated user are
 // auth.ErrUnauthenticated, and the key text never appears in an error.
 func (s *APIKeyService) Resolve(ctx context.Context, text string) (*auth.Identity, error) {
+	identity, _, err := s.resolve(ctx, text)
+	return identity, err
+}
+
+// resolve is Resolve with the key's row.
+func (s *APIKeyService) resolve(ctx context.Context, text string) (*auth.Identity, *model.APIKey, error) {
 	id, secret, ok := parseKey(text)
 	if !ok {
-		return nil, refusedKey("malformed key")
+		return nil, nil, refusedKey("malformed key")
 	}
 	now := s.now()
 	key, err := s.keys.Get(ctx, id)
 	if errors.Is(err, model.ErrNotFound) {
-		return nil, refusedKey("unknown key")
+		return nil, nil, refusedKey("unknown key")
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if subtle.ConstantTimeCompare([]byte(secretHash(secret)), []byte(key.SecretHash)) != 1 {
-		return nil, refusedKey("wrong key")
+		return nil, nil, refusedKey("wrong key")
 	}
 	if !key.Usable(now) {
-		return nil, refusedKey("revoked or expired key")
+		return nil, nil, refusedKey("revoked or expired key")
 	}
 	user, err := s.users.Get(ctx, key.UserID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !user.Active {
-		return nil, refusedKey("user deactivated")
+		return nil, nil, refusedKey("user deactivated")
 	}
 	if key.LastUsedAt == nil || now.Sub(*key.LastUsedAt) >= touchEvery {
 		if err := s.keys.Touch(ctx, key.ID, now); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	identity := &auth.Identity{Provider: actor.APIKeyProvider, Subject: key.ID, UserID: uuid.MustParse(user.ID),
@@ -185,7 +250,11 @@ func (s *APIKeyService) Resolve(ctx context.Context, text string) (*auth.Identit
 	if user.Role == model.RoleAdmin && containsScope(key.Scopes, model.ScopeWrite) {
 		identity.Roles = []string{auth.RoleAdmin} // a key without write is no admin (govengers/auth's rule)
 	}
-	return identity, nil
+	if key.Pooled {
+		// whoever holds a pooled key may be somebody else than its user: it names none of them
+		identity.Name, identity.Email = "", ""
+	}
+	return identity, key, nil
 }
 
 // parseKey splits vmk_<32 hex>.<43 base64url> into id and secret.
@@ -230,16 +299,20 @@ func containsScope(scopes []model.Scope, scope model.Scope) bool {
 	return false
 }
 
-// ResolveForInference is the user and the id of a presented key that may send model requests
-// through the pool: auth.ErrUnauthenticated as Resolve answers it, model.ErrForbidden for a key
-// without the inference scope.
-func (s *APIKeyService) ResolveForInference(ctx context.Context, text string) (userID, keyID string, err error) {
-	identity, err := s.Resolve(ctx, text)
+// ResolveForInference is what a presented key that may send model requests reaches:
+// auth.ErrUnauthenticated as Resolve answers it, model.ErrForbidden for a key without the inference
+// scope.
+func (s *APIKeyService) ResolveForInference(ctx context.Context, text string) (model.KeyAccess, error) {
+	identity, key, err := s.resolve(ctx, text)
 	if err != nil {
-		return "", "", err
+		return model.KeyAccess{}, err
 	}
 	if !identity.Permits(authorization.ResourceInference, auth.AccessWrite) {
-		return "", "", model.ErrForbidden
+		return model.KeyAccess{}, model.ErrForbidden
 	}
-	return identity.UserID.String(), identity.Subject, nil
+	access := model.KeyAccess{UserID: key.UserID, KeyID: key.ID, Pooled: key.Pooled}
+	if key.Pooled {
+		access.Pools, err = s.pools.OfKey(ctx, key.ID)
+	}
+	return access, err
 }

@@ -16,18 +16,22 @@ import Icon from '../../Icon/Icon.vue'
 import Table, { type TableColumn } from '../../Table/Table.vue'
 import { date, dateTime, until } from '@/dates'
 import ApiKeyCreate from './ApiKeyCreate.vue'
-import { forgetWhenGone, keyState, newestFirst, type ApiKeyRow, type ApiKeyScope } from './apiKeys'
+import { forgetWhenGone, keyState, newestFirst, type ApiKeyPools, type ApiKeyRequest, type ApiKeyRow, type ApiKeyScope } from './apiKeys'
 
 const props = withDefaults(defineProps<{
   /** The caller's keys, read whole, e.g. live.apiKeys. */
   target: LiveTarget<never, ListResponse<ApiKeyRow>>
   /** Answers the row plus `secret`; declared without an upserts effect (the card says why). */
-  create: MutationTarget<NoParameters, { name: string; scopes: string[]; expiresAt: string | null }, { secret: string }>
+  create: MutationTarget<NoParameters, ApiKeyRequest, { secret: string }>
   revoke: MutationTarget<{ id: string }, undefined, unknown>
   /** The scopes a key may carry; at least one. */
   scopes: readonly ApiKeyScope[]
   /** The expiry choices in days, the first preselected; 0 is never. */
   expiryDays?: readonly number[] | undefined
+  /** The pools a new key can be made for; absent: the choice is not offered. */
+  pools?: ApiKeyPools | undefined
+  /** What revoking this key does beyond the usual, asked for in the confirmation. */
+  revokeHint?: ((row: ApiKeyRow) => string | undefined) | undefined
 }>(), { expiryDays: () => [90, 30, 365, 0] })
 
 const { t } = useI18n()
@@ -93,6 +97,7 @@ async function confirmRevoke(): Promise<void> {
         <span class="ui-api-key-manager__key">
           <span class="ui-api-key-manager__name">{{ row.name }}</span>
           <code class="ui-api-key-manager__prefix">{{ row.prefix }}</code>
+          <span v-if="$slots['about']" class="ui-api-key-manager__about"><slot name="about" :row="row" /></span>
         </span>
       </template>
       <template #cell-scopes="{ row }">
@@ -115,9 +120,9 @@ async function confirmRevoke(): Promise<void> {
       </template>
     </Table>
 
-    <ApiKeyCreate v-model="creating" :create="create" :scopes="scopes" :expiry-days="expiryDays" />
+    <ApiKeyCreate v-model="creating" :create="create" :scopes="scopes" :expiry-days="expiryDays" :pools="pools" />
 
-    <Dialog v-model="revokeOpen" variant="danger" size="sm" :title="t('ui.revokeKey', { name: revoking?.name ?? '' })" :description="t('ui.revokeHint')">
+    <Dialog v-model="revokeOpen" variant="danger" size="sm" :title="t('ui.revokeKey', { name: revoking?.name ?? '' })" :description="[t('ui.revokeHint'), revoking && revokeHint?.(revoking)].filter(Boolean).join(' ')">
       <Banner v-if="revokeError" variant="danger">{{ revokeError }}</Banner>
       <template #actions>
         <Button @click="revokeOpen = false">{{ t('ui.cancel') }}</Button>
@@ -132,6 +137,8 @@ async function confirmRevoke(): Promise<void> {
 .ui-api-key-manager__head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--ui-space-3); }
 .ui-api-key-manager__title { font-size: var(--ui-text-lg); }
 .ui-api-key-manager__key { display: grid; gap: var(--ui-space-1); }
+.ui-api-key-manager__about { display: flex; flex-wrap: wrap; gap: var(--ui-space-1); }
+.ui-api-key-manager__about:empty { display: none; }
 .ui-api-key-manager__name { font-weight: var(--ui-weight-medium); overflow-wrap: normal; }
 .ui-api-key-manager__prefix { color: var(--ui-muted); font-size: var(--ui-text-sm); white-space: nowrap; }
 /* On a phone the card puts Revoke on a row of its own at the end, so the name keeps its width. */

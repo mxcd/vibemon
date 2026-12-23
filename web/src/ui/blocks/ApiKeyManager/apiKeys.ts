@@ -15,6 +15,9 @@ export interface ApiKeyRow {
   expiresAt: string | null
   lastUsedAt: string | null
   createdAt: string
+  /** Made for named pools: it reaches their accounts only, and with none left nothing. */
+  pooled?: boolean | undefined
+  pools?: readonly string[] | null | undefined
 }
 
 /** A scope the user may grant; `value` is the permission text ("tasks:read"). */
@@ -22,6 +25,28 @@ export interface ApiKeyScope {
   value: string
   label: string
   description?: string | undefined
+}
+
+/** The pools a new key can be made for. With one chosen, only `scopes` stay on offer. */
+export interface ApiKeyPools {
+  label: string
+  /** Said under the choice: what it means, and that it cannot be changed later. */
+  hint: string
+  options: readonly { value: string; label: string }[]
+  scopes: readonly string[]
+}
+
+/** The request of a new key; `pools` only for a key made with pools. */
+export interface ApiKeyRequest {
+  name: string
+  scopes: string[]
+  expiresAt: string | null
+  pools?: string[]
+}
+
+/** The scopes on offer: with a pool chosen, only those a pooled key may hold. */
+export function scopesFor<Scope extends { value: string }>(scopes: readonly Scope[], pooled: boolean, allowed: readonly string[]): Scope[] {
+  return scopes.filter((scope) => !pooled || allowed.includes(scope.value))
 }
 
 export type ApiKeyState = 'active' | 'expiring' | 'expired'

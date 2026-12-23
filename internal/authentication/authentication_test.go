@@ -129,9 +129,11 @@ func newHarness(t *testing.T) *harness {
 	localLogins, _ := repository.NewLocalLoginRepository(options)
 	keys, _ := repository.NewAPIKeyRepository(options)
 	audit, _ := repository.NewAuditRepository(options)
+	namedPools, _ := repository.NewNamedPoolRepository(options)
 	userService, _ := service.NewUserService(&service.UserServiceOptions{UserRepository: users, LocalLoginRepository: localLogins, AuditRepository: audit,
 		UnitOfWork: db, AdminEmails: []string{"ada@example.com"}})
-	keyService, _ := service.NewAPIKeyService(&service.APIKeyServiceOptions{APIKeyRepository: keys, UserRepository: users})
+	keyService, _ := service.NewAPIKeyService(&service.APIKeyServiceOptions{APIKeyRepository: keys, UserRepository: users,
+		NamedPoolRepository: namedPools})
 
 	mux := http.NewServeMux()
 	server := httptest.NewServer(mux)

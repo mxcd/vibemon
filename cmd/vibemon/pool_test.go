@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/mxcd/vibemon/internal/model"
 	"github.com/mxcd/vibemon/internal/service"
 )
@@ -23,7 +25,8 @@ type fakePool struct {
 	logins     []string // the credential of every login filed, as the Pool received it
 	refreshes  int
 	filings    int
-	filedBy    map[string]int // account key -> the add that filed its entry
+	filedBy    map[string]int    // account key -> the add that filed its entry
+	filingIDs  map[string]string // account key -> the filing id, until the account is removed
 	onChange   func()
 	chartsAsOf time.Time
 	// charts, when set, draws the rundown instead of the stand-in rows: core's engine, so a test
@@ -110,6 +113,24 @@ func (p *fakePool) Refresh() {
 	p.mutex.Lock()
 	p.refreshes++
 	p.mutex.Unlock()
+}
+
+// Filings gives each account an id that lasts until it is removed, as the vault does.
+func (p *fakePool) Filings() ([]model.PoolFiling, error) {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	if p.filingIDs == nil {
+		p.filingIDs = map[string]string{}
+	}
+	filings := make([]model.PoolFiling, 0, len(p.accounts))
+	for _, account := range p.accounts {
+		if p.filingIDs[account.Key] == "" {
+			p.filingIDs[account.Key] = uuid.NewString()
+		}
+		filings = append(filings, model.PoolFiling{ID: p.filingIDs[account.Key], Key: account.Key, Kind: account.Kind, Name: account.Email,
+			Ready: !account.NeedsReauth && account.BenchedUntil == nil})
+	}
+	return filings, nil
 }
 
 // add files the account after admit allowed it, as core does under vault.lock; its Undo puts back
@@ -222,6 +243,7 @@ func (p *fakePool) Remove(key string) error {
 	for i, account := range p.accounts {
 		if account.Key == key {
 			p.accounts = slices.Delete(p.accounts, i, i+1)
+			delete(p.filingIDs, key)
 			return nil
 		}
 	}

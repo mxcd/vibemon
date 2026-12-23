@@ -1,0 +1,417 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	livewireclient "github.com/govengers/livewire/client"
+
+	"github.com/mxcd/vibemon/internal/controller"
+	"github.com/mxcd/vibemon/internal/core"
+	"github.com/mxcd/vibemon/internal/model"
+)
+
+// The accounts of the fake pool that the tests put into named pools.
+const (
+	claudeAccount = "11111111-1111-4111-8111-111111111111"
+	codexAccount  = "codex:ops@example.com"
+)
+
+type settings struct {
+	Pools []struct {
+		Name     string   `json:"name"`
+		Title    string   `json:"title"`
+		Accounts []string `json:"accounts"`
+		Keys     []string `json:"keys"`
+		Kinds    []struct {
+			Kind     string `json:"kind"`
+			Accounts int    `json:"accounts"`
+			Ready    int    `json:"ready"`
+		} `json:"kinds"`
+	} `json:"pools"`
+	Accounts []struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	} `json:"accounts"`
+	Keys []struct {
+		ID    string   `json:"id"`
+		User  string   `json:"user"`
+		Pools []string `json:"pools"`
+	} `json:"keys"`
+}
+
+func (c *caller) settings() (s settings) {
+	c.t.Helper()
+	c.must(http.MethodGet, "/api/v1/pools/settings", nil, http.StatusOK, &s)
+	return s
+}
+
+// filingOf is the filing id of the account with the name, as the settings page shows it.
+func (c *caller) filingOf(name string) string {
+	c.t.Helper()
+	for _, account := range c.settings().Accounts {
+		if account.Name == name {
+			return account.ID
+		}
+	}
+	c.t.Fatalf("no account %s", name)
+	return ""
+}
+
+// makePool makes a named pool with the accounts of the names.
+func (c *caller) makePool(name string, accounts ...string) {
+	c.t.Helper()
+	c.must(http.MethodPost, "/api/v1/pools", map[string]any{"name": name, "title": strings.ToUpper(name)}, http.StatusCreated, nil)
+	for _, account := range accounts {
+		c.must(http.MethodPut, "/api/v1/pools/"+name+"/accounts/"+c.filingOf(account), nil, http.StatusNoContent, nil)
+	}
+}
+
+// pooledKey is a new pooled key of the signed-in admin with the scopes inference and lease, and its id.
+func (c *caller) pooledKey(pools ...string) (*caller, string) {
+	c.t.Helper()
+	var created struct {
+		ID     string   `json:"id"`
+		Secret string   `json:"secret"`
+		Pooled bool     `json:"pooled"`
+		Pools  []string `json:"pools"`
+	}
+	c.must(http.MethodPost, "/api/v1/keys", map[string]any{"name": "pooled", "scopes": []string{"inference", "lease"}, "pools": pools},
+		http.StatusCreated, &created)
+	if !created.Pooled || !slices.Equal(created.Pools, slices.Compact(slices.Sorted(slices.Values(pools)))) {
+		c.t.Fatalf("a key of %v: %+v", pools, created)
+	}
+	return &caller{t: c.t, app: c.app, client: &http.Client{}, key: created.Secret}, created.ID
+}
+
+func (c *caller) expect(method, path string, body any, status int, contains ...string) {
+	c.t.Helper()
+	got, raw := c.do(method, path, body)
+	if got != status {
+		c.t.Errorf("%s %s %v: %d, want %d: %s", method, path, body, got, status, raw)
+	}
+	for _, part := range contains {
+		if !strings.Contains(string(raw), part) {
+			c.t.Errorf("%s %s: no %q in %s", method, path, part, raw)
+		}
+	}
+}
+
+// An admin makes, renames and deletes named pools and puts accounts into them; the pool holds the
+// filing of an account, so one removed and added again is not in it.
+func TestNamedPoolsAreManaged(t *testing.T) {
+	forEachDatabase(t, func(t *testing.T, app *testApplication) {
+		ada := app.signIn(t, "ada")
+		ada.makePool("fast", "team@example.com", "ops@example.com")
+		ada.expect(http.MethodPost, "/api/v1/pools", map[string]any{"name": "fast", "title": "again"}, http.StatusConflict)
+		for _, name := range []string{"Fast", "-a", "a-", "a_b", strings.Repeat("a", 64)} {
+			ada.expect(http.MethodPost, "/api/v1/pools", map[string]any{"name": name, "title": "x"}, http.StatusBadRequest)
+		}
+		ada.expect(http.MethodPut, "/api/v1/pools/fast", map[string]any{"title": "Faster"}, http.StatusOK, `"title":"Faster"`, `"name":"fast"`)
+		ada.expect(http.MethodPut, "/api/v1/pools/fast/accounts/22222222-2222-4222-8222-222222222222", nil, http.StatusNotFound)
+		ada.expect(http.MethodPut, "/api/v1/pools/fast/accounts/"+ada.filingOf("ops@example.com"), nil, http.StatusNoContent)
+
+		s := ada.settings()
+		if len(s.Pools) != 1 || len(s.Pools[0].Accounts) != 2 || s.Pools[0].Kinds[0].Accounts != 1 || s.Pools[0].Kinds[0].Ready != 1 ||
+			s.Pools[0].Kinds[1].Accounts != 1 {
+			t.Fatalf("settings: %+v", s)
+		}
+		ada.expect(http.MethodGet, "/api/v1/overview", nil, http.StatusOK, `"pools":["fast"]`)
+		ada.expect(http.MethodDelete, "/api/v1/pools/fast/accounts/"+ada.filingOf("ops@example.com"), nil, http.StatusNoContent)
+		ada.expect(http.MethodDelete, "/api/v1/pools/fast/accounts/22222222-2222-4222-8222-222222222222", nil, http.StatusNoContent)
+
+		add := map[string]any{"kind": "claude", "method": "key", "credential": "sk-ant-api-x", "name": "ci"}
+		ada.must(http.MethodPost, "/api/v1/accounts", add, http.StatusCreated, nil)
+		first := ada.filingOf("ci")
+		ada.expect(http.MethodPut, "/api/v1/pools/fast/accounts/"+first, nil, http.StatusNoContent)
+		ada.expect(http.MethodDelete, "/api/v1/accounts/key:ci", nil, http.StatusNoContent)
+		var rows int
+		if err := app.database.Executor(t.Context()).QueryRowContext(t.Context(), "SELECT count(*) FROM pool_accounts").Scan(&rows); err != nil {
+			t.Fatal(err)
+		}
+		if rows != 1 {
+			t.Errorf("%d members after the removal, want the one other account", rows)
+		}
+		ada.must(http.MethodPost, "/api/v1/accounts", add, http.StatusCreated, nil)
+		if again := ada.filingOf("ci"); again == first || slices.Contains(ada.settings().Pools[0].Accounts, again) {
+			t.Error("an account filed again is in the pool")
+		}
+		ada.expect(http.MethodDelete, "/api/v1/pools/fast", nil, http.StatusNoContent)
+		ada.expect(http.MethodDelete, "/api/v1/pools/fast", nil, http.StatusNotFound)
+		ada.expect(http.MethodGet, "/api/v1/audit", nil, http.StatusOK, "made the named pool fast", "into the named pool fast",
+			"deleted the named pool fast")
+	})
+}
+
+// A pooled key is made with its pools by an admin, takes neither read nor write, never becomes pooled
+// later, names none of its user, and reaches nothing once its last pool is gone.
+func TestPooledKeys(t *testing.T) {
+	forEachDatabase(t, func(t *testing.T, app *testApplication) {
+		ada, bob := app.signIn(t, "ada"), app.signIn(t, "bob")
+		ada.makePool("fast", "team@example.com")
+		ada.makePool("large")
+		create := func(scopes []string, pools ...string) map[string]any {
+			return map[string]any{"name": "k", "scopes": scopes, "pools": pools}
+		}
+		bob.expect(http.MethodPost, "/api/v1/keys", create([]string{"inference"}, "fast"), http.StatusForbidden)
+		for _, scope := range []string{"read", "write"} {
+			ada.expect(http.MethodPost, "/api/v1/keys", create([]string{"inference", scope}, "fast"), http.StatusBadRequest)
+		}
+		ada.expect(http.MethodPost, "/api/v1/keys", create([]string{"inference"}, "fast", "none"), http.StatusBadRequest, "there is no such pool")
+
+		plain := ada.withKey("inference")
+		var keys struct {
+			Items []struct {
+				ID     string `json:"id"`
+				Pooled bool   `json:"pooled"`
+			} `json:"items"`
+		}
+		ada.must(http.MethodGet, "/api/v1/keys", nil, http.StatusOK, &keys)
+		ada.expect(http.MethodPut, "/api/v1/pools/fast/keys/"+keys.Items[0].ID, nil, http.StatusBadRequest, "never gets one")
+		plain.expect(http.MethodGet, "/api/v1/pools", nil, http.StatusOK, `"pooled":false`, `"items":[]`)
+
+		key, id := ada.pooledKey("fast", "fast")
+		key.expect(http.MethodGet, "/api/v1/pools", nil, http.StatusOK, `"pooled":true`,
+			`"name":"fast","title":"FAST","kinds":[{"kind":"claude","accounts":1,"ready":1},{"kind":"codex","accounts":0,"ready":0}]`)
+		if _, raw := key.do(http.MethodGet, "/auth/me", nil); strings.Contains(string(raw), "ada@example.com") || strings.Contains(string(raw), "Lovelace") {
+			t.Errorf("a pooled key's identity names its user: %s", raw)
+		}
+		grant, err := keyAdmission(app.services).Resolve(t.Context(), key.key)
+		if err != nil || !grant.Pooled || len(grant.Pools) != 1 || grant.Pools[0].Name != "fast" {
+			t.Fatalf("grant: %+v, %v", grant, err)
+		}
+		accounts, err := keyAdmission(app.services).PoolAccounts(t.Context(), grant.Pools[0].ID)
+		if err != nil || len(accounts) != 1 || !accounts[ada.filingOf("team@example.com")] {
+			t.Errorf("accounts: %v, %v", accounts, err)
+		}
+		if s := ada.settings(); len(s.Keys) != 1 || s.Keys[0].User != "Ada Lovelace" || !slices.Equal(s.Keys[0].Pools, []string{"fast"}) ||
+			!slices.Equal(s.Pools[0].Keys, []string{id}) {
+			t.Errorf("settings: %+v", s)
+		}
+
+		ada.expect(http.MethodPut, "/api/v1/pools/large/keys/"+id, nil, http.StatusNoContent)
+		ada.expect(http.MethodPut, "/api/v1/pools/large/keys/"+id, nil, http.StatusNoContent)
+		ada.expect(http.MethodPut, "/api/v1/pools/large/keys/00000000000000000000000000000000", nil, http.StatusNotFound)
+		// Several pools need a name, on a mint as on the proxy; an unknown and a foreign pool look alike.
+		key.expect(http.MethodPost, "/api/v1/tokens", map[string]any{"label": "r"}, http.StatusBadRequest,
+			"the key may use several pools, name one: fast, large")
+		key.expect(http.MethodPost, "/api/v1/tokens", map[string]any{"label": "r", "pool": "large"}, http.StatusCreated, `"pool":"large"`)
+		ada.makePool("foreign")
+		_, foreign := key.do(http.MethodPost, "/api/v1/tokens", map[string]any{"label": "r", "pool": "foreign"})
+		_, unknown := key.do(http.MethodPost, "/api/v1/tokens", map[string]any{"label": "r", "pool": "unknown"})
+		key.expect(http.MethodPost, "/api/v1/tokens", map[string]any{"label": "r", "pool": "foreign"}, http.StatusForbidden)
+		if string(foreign) != string(unknown) {
+			t.Errorf("a foreign and an unknown pool differ: %s, %s", foreign, unknown)
+		}
+
+		ada.expect(http.MethodDelete, "/api/v1/pools/large/keys/"+id, nil, http.StatusNoContent)
+		key.expect(http.MethodPost, "/api/v1/tokens", map[string]any{"label": "r"}, http.StatusCreated, `"pool":"fast"`)
+		ada.expect(http.MethodDelete, "/api/v1/pools/fast", nil, http.StatusNoContent)
+		key.expect(http.MethodGet, "/api/v1/pools", nil, http.StatusOK, `"pooled":true`, `"items":[]`)
+		key.expect(http.MethodPost, "/api/v1/tokens", map[string]any{"label": "r"}, http.StatusForbidden)
+		if grant, err := keyAdmission(app.services).Resolve(t.Context(), key.key); err != nil || !grant.Pooled || len(grant.Pools) != 0 {
+			t.Errorf("a key without a pool left: %+v, %v", grant, err)
+		}
+	})
+}
+
+// A key extends a lease of its own kind alone: without pools one without, pooled one of a pool it is
+// on. A lapsed lease is no other.
+func TestExtendMatrix(t *testing.T) {
+	forEachDatabase(t, func(t *testing.T, app *testApplication) {
+		ada := app.signIn(t, "ada")
+		ada.makePool("fast")
+		ada.makePool("large")
+		plain := ada.withKey("lease")
+		fast, _ := ada.pooledKey("fast")
+		large, _ := ada.pooledKey("large")
+		unpooled, pooled := plain.mint("plain", 0), fast.mint("pooled", 0)
+		for _, lapsed := range []bool{false, true} {
+			if lapsed {
+				lapse(t, app, unpooled.ID, pooled.ID)
+			}
+			for _, cell := range []struct {
+				name  string
+				token mintedToken
+				by    *caller
+				want  int
+			}{
+				{"a lease without a pool by a key with one", unpooled, fast, http.StatusForbidden},
+				{"a lease of a pool by a key without", pooled, plain, http.StatusForbidden},
+				{"a lease of a pool by a key of another", pooled, large, http.StatusForbidden},
+				{"a lease of a pool by a browser session", pooled, ada, http.StatusForbidden},
+				{"a lease without a pool", unpooled, plain, http.StatusOK},
+				{"a lease of a pool", pooled, fast, http.StatusOK},
+			} {
+				if got, raw := cell.by.do(http.MethodPost, "/api/v1/tokens/"+cell.token.ID+"/extend", map[string]any{}); got != cell.want {
+					t.Errorf("%s (lapsed %v): %d, want %d: %s", cell.name, lapsed, got, cell.want, raw)
+				}
+			}
+		}
+	})
+}
+
+// lapse ends the leases of the tokens an hour ago.
+func lapse(t *testing.T, app *testApplication, ids ...string) {
+	t.Helper()
+	for _, id := range ids {
+		if _, err := app.database.Executor(t.Context()).ExecContext(t.Context(), "UPDATE lease_tokens SET lease_until = $1 WHERE id = $2",
+			time.Now().Add(-time.Hour).UTC(), id); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A lease lasts while any key of its user that is not revoked and may lease is on its pool, expired
+// or not; a closed pool is judged before a lapsed lease, and a pool made again opens nothing.
+func TestLeaseFollowsItsPool(t *testing.T) {
+	forEachDatabase(t, func(t *testing.T, app *testApplication) {
+		ada := app.signIn(t, "ada")
+		ada.makePool("fast")
+		first, firstID := ada.pooledKey("fast")
+		token := first.mint("run", 0)
+		resolve := func() error {
+			grant, err := keyAdmission(app.services).ResolveLease(context.Background(), token.Token)
+			if err == nil && (grant.Pool == nil || grant.Pool.Name != "fast") {
+				t.Fatalf("grant: %+v", grant)
+			}
+			return err
+		}
+		second, secondID := ada.pooledKey("fast")
+		ada.expect(http.MethodDelete, "/api/v1/keys/"+firstID, nil, http.StatusNoContent)
+		if err := resolve(); err != nil {
+			t.Fatalf("after the first key is replaced: %v", err)
+		}
+		if _, err := app.database.Executor(t.Context()).ExecContext(t.Context(), "UPDATE api_keys SET expires_at = $1 WHERE id = $2",
+			time.Now().Add(-time.Hour).UTC(), secondID); err != nil {
+			t.Fatal(err)
+		}
+		if err := resolve(); err != nil {
+			t.Fatalf("with an expired key: %v", err)
+		}
+		if got, raw := second.do(http.MethodGet, "/api/v1/pools", nil); got != http.StatusUnauthorized {
+			t.Errorf("an expired key: %d: %s", got, raw)
+		}
+		var inference struct {
+			ID string `json:"id"`
+		}
+		ada.must(http.MethodPost, "/api/v1/keys", map[string]any{"name": "i", "scopes": []string{"inference"}, "pools": []string{"fast"}},
+			http.StatusCreated, &inference)
+		ada.expect(http.MethodDelete, "/api/v1/keys/"+secondID, nil, http.StatusNoContent)
+		if err := resolve(); !errors.Is(err, core.ErrLeasePool) {
+			t.Errorf("after the last key that may lease: %v", err)
+		}
+		lapse(t, app, token.ID)
+		if err := resolve(); !errors.Is(err, core.ErrLeasePool) {
+			t.Errorf("a lapsed lease of a closed pool: %v", err)
+		}
+		_, thirdID := ada.pooledKey("fast")
+		if err := resolve(); !errors.Is(err, core.ErrLeaseLapsed) {
+			t.Errorf("a lapsed lease of an open pool: %v", err)
+		}
+		ada.expect(http.MethodDelete, "/api/v1/pools/fast", nil, http.StatusNoContent)
+		ada.makePool("fast")
+		ada.expect(http.MethodPut, "/api/v1/pools/fast/keys/"+thirdID, nil, http.StatusNoContent)
+		if err := resolve(); !errors.Is(err, core.ErrLeasePool) {
+			t.Errorf("a pool made again under the name: %v", err)
+		}
+	})
+}
+
+// A run's account goes to those who may see the account, its pool to admins and the run's user; an
+// account's pools to those who manage it.
+func TestRunHidesForeignNames(t *testing.T) {
+	app := startTestApplication(t, "")
+	ada, bob, carol := app.signIn(t, "ada"), app.signIn(t, "bob"), app.signIn(t, "carol")
+	ada.makePool("fast", "team@example.com", "ops@example.com")
+	ada.expect(http.MethodPost, "/api/v1/accounts/"+codexAccount+"/shares", map[string]any{"userId": carol.me()}, http.StatusNoContent)
+	app.pool.mutex.Lock()
+	app.pool.runs = []model.PoolRun{
+		{ID: "on-a-foreign-account", Account: claudeAccount, UserID: bob.me(), Pool: "fast"},
+		{ID: "on-a-shared-account", Account: codexAccount, UserID: bob.me(), Pool: "fast"},
+	}
+	app.pool.mutex.Unlock()
+	type overview struct {
+		Accounts []struct {
+			Pools []string `json:"pools"`
+		} `json:"accounts"`
+		Runs []struct{ ID, Account, Pool string } `json:"runs"`
+	}
+	seen := func(who *caller) (o overview) {
+		who.must(http.MethodGet, "/api/v1/overview", nil, http.StatusOK, &o)
+		return o
+	}
+	if o := seen(bob); len(o.Runs) != 2 || o.Runs[0].Account != "" || o.Runs[1].Account != "" || o.Runs[0].Pool != "fast" {
+		t.Errorf("the run's user: %+v", o.Runs)
+	}
+	if o := seen(carol); len(o.Runs) != 1 || o.Runs[0].Account != codexAccount || o.Runs[0].Pool != "" || len(o.Accounts) != 1 || len(o.Accounts[0].Pools) != 0 {
+		t.Errorf("a user of the account: %+v", o)
+	}
+	if o := seen(ada); len(o.Runs) != 2 || o.Runs[0].Account != claudeAccount || o.Runs[0].Pool != "fast" {
+		t.Errorf("an admin: %+v", o.Runs)
+	}
+}
+
+// A subscription to the pools is loaded again for every change, with the key read anew.
+func TestPoolsOverTheSocket(t *testing.T) {
+	app := startTestApplication(t, "")
+	ada := app.signIn(t, "ada")
+	ada.makePool("fast")
+	key, id := ada.pooledKey("fast")
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	client, err := livewireclient.New(&livewireclient.Options{BaseURL: app.server.URL + controller.BasePath, APIKey: key.key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pushes, err := livewireclient.Subscribe[struct {
+		Pooled bool `json:"pooled"`
+		Items  []struct {
+			Name string `json:"name"`
+		} `json:"items"`
+	}](ctx, client, "pools", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	until := func(pools int) {
+		t.Helper()
+		for push := range pushes {
+			if push.Err == nil && len(push.Data.Items) == pools && push.Data.Pooled {
+				return
+			}
+		}
+		t.Fatalf("no push with %d pools", pools)
+	}
+	until(1)
+	ada.expect(http.MethodDelete, "/api/v1/pools/fast/keys/"+id, nil, http.StatusNoContent)
+	until(0)
+}
+
+// A database that is away is no refused credential: the proxy answers 503 on it, and a harness keeps
+// its key.
+func TestDatabaseAwayIsNot401(t *testing.T) {
+	app := startTestApplication(t, "")
+	ada := app.signIn(t, "ada")
+	ada.makePool("fast")
+	key, _ := ada.pooledKey("fast")
+	token := key.mint("run", 0)
+	admission := keyAdmission(app.services)
+	if err := app.database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	if _, err := admission.Resolve(ctx, key.key); err == nil || errors.Is(err, core.ErrKeyRefused) || errors.Is(err, core.ErrKeyNotForInference) {
+		t.Errorf("a key: %v", err)
+	}
+	if _, err := admission.ResolveLease(ctx, token.Token); err == nil || errors.Is(err, core.ErrKeyRefused) || errors.Is(err, core.ErrLeasePool) {
+		t.Errorf("a lease: %v", err)
+	}
+	if _, err := admission.PoolAccounts(ctx, "x"); err == nil {
+		t.Error("accounts of a pool without a database")
+	}
+}

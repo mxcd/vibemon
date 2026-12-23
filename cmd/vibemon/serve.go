@@ -307,12 +307,13 @@ type repositorySet struct {
 	audit       *repository.AuditRepository
 	history     *repository.HistoryRepository
 	leases      *repository.LeaseRepository
+	namedPools  *repository.NamedPoolRepository
 }
 
 func newRepositories(db *database.Database) (*repositorySet, error) {
 	options := &repository.Options{Database: db}
 	var set repositorySet
-	var failures [7]error
+	var failures [8]error
 	set.users, failures[0] = repository.NewUserRepository(options)
 	set.localLogins, failures[6] = repository.NewLocalLoginRepository(options)
 	set.keys, failures[1] = repository.NewAPIKeyRepository(options)
@@ -320,35 +321,42 @@ func newRepositories(db *database.Database) (*repositorySet, error) {
 	set.audit, failures[3] = repository.NewAuditRepository(options)
 	set.history, failures[4] = repository.NewHistoryRepository(options)
 	set.leases, failures[5] = repository.NewLeaseRepository(options)
+	set.namedPools, failures[7] = repository.NewNamedPoolRepository(options)
 	return &set, errors.Join(failures[:]...)
 }
 
 type serviceSet struct {
-	users  *service.UserService
-	keys   *service.APIKeyService
-	pool   *service.PoolService
-	audit  *service.AuditService
-	leases *service.LeaseService
+	users      *service.UserService
+	keys       *service.APIKeyService
+	pool       *service.PoolService
+	namedPools *service.NamedPoolService
+	audit      *service.AuditService
+	leases     *service.LeaseService
 }
 
 func newServices(c *configuration, db *database.Database, repositories *repositorySet, options *applicationOptions) (*serviceSet, error) {
 	var set serviceSet
-	var failures [5]error
+	var failures [6]error
 	set.users, failures[0] = service.NewUserService(&service.UserServiceOptions{UserRepository: repositories.users, LocalLoginRepository: repositories.localLogins,
 		AuditRepository: repositories.audit, UnitOfWork: db, AdminEmails: c.AdminEmails})
 	set.keys, failures[1] = service.NewAPIKeyService(&service.APIKeyServiceOptions{APIKeyRepository: repositories.keys,
-		UserRepository: repositories.users})
+		UserRepository: repositories.users, NamedPoolRepository: repositories.namedPools})
+	set.namedPools, failures[5] = service.NewNamedPoolService(&service.NamedPoolServiceOptions{NamedPoolRepository: repositories.namedPools,
+		APIKeyRepository: repositories.keys, UserRepository: repositories.users, Pool: options.Pool})
+	if failures[5] != nil {
+		return nil, failures[5]
+	}
 	set.pool, failures[2] = service.NewPoolService(&service.PoolServiceOptions{Pool: options.Pool, AccountRepository: repositories.accounts,
-		UserRepository: repositories.users, UnitOfWork: db})
+		UserRepository: repositories.users, UnitOfWork: db, NamedPoolRepository: repositories.namedPools})
 	set.audit, failures[3] = service.NewAuditService(&service.AuditServiceOptions{AuditRepository: repositories.audit, UserRepository: repositories.users})
 	set.leases, failures[4] = service.NewLeaseService(&service.LeaseServiceOptions{LeaseRepository: repositories.leases,
-		UserRepository: repositories.users, Meter: options.Leases})
+		UserRepository: repositories.users, Meter: options.Leases, NamedPools: set.namedPools})
 	return &set, errors.Join(failures[:]...)
 }
 
 func newEngine(db *database.Database, repositories *repositorySet, services *serviceSet, identities *authentication.Authentication, origin string) (*livewire.Engine, error) {
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{UserService: services.users, APIKeyService: services.keys,
-		PoolService: services.pool, AuditService: services.audit, LeaseService: services.leases,
+		PoolService: services.pool, NamedPoolService: services.namedPools, AuditService: services.audit, LeaseService: services.leases,
 		// a socket frame's mutation gets a place for its audit sentence, as a REST request does
 		StartUnit: func(ctx context.Context, _ livewire.Unit) (context.Context, func()) { return auditnote.With(ctx), nil }})
 	if err != nil {
@@ -368,31 +376,38 @@ func keyAdmission(services *serviceSet) *core.KeyAdmission {
 	return &core.KeyAdmission{
 		LooksLikeKey: service.LooksLikeAPIKey,
 		Resolve: func(ctx context.Context, text string) (core.KeyGrant, error) {
-			userID, keyID, err := services.keys.ResolveForInference(ctx, text)
+			access, err := services.keys.ResolveForInference(ctx, text)
 			switch {
 			case errors.Is(err, auth.ErrUnauthenticated):
 				return core.KeyGrant{}, core.ErrKeyRefused
 			case errors.Is(err, model.ErrForbidden):
 				return core.KeyGrant{}, core.ErrKeyNotForInference
 			}
-			return core.KeyGrant{UserID: userID, KeyID: keyID}, err
+			grant := core.KeyGrant{UserID: access.UserID, KeyID: access.KeyID, Pooled: access.Pooled}
+			for _, pool := range access.Pools {
+				grant.Pools = append(grant.Pools, core.PoolRef{ID: pool.ID, Name: pool.Name})
+			}
+			return grant, err
 		},
 		LooksLikeLease: service.LooksLikeLeaseToken,
 		ResolveLease: func(ctx context.Context, text string) (core.LeaseGrant, error) {
-			userID, tokenID, until, err := services.leases.ResolveForProxy(ctx, text)
+			access, err := services.leases.ResolveForProxy(ctx, text)
 			switch {
 			case errors.Is(err, auth.ErrUnauthenticated):
 				return core.LeaseGrant{}, core.ErrKeyRefused
+			case errors.Is(err, service.ErrLeasePool):
+				return core.LeaseGrant{}, core.ErrLeasePool
 			case errors.Is(err, service.ErrLeaseLapsed):
 				return core.LeaseGrant{}, core.ErrLeaseLapsed
 			}
-			return core.LeaseGrant{UserID: userID, TokenID: tokenID, Until: until}, err
+			grant := core.LeaseGrant{UserID: access.UserID, TokenID: access.TokenID, Until: access.Until}
+			if access.Pool != nil {
+				grant.Pool = &core.PoolRef{ID: access.Pool.ID, Name: access.Pool.Name}
+			}
+			return grant, err
 		},
-		Usable: services.pool.UsableAccounts,
-		// No grant carries a pool until the services know named pools.
-		PoolAccounts: func(context.Context, string) (map[string]bool, error) {
-			return nil, errors.New("named pools are not wired")
-		},
+		Usable:       services.pool.UsableAccounts,
+		PoolAccounts: services.namedPools.AccountsOf,
 	}
 }
 
@@ -519,7 +534,8 @@ func (h *databaseHistory) write(ctx context.Context) {
 
 // followAccessChanges acts on a committed change of who may do what (review round 1, finding 20): the
 // proxy asks again which accounts a key's user may use, and every socket re-validates its identity,
-// so an unshare, a demotion or a deactivation reaches inference and open pages at once.
+// so an unshare, a demotion or a deactivation reaches inference and open pages at once. A change of the
+// named pools reaches the pages alone: admission reads them on every request.
 func followAccessChanges(ctx context.Context, app *application, forgetUsable func()) {
 	changed := make(chan struct{}, 1)
 	go func() {
@@ -527,10 +543,13 @@ func followAccessChanges(ctx context.Context, app *application, forgetUsable fun
 			switch change.Table {
 			case repository.TableUsers, repository.TableAccountOwners, repository.TableAccountShares, repository.TableAPIKeys:
 				forgetUsable()
-				select {
-				case changed <- struct{}{}:
-				default:
-				}
+			case repository.TableNamedPools, repository.TablePoolAccounts, repository.TableAPIKeyPools:
+			default:
+				return
+			}
+			select {
+			case changed <- struct{}{}:
+			default:
 			}
 		}, func() {})
 	}()

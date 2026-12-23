@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // The shell: the sign-in page bare, every other route in the app shell with the connection banner
-// and the sign-out; the Users page only for admins; a local user changes their password here.
+// and the sign-out; the Pools and Users pages only for admins; a local user changes their password here.
 import { computed, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { RouterView, useRoute, useRouter } from 'vue-router'
@@ -27,7 +27,8 @@ const nav = computed<NavItem[]>(() => [
   { label: t('app.nav.overview'), icon: 'grid', to: { name: 'overview' } },
   { label: t('app.nav.accounts'), icon: 'users', to: { name: 'accounts' } },
   { label: t('app.nav.keys'), icon: 'key', to: { name: 'keys' } },
-  ...(admin.value ? [{ label: t('app.nav.users'), icon: 'user' as const, to: { name: 'users' } }] : []),
+  ...(admin.value ? [{ label: t('app.nav.pools'), icon: 'folder' as const, to: { name: 'pools' } },
+    { label: t('app.nav.users'), icon: 'user' as const, to: { name: 'users' } }] : []),
   { label: t('app.nav.audit'), icon: 'history', to: { name: 'audit' } },
 ])
 // govengers/auth's password provider names the identities of the local users.

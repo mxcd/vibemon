@@ -50,6 +50,7 @@ type PoolAccount struct {
 	LiveRuns     int
 	OwnerID      string
 	SharedWith   []string
+	Pools        []string // the names of the named pools it is in, filled by the service
 }
 
 // PoolRun is one run of serve: a lease token, or a session of an API key.

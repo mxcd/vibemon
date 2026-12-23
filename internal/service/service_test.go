@@ -26,6 +26,7 @@ type fixture struct {
 	db       *database.Database
 	users    *UserService
 	keys     *APIKeyService
+	named    *NamedPoolService
 	userRepo *repository.UserRepository
 	audit    *repository.AuditRepository
 	clock    *time.Time
@@ -38,6 +39,7 @@ func newFixture(t *testing.T, db *database.Database) *fixture {
 	localLoginRepository, _ := repository.NewLocalLoginRepository(options)
 	keyRepository, _ := repository.NewAPIKeyRepository(options)
 	auditRepository, _ := repository.NewAuditRepository(options)
+	poolRepository, _ := repository.NewNamedPoolRepository(options)
 	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 	f := &fixture{db: db, userRepo: userRepository, audit: auditRepository, clock: &now}
 	clock := func() time.Time { return *f.clock }
@@ -47,12 +49,23 @@ func newFixture(t *testing.T, db *database.Database) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.keys, err = NewAPIKeyService(&APIKeyServiceOptions{APIKeyRepository: keyRepository, UserRepository: userRepository, Clock: clock})
+	f.keys, err = NewAPIKeyService(&APIKeyServiceOptions{APIKeyRepository: keyRepository, UserRepository: userRepository,
+		NamedPoolRepository: poolRepository, Clock: clock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.named, err = NewNamedPoolService(&NamedPoolServiceOptions{NamedPoolRepository: poolRepository, APIKeyRepository: keyRepository,
+		UserRepository: userRepository, Pool: noFilings{}, Clock: clock})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return f
 }
+
+// noFilings is a vault without accounts.
+type noFilings struct{}
+
+func (noFilings) Filings() ([]model.PoolFiling, error) { return nil, nil }
 
 func oidcIdentity(subject, email string, verified bool) *auth.Identity {
 	return &auth.Identity{Provider: "sso", Subject: subject, Email: email, Name: subject, Active: true,

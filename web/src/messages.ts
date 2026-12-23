@@ -4,7 +4,7 @@ export const appMessages = {
   en: {
     app: {
       title: 'vibemon',
-      nav: { overview: 'Overview', accounts: 'Accounts', keys: 'API keys', users: 'Users', audit: 'Audit log' },
+      nav: { overview: 'Overview', accounts: 'Accounts', pools: 'Pools', keys: 'API keys', users: 'Users', audit: 'Audit log' },
       signIn: 'Sign in',
       signInIntro: 'Sign in with your company account, or with the username and password an admin gave you, to see the pool, add your accounts and issue API keys.',
       signedOut: 'You are signed out.',
@@ -25,7 +25,20 @@ export const appMessages = {
         manageable: 'Accounts you manage', order: 'Order', orderHint: 'The order accounts are tried in; auto balances by pace. Admins only.',
         up: 'Move up', down: 'Move down', addAuto: 'Add auto', saveOrder: 'Save order', added: 'Account added.', removed: 'Account removed.', saved: 'Saved.',
       },
-      keys: { intro: 'Keys act as you, capped by their scopes: read sees the pool, write changes accounts and shares, inference sends model requests through the pool, lease mints run tokens for an agent factory.', read: 'read', write: 'write', inference: 'inference', lease: 'lease', readHint: 'Usage, sessions, history, account status', writeHint: 'Accounts, settings, sharing', inferenceHint: 'Send Claude and Codex requests through the pool', leaseHint: 'Mint, extend and revoke lease tokens and read their usage, nothing else' },
+      keys: { intro: 'Keys act as you, capped by their scopes: read sees the pool, write changes accounts and shares, inference sends model requests through the pool, lease mints run tokens for an agent factory.', read: 'read', write: 'write', inference: 'inference', lease: 'lease', readHint: 'Usage, sessions, history, account status', writeHint: 'Accounts, settings, sharing', inferenceHint: 'Send Claude and Codex requests through the pool', leaseHint: 'Mint, extend and revoke lease tokens and read their usage, nothing else',
+        pools: 'Pools', poolsHint: 'With a pool the key reaches its accounts only and holds only inference or lease. A key is made with pools or without for good.',
+        noPool: 'no pool, reaches nothing', revokePooled: 'Runs in a pool end unless another key of this user still holds that pool.' },
+      pools: {
+        badge: 'pool {name}',
+        intro: 'A pool is a named set of accounts. A key with pools reaches their accounts and no others.',
+        create: 'New pool', none: 'No pool yet.', noneHint: 'Make one, put accounts in it, then make an API key for it under API keys.',
+        name: 'Name', nameHint: 'What clients send: up to 63 of a-z, 0-9 and "-", not first or last. It cannot change.', nameTaken: 'This name is taken.',
+        title: 'Title', save: 'Save', rename: 'Rename', renameTitle: 'Rename the pool {name}', delete: 'Delete',
+        deleteTitle: 'Delete the pool {name}?', deleteText: 'Keys lose this pool at once, and runs in it end. The accounts stay.',
+        accounts: 'Accounts', noAccounts: 'No account: nothing can run in this pool.', addAccount: 'Add account', add: 'Add', removeFrom: 'Remove {name} from the pool',
+        keys: 'API keys', noKeys: 'No key may use this pool.', addKey: 'Add key', withdrawFrom: 'Take the pool from {name}', withdraw: 'Take away',
+        withdrawTitle: 'Take the pool from {name}?', withdrawText: 'The key is refused for this pool at once. Runs in it end unless another key of its user still holds the pool.',
+      },
       users: {
         admin: 'admin', user: 'user', makeAdmin: 'Make admin', makeUser: 'Make user',
         createLocal: 'New local user', createLocalHint: 'A local user signs in with a username and a password instead of through single sign-on. vibemon generates the password and shows it once.',

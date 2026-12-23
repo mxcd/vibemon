@@ -63,6 +63,7 @@ func TestEveryRouteAuthorizes(t *testing.T) {
 		{"GET", "/api/v1/pools", nil, map[string]int{"user": ok, "admin": ok, "inference key": ok, "lease key": ok}},
 		// The named pools are managed by an admin in a browser session: no key, not an admin's either.
 		{"GET", "/api/v1/pools/settings", nil, map[string]int{"admin": ok}},
+		{"POST", "/api/v1/pools", map[string]any{"name": "fast", "title": "Fast"}, map[string]int{"admin": created}},
 		{"PUT", "/api/v1/pools/none", map[string]any{"title": "None"}, map[string]int{"admin": 404}},
 		{"DELETE", "/api/v1/pools/none", nil, map[string]int{"admin": 404}},
 		{"PUT", "/api/v1/pools/none/accounts/" + account, nil, map[string]int{"admin": 404}},

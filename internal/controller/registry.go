@@ -36,18 +36,21 @@ type RegistryOptions struct {
 	PoolService   *service.PoolService
 	AuditService  *service.AuditService
 	LeaseService  *service.LeaseService
-	Observer      livewire.Observer
-	StartUnit     livewire.UnitStarter
+	// NamedPoolService keeps the named pools.
+	NamedPoolService *service.NamedPoolService
+	Observer         livewire.Observer
+	StartUnit        livewire.UnitStarter
 }
 
 // NewRegistry declares the API.
 func NewRegistry(options *RegistryOptions) (*livewire.Registry, error) {
 	if options == nil || options.UserService == nil || options.APIKeyService == nil || options.PoolService == nil || options.AuditService == nil ||
-		options.LeaseService == nil {
+		options.LeaseService == nil || options.NamedPoolService == nil {
 		return nil, errors.New("controller: RegistryOptions needs every service")
 	}
 	return newRegistry(&controllers{users: options.UserService, keys: options.APIKeyService, pool: options.PoolService,
-		audit: options.AuditService, leases: options.LeaseService}, options.Observer, options.StartUnit)
+		audit: options.AuditService, leases: options.LeaseService,
+		named: options.NamedPoolService}, options.Observer, options.StartUnit)
 }
 
 // Contract is the registry without services, for the generator (cmd/generate): it describes every
@@ -60,6 +63,7 @@ type controllers struct {
 	pool   *service.PoolService
 	audit  *service.AuditService
 	leases *service.LeaseService
+	named  *service.NamedPoolService
 }
 
 func newRegistry(c *controllers, observer livewire.Observer, startUnit livewire.UnitStarter) (*livewire.Registry, error) {
@@ -322,15 +326,11 @@ func (c *controllers) refresh(ctx context.Context, _ *livewire.NoParameters, _ *
 }
 
 func (c *controllers) createKey(ctx context.Context, _ *livewire.NoParameters, body *api.CreateKeyRequest) (*api.CreatedKeyItem, error) {
-	// There are no named pools yet. A key asked for with pools must not come out as one without.
-	if len(body.Pools) > 0 {
-		return nil, livewire.Invalid(map[string]string{"request": "there is no such pool"})
-	}
 	scopes := make([]model.Scope, 0, len(body.Scopes))
 	for _, scope := range body.Scopes {
 		scopes = append(scopes, model.Scope(scope))
 	}
-	created, err := c.keys.Create(ctx, service.CreateAPIKeyInput{Name: body.Name, Scopes: scopes, ExpiresAt: body.ExpiresAt})
+	created, err := c.keys.Create(ctx, service.CreateAPIKeyInput{Name: body.Name, Scopes: scopes, ExpiresAt: body.ExpiresAt, Pools: body.Pools})
 	if err != nil {
 		return nil, responseError(err)
 	}
