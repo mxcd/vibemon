@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/mxcd/vibemon/test/provider"
 )
 
 // dbProxy stands between one replica and PostgreSQL. It can cut the replica off, and hold it at two
@@ -24,8 +26,8 @@ type dbProxy struct {
 	mu          sync.Mutex
 	cutOff      bool
 	connections []net.Conn
-	beforeSend  *barrier // the attempt is committed, the replica does not know it yet
-	beforeStore *barrier // the new pair has not reached the database
+	beforeSend  *provider.Barrier // the attempt is committed, the replica does not know it yet
+	beforeStore *provider.Barrier // the new pair has not reached the database
 }
 
 func newDBProxy(t *testing.T, databaseURL string) *dbProxy {
@@ -54,9 +56,9 @@ func newDBProxy(t *testing.T, databaseURL string) *dbProxy {
 		p.cut()
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		for _, b := range []*barrier{p.beforeSend, p.beforeStore} {
+		for _, b := range []*provider.Barrier{p.beforeSend, p.beforeStore} {
 			if b != nil {
-				b.release()
+				b.Release()
 			}
 		}
 	})
@@ -89,7 +91,7 @@ func (p *dbProxy) accept() {
 // join copies both ways, and holds at the armed barrier.
 func (p *dbProxy) join(client, server net.Conn) {
 	var mu sync.Mutex
-	var holdAnswer *barrier // the next answer of the server waits at it
+	var holdAnswer *provider.Barrier // the next answer of the server waits at it
 	go func() {
 		defer func() { _ = client.Close() }()
 		buffer := make([]byte, 64<<10)
@@ -101,7 +103,7 @@ func (p *dbProxy) join(client, server net.Conn) {
 				holdAnswer = nil
 				mu.Unlock()
 				if b != nil {
-					b.wait()
+					b.Wait()
 				}
 				if _, werr := client.Write(buffer[:n]); werr != nil {
 					return
@@ -129,13 +131,13 @@ func (p *dbProxy) join(client, server net.Conn) {
 					attempting = false
 				}
 			}
-			var held *barrier
+			var held *provider.Barrier
 			if p.beforeStore != nil && bytes.Contains(chunk, []byte("name: StoreLogin")) {
 				held, p.beforeStore = p.beforeStore, nil
 			}
 			p.mu.Unlock()
 			if held != nil {
-				held.wait()
+				held.Wait()
 			}
 			if _, werr := server.Write(chunk); werr != nil {
 				return
@@ -150,17 +152,17 @@ func (p *dbProxy) join(client, server net.Conn) {
 	}
 }
 
-func (p *dbProxy) holdBeforeSend() *barrier {
+func (p *dbProxy) holdBeforeSend() *provider.Barrier {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.beforeSend = newBarrier()
+	p.beforeSend = provider.NewBarrier()
 	return p.beforeSend
 }
 
-func (p *dbProxy) holdBeforeStore() *barrier {
+func (p *dbProxy) holdBeforeStore() *provider.Barrier {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.beforeStore = newBarrier()
+	p.beforeStore = provider.NewBarrier()
 	return p.beforeStore
 }
 

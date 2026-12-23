@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/mxcd/vibemon/internal/testdatabase"
@@ -17,8 +18,16 @@ import (
 // binary is the vibemon every replica runs, built with the tag replicatest.
 var binary string
 
-// together bounds the scenarios that run side by side, each with its own processes.
-var together = make(chan struct{}, 6)
+// together bounds the scenarios that run side by side, each with its own processes. A machine that is
+// busy takes fewer: VIBEMON_REPLICAS_PARALLEL sets the number.
+var together = make(chan struct{}, sideBySide())
+
+func sideBySide() int {
+	if n, err := strconv.Atoi(os.Getenv("VIBEMON_REPLICAS_PARALLEL")); err == nil && n > 0 {
+		return n
+	}
+	return 6
+}
 
 func TestMain(m *testing.M) { os.Exit(run(m)) }
 
@@ -30,7 +39,7 @@ func run(m *testing.M) int {
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 	binary = filepath.Join(dir, "vibemon")
-	build := exec.Command("go", "build", "-tags", "replicatest", "-o", binary, "./cmd/vibemon")
+	build := exec.Command("go", "build", "-p", "2", "-tags", "replicatest", "-o", binary, "./cmd/vibemon")
 	build.Dir = filepath.Join("..", "..")
 	if out, err := build.CombinedOutput(); err != nil {
 		fmt.Fprintf(os.Stderr, "build vibemon: %v\n%s", err, out)

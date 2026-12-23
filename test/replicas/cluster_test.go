@@ -64,7 +64,7 @@ type replica struct {
 // provider and the service in front, which sends a request to a replica that is ready.
 type cluster struct {
 	t        *testing.T
-	provider *provider
+	provider *standIn
 	issuer   *oidctest.Issuer
 	database string
 	rows     *pgxpool.Pool // past the proxies, to see what is stored
@@ -133,10 +133,8 @@ func newCluster(t *testing.T, n int, config string, accounts ...string) *cluster
 // check is what holds in every scenario: no login was used twice, no client was refused for its
 // credential, and no secret is in a log or a metric.
 func (c *cluster) check() {
-	c.provider.mu.Lock()
-	faults := c.provider.faults
-	secrets := append([]string{c.key, c.sealKey, c.session}, c.provider.secrets...)
-	c.provider.mu.Unlock()
+	faults := c.provider.Faults()
+	secrets := append([]string{c.key, c.sealKey, c.session}, c.provider.Secrets()...)
 	for _, fault := range faults {
 		c.t.Error(fault)
 	}
@@ -416,7 +414,7 @@ func (c *cluster) withKey(method, path string, body any, status int, into any) {
 
 func (c *cluster) addAccount(name string) {
 	c.t.Helper()
-	c.api(http.MethodPost, "/api/v1/accounts", map[string]any{"kind": "claude", "method": "login", "credential": c.provider.signIn(name)},
+	c.api(http.MethodPost, "/api/v1/accounts", map[string]any{"kind": "claude", "method": "login", "credential": c.provider.SignIn(name)},
 		http.StatusCreated, nil)
 }
 
@@ -468,7 +466,7 @@ func (c *cluster) send(session, bearer, hold string) reply {
 		c.unexpected = append(c.unexpected, "a client got "+strconv.Itoa(response.StatusCode)+": "+string(body))
 		c.mu.Unlock()
 	}
-	return reply{status: response.StatusCode, account: c.provider.answeredBy(id), body: string(body)}
+	return reply{status: response.StatusCode, account: c.provider.AnsweredBy(id), body: string(body)}
 }
 
 // answers expects the session to be answered by the account.

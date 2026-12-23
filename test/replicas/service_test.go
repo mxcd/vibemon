@@ -6,6 +6,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/mxcd/vibemon/test/provider"
 )
 
 // An outage of the database for every replica: nothing answers meanwhile, and afterwards one is active
@@ -16,13 +18,13 @@ func TestOutageOfTheDatabase(t *testing.T) {
 			scenario(t)
 			c := newCluster(t, 3, "", "a")
 			c.answers("run", "a")
-			var held *barrier
+			var held *provider.Barrier
 			victim := make(chan reply, 1)
 			if during {
-				held = c.provider.hold(rotated, "a")
-				c.provider.revoke("a")
+				held = c.provider.Hold(provider.Rotated, "a")
+				c.provider.Revoke("a")
 				go func() { victim <- c.send("run", "", "") }()
-				held.await(t)
+				await(t, held)
 			}
 			replicas := c.all()
 			for _, r := range replicas {
@@ -30,7 +32,7 @@ func TestOutageOfTheDatabase(t *testing.T) {
 			}
 			eventually(t, "nobody is active", func() bool { return c.activeOne(nil) == nil })
 			if during {
-				held.release()
+				held.Release()
 				<-victim
 			}
 			if got := c.send("run", "", ""); got.status == http.StatusOK {
@@ -47,7 +49,7 @@ func TestOutageOfTheDatabase(t *testing.T) {
 			if during {
 				want = 1
 			}
-			if n := c.provider.refreshes("a"); n != want {
+			if n := c.provider.Refreshes("a"); n != want {
 				t.Errorf("%d calls of the token endpoint, want %d", n, want)
 			}
 		})
@@ -81,7 +83,7 @@ func (c *cluster) mint(label string) (id, token string) {
 	}
 	// The routes of lease tokens take an API key, not the browser.
 	c.withKey(http.MethodPost, "/api/v1/tokens", map[string]any{"label": label}, http.StatusCreated, &minted)
-	c.provider.keepSecret(minted.Token)
+	c.provider.KeepSecret(minted.Token)
 	return minted.ID, minted.Token
 }
 
@@ -111,16 +113,16 @@ func TestUsageAcrossChanges(t *testing.T) {
 	} {
 		ask(3)
 		name := fmt.Sprintf("long-%d", i)
-		long := c.provider.holdMessage(name)
+		long := c.provider.HoldMessage(name)
 		done := make(chan reply, 1)
 		go func() { done <- c.send("lease", token, name) }()
-		long.await(t)
+		await(t, long)
 		active := c.awaitActive(nil)
 		undo := change.do(active)
 		c.awaitActive(active)
 		ask(2)
 		undo()
-		long.release()
+		long.Release()
 		if got := <-done; got.status != http.StatusOK {
 			t.Fatalf("the long answer over %s: %+v", change.name, got)
 		}
@@ -140,13 +142,13 @@ func TestUsageAcrossChanges(t *testing.T) {
 func TestBoundsAcrossThreeProcesses(t *testing.T) {
 	scenario(t)
 	c := newCluster(t, 3, `{"drainSeconds":60,"runInflight":2,"userInflight":8}`, "a")
-	var streams []*barrier
+	var streams []*provider.Barrier
 	done := make(chan reply, 2)
 	for i := range 2 {
 		name := fmt.Sprintf("stream-%d", i)
-		held := c.provider.holdMessage(name)
+		held := c.provider.HoldMessage(name)
 		go func() { done <- c.send("bounded", "", name) }()
-		held.await(t)
+		await(t, held)
 		streams = append(streams, held)
 		active := c.awaitActive(nil)
 		active.signal(syscall.SIGTERM)
@@ -161,14 +163,14 @@ func TestBoundsAcrossThreeProcesses(t *testing.T) {
 	}
 	refused()
 	c.answers("another run", "a")
-	streams[0].release()
+	streams[0].Release()
 	if got := <-done; got.status != http.StatusOK {
 		t.Errorf("a stream over two changes: %+v", got)
 	}
 	if !within(30*time.Second, func() bool { return c.send("bounded", "", "").status == http.StatusOK }) {
 		t.Error("the run stays refused after one of its streams ended")
 	}
-	streams[1].release()
+	streams[1].Release()
 	if got := <-done; got.status != http.StatusOK {
 		t.Errorf("a stream over one change: %+v", got)
 	}

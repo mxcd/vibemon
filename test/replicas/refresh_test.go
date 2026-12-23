@@ -5,6 +5,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/mxcd/vibemon/test/provider"
 )
 
 // Every fault at every place of a refresh. The active replica is held there, the fault happens, and
@@ -13,46 +15,46 @@ import (
 
 var places = []struct {
 	name string
-	hold func(c *cluster, holder *replica) *barrier
+	hold func(c *cluster, holder *replica) *provider.Barrier
 }{
-	{"before the send", func(_ *cluster, holder *replica) *barrier { return holder.proxy.holdBeforeSend() }},
-	{"after the provider accepted", func(c *cluster, _ *replica) *barrier { return c.provider.hold(accepted, "a") }},
-	{"after the rotation", func(c *cluster, _ *replica) *barrier { return c.provider.hold(rotated, "a") }},
-	{"before the store", func(_ *cluster, holder *replica) *barrier { return holder.proxy.holdBeforeStore() }},
+	{"before the send", func(_ *cluster, holder *replica) *provider.Barrier { return holder.proxy.holdBeforeSend() }},
+	{"after the provider accepted", func(c *cluster, _ *replica) *provider.Barrier { return c.provider.Hold(provider.Accepted, "a") }},
+	{"after the rotation", func(c *cluster, _ *replica) *provider.Barrier { return c.provider.Hold(provider.Rotated, "a") }},
+	{"before the store", func(_ *cluster, holder *replica) *provider.Barrier { return holder.proxy.holdBeforeStore() }},
 }
 
 var faults = []struct {
 	name string
 	// apply does the fault to holder while it is held, and releases it.
-	apply func(c *cluster, holder *replica, held *barrier)
+	apply func(c *cluster, holder *replica, held *provider.Barrier)
 	lost  bool // the login is gone with the process
 }{
-	{name: "SIGKILL", lost: true, apply: func(c *cluster, holder *replica, held *barrier) {
+	{name: "SIGKILL", lost: true, apply: func(c *cluster, holder *replica, held *provider.Barrier) {
 		holder.signal(syscall.SIGKILL)
 		<-holder.exited
 		holder.proxy.cut() // what the proxy still holds of the process dies with it
-		held.release()
+		held.Release()
 		c.awaitActive(holder)
 	}},
-	{name: "SIGSTOP and SIGCONT", apply: func(c *cluster, holder *replica, held *barrier) {
+	{name: "SIGSTOP and SIGCONT", apply: func(c *cluster, holder *replica, held *provider.Barrier) {
 		holder.signal(syscall.SIGSTOP)
 		c.awaitActive(holder)
 		holder.signal(syscall.SIGCONT)
-		held.release()
+		held.Release()
 	}},
-	{name: "a cut database", apply: func(c *cluster, holder *replica, held *barrier) {
+	{name: "a cut database", apply: func(c *cluster, holder *replica, held *provider.Barrier) {
 		holder.proxy.cut()
 		c.awaitActive(holder)
-		held.release()
+		held.Release()
 		holder.proxy.restore()
 	}},
-	{name: "SIGTERM", apply: func(c *cluster, holder *replica, held *barrier) {
+	{name: "SIGTERM", apply: func(c *cluster, holder *replica, held *provider.Barrier) {
 		holder.signal(syscall.SIGTERM)
 		// A handover may wait for the call; it is let go either way.
 		if !within(3*time.Second, func() bool { return c.activeOne(holder) != nil }) {
 			c.t.Log("the handover waits for the refresh")
 		}
-		held.release()
+		held.Release()
 		c.awaitActive(holder)
 	}},
 }
@@ -70,10 +72,10 @@ func TestFaultDuringARefresh(t *testing.T) {
 				c.answers("victim", "a")
 
 				held := place.hold(c, holder)
-				c.provider.revoke("a")
+				c.provider.Revoke("a")
 				victim := make(chan reply, 1)
 				go func() { victim <- c.send("victim", "", "") }()
-				held.await(t)
+				await(t, held)
 				began := time.Now()
 				fault.apply(c, holder, held)
 				<-victim // cut, refused or answered: never 401, which check sees
@@ -90,7 +92,7 @@ func TestFaultDuringARefresh(t *testing.T) {
 				}
 				eventually(t, "the attempt is closed", func() bool { return c.count(`SELECT count(*) FROM logins WHERE attempt IS NOT NULL`) == 0 })
 				c.answers("after", "a")
-				if n := c.provider.refreshes("a"); n != 1 {
+				if n := c.provider.Refreshes("a"); n != 1 {
 					t.Errorf("%d calls of the token endpoint, want 1", n)
 				}
 			})
@@ -106,16 +108,16 @@ func TestAccountComesBackWhenAnotherProcessStoresItsPair(t *testing.T) {
 	holder := c.awaitActive(nil)
 	c.order("a", "b")
 	c.answers("victim", "a")
-	held := c.provider.hold(rotated, "a")
-	c.provider.revoke("a")
+	held := c.provider.Hold(provider.Rotated, "a")
+	c.provider.Revoke("a")
 	victim := make(chan reply, 1)
 	go func() { victim <- c.send("victim", "", "") }()
-	held.await(t)
+	await(t, held)
 	holder.signal(syscall.SIGTERM)
 	c.awaitActive(holder)
 	c.gap(time.Now(), "probe")
 	c.answers("meanwhile", "b") // the pair is not stored yet
-	held.release()
+	held.Release()
 	<-victim
 	eventually(t, "the pair is stored", func() bool { return c.count(`SELECT count(*) FROM logins WHERE attempt IS NOT NULL`) == 0 })
 	if !within(15*time.Second, func() bool {
