@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/mxcd/vibemon/internal/sharedstate/internal/sqlc"
 	"github.com/mxcd/vibemon/internal/state"
@@ -21,6 +22,9 @@ const (
 	stepDownAfter = 7 * time.Second
 	// slowRenewal: the database's time of a renewal longer under way than this is not taken over.
 	slowRenewal = time.Second
+	// tryFor bounds one try to become active: a connection that does not answer is dropped then. A win
+	// whose answer was lost runs out by itself.
+	tryFor = 5 * time.Second
 )
 
 // leading is what a process knows of its own time as the active one.
@@ -76,7 +80,13 @@ func (s *Store) BecomeActive(ctx context.Context, address, secret string) (bool,
 	if was {
 		return false, state.ErrNotActive
 	}
-	row, err := sqlc.New(s.renewal).BecomeActive(ctx, sqlc.BecomeActiveParams{Holder: s.holder, Address: address, Secret: secret})
+	ctx, cancel := context.WithTimeout(ctx, tryFor)
+	defer cancel()
+	var row sqlc.BecomeActiveRow
+	err := s.onRenewal(ctx, func(q *sqlc.Queries) (err error) {
+		row, err = q.BecomeActive(ctx, sqlc.BecomeActiveParams{Holder: s.holder, Address: address, Secret: secret})
+		return err
+	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -95,6 +105,28 @@ func (s *Store) BecomeActive(ctx context.Context, address, secret string) (bool,
 	s.leading.epoch = row.Epoch
 	s.leading.measured(began, row.Now.Time)
 	return true, nil
+}
+
+// onRenewal runs a statement on the connection of the renewals. One that did not answer is taken out
+// of the pool at once: closing it can take as long as it did not answer, and the next try needs its
+// place.
+func (s *Store) onRenewal(ctx context.Context, statement func(*sqlc.Queries) error) error {
+	conn, err := s.renewal.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	err = statement(sqlc.New(conn))
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		dropped := conn.Hijack()
+		go func() {
+			closing, cancel := context.WithTimeout(context.Background(), tryFor)
+			defer cancel()
+			_ = dropped.Close(closing)
+		}()
+		return err
+	}
+	conn.Release()
+	return err
 }
 
 // measured records a renewal that began at began and the database's time it answered. The first one
@@ -119,7 +151,11 @@ func (s *Store) Renew(ctx context.Context) error {
 	s.leading.mutex.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, stepDownAfter-RenewEvery)
 	defer cancel()
-	now, err := sqlc.New(s.renewal).StayActive(ctx, epoch)
+	var now pgtype.Timestamptz
+	err := s.onRenewal(ctx, func(q *sqlc.Queries) (err error) {
+		now, err = q.StayActive(ctx, epoch)
+		return err
+	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		s.StepDown()
 		return state.ErrNotActive
