@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -212,17 +213,23 @@ func TestStalledUploadsLeaveAStandbyItsSlots(t *testing.T) {
 		_, _ = fmt.Fprintf(conn, "POST /v1/messages HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{\"model\":", c.key)
 		stalled = append(stalled, conn)
 	}
-	for i, conn := range stalled {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		deadline, _ := ctx.Deadline()
-		_ = conn.SetReadDeadline(deadline)
-		if _, err := bufio.NewReader(conn).ReadString('\n'); err != nil {
-			if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
-				t.Errorf("upload %d is still held 15 s after it stopped", i)
+	// The admitted ones are answered once their body is late. One that was refused for want of a slot
+	// gets its answer only when its client goes on or goes: the server reads an unread body first.
+	var answered atomic.Int32
+	var reading sync.WaitGroup
+	for _, conn := range stalled {
+		reading.Go(func() {
+			_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+			if _, err := bufio.NewReader(conn).ReadString('\n'); err == nil {
+				answered.Add(1)
 			}
-		}
-		cancel()
+		})
 	}
+	reading.Wait()
+	if n := answered.Load(); n < 2 {
+		t.Errorf("%d stalled uploads were answered 10 s after they stopped, want those of both slots", n)
+	}
+	// With those four still open.
 	if status, err := through(); status != http.StatusOK {
 		t.Errorf("a request after the stalled uploads: %d %v", status, err)
 	}
