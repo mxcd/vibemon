@@ -6,6 +6,8 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/google/uuid"
+
 	"github.com/mxcd/vibemon/internal/database"
 	"github.com/mxcd/vibemon/internal/model"
 	"github.com/mxcd/vibemon/internal/repository"
@@ -135,5 +137,25 @@ func TestAnOrderThatCannotBeStoredNowIsBusy(t *testing.T) {
 	admin, _ := f.login(t, "ada", "ada@example.com", true)
 	if err := pool.SetOrder(admin, model.KindClaude, []string{"key:x"}); !errors.Is(err, model.ErrBusy) || errors.Is(err, model.ErrInvalid) {
 		t.Errorf("SetOrder: %v", err)
+	}
+}
+
+// The claim drops what the key had and names the new owner, or does neither: a process whose time ends
+// between the two would leave the account with nobody.
+func TestAClaimThatFailsKeepsTheOwnerThereWas(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db := testdatabase.Postgres(t)
+	f := newFixture(t, db)
+	_, accounts := f.pool(t, staleVault{})
+	_, bob := f.login(t, "bob", "bob@example.com", true)
+	if _, err := accounts.Claim(ctx, "key:x", bob.UserID.String(), *f.clock); err != nil {
+		t.Fatal(err)
+	}
+	err := db.Exclusive(ctx, func(ctx context.Context) error {
+		return claimFresh(ctx, db, accounts, "key:x", uuid.NewString(), *f.clock) // no such user
+	})
+	if owner, lookup := accounts.Owner(ctx, "key:x"); err == nil || lookup != nil || owner.UserID != bob.UserID.String() {
+		t.Errorf("claim: %v, the owner after it: %+v, %v", err, owner, lookup)
 	}
 }
