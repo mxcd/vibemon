@@ -4,12 +4,12 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -18,16 +18,51 @@ var secrets secretStore = keychain{}
 
 type keychain struct{}
 
+// securityTool is the only way to the keychain. A variable, so that the guard's test can put a program there that
+// records being run: a broken guard then shows, and reaches nothing.
+var securityTool = "/usr/bin/security"
+
+var errKeychainClosed = errors.New("the login keychain is closed to this process")
+
+// servesHere is set by OpenServe and never cleared: a server keeps its logins in its state directory.
+var servesHere atomic.Bool
+
+// keychainOpen is the first thing every function that runs securityTool asks. The login keychain holds the real
+// logins of the person at this Mac, and neither HOME nor VIBEMON_STATE leads away from it.
+func keychainOpen() error { return keychainRefusal(testing.Testing()) }
+
+// keychainRefusal says why not. Its texts avoid what security says of a missing item, and it matches no
+// fs.ErrNotExist: loadVault reads both as an empty vault, and the next save would replace every stored account.
+func keychainRefusal(testBinary bool) error {
+	reason := ""
+	switch {
+	case testBinary:
+		reason = "this is a test binary"
+	case servesHere.Load():
+		reason = "this process runs vibemon serve"
+	case replicaTest:
+		reason = "this build is for tests of several replicas"
+	case os.Getenv("VIBEMON_STATE") != "":
+		if _, err := os.Stat(filepath.Join(stateDir(), "serve.lock")); err == nil {
+			reason = "VIBEMON_STATE is a server's directory (" + stateDir() + ")"
+		}
+	}
+	if reason == "" {
+		return nil
+	}
+	return fmt.Errorf("%w: %s", errKeychainClosed, reason)
+}
+
 func (keychain) read(service string) (string, error) { return keychainRead(service) }
 
 func (keychain) write(service, secret string) error { return keychainWrite(service, secret) }
 
 // remove treats an item that is already gone as removed, like fileSecrets does a missing file.
 func (keychain) remove(service string) error {
-	if testing.Testing() {
-		return fmt.Errorf("keychain delete %q: %w", service, errNotInATest)
+	if err := keychainOpen(); err != nil {
+		return fmt.Errorf("keychain delete %q: %w", service, err)
 	}
-	cmd := exec.Command("/usr/bin/security", "delete-generic-password", "-s", service)
+	cmd := exec.Command(securityTool, "delete-generic-password", "-s", service)
 	var errb bytes.Buffer
 	cmd.Stderr = &errb
 	if err := cmd.Run(); err != nil && !strings.Contains(errb.String(), "could not be found") {
@@ -37,6 +72,9 @@ func (keychain) remove(service string) error {
 }
 
 func vaultDiscardHint() string {
+	if store, ok := secrets.(serveStore); ok {
+		return "`rm " + store.path(vaultService) + "`"
+	}
 	return "`security delete-generic-password -s " + vaultService + "`"
 }
 
@@ -58,20 +96,15 @@ func keychainAccount() (string, error) {
 	return u.Username, nil
 }
 
-// errNotInATest: the login keychain holds real logins and no HOME a test sets moves it, so no test binary of any
-// package gets to /usr/bin/security. To a test the keychain is empty and takes nothing; one that needs a vault puts a
-// file store in secrets.
-var errNotInATest = errors.New("a test does not touch the keychain")
-
 func keychainRead(service string) (string, error) {
-	if testing.Testing() {
-		return "", fmt.Errorf("keychain read %q: %w: %w", service, errNotInATest, fs.ErrNotExist)
+	if err := keychainOpen(); err != nil {
+		return "", fmt.Errorf("keychain read %q: %w", service, err)
 	}
 	acct, err := keychainAccount()
 	if err != nil {
 		return "", err
 	}
-	cmd := exec.Command("/usr/bin/security", "find-generic-password", "-s", service, "-a", acct, "-w")
+	cmd := exec.Command(securityTool, "find-generic-password", "-s", service, "-a", acct, "-w")
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Run(); err != nil {
@@ -86,8 +119,8 @@ func keychainRead(service string) (string, error) {
 // ends up storing an *empty* password. Trusting the exit code here would silently wipe the user's
 // Claude Code credentials. Verified writes are the only safe kind.
 func keychainWrite(service, secret string) error {
-	if testing.Testing() {
-		return fmt.Errorf("keychain write %q: %w", service, errNotInATest)
+	if err := keychainOpen(); err != nil {
+		return fmt.Errorf("keychain write %q: %w", service, err)
 	}
 	if secret == "" {
 		return fmt.Errorf("keychain write %q: refusing to store an empty secret", service)
@@ -105,7 +138,7 @@ func keychainWrite(service, secret string) error {
 	// exposes argv to the owning user, and Claude Code writes this same item the same way.
 	// Upgrade path if that ever stops being acceptable: SecItemAdd via cgo, but check first that a
 	// native call does not trip the item's keychain ACL.
-	cmd := exec.Command("/usr/bin/security",
+	cmd := exec.Command(securityTool,
 		"add-generic-password", "-U", "-a", acct, "-s", service, "-l", service, "-w", secret)
 	var errb bytes.Buffer
 	cmd.Stderr = &errb
