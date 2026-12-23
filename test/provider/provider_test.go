@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mxcd/vibemon/test/provider"
 )
@@ -53,5 +54,40 @@ func TestOverItsRoutes(t *testing.T) {
 	}
 	if len(report.Calls) != 3 || report.Calls[1].Digest != report.Calls[2].Digest || report.Calls[2].End.IsZero() {
 		t.Errorf("calls: %+v", report.Calls)
+	}
+}
+
+// The delay before the headers: the stand-in's own, and a request's, which wins.
+func TestThinksBeforeTheHeaders(t *testing.T) {
+	stand := provider.New()
+	stand.Think(200 * time.Millisecond)
+	server := httptest.NewServer(stand)
+	defer server.Close()
+	var login struct {
+		OAuth struct{ AccessToken string } `json:"claudeAiOauth"`
+	}
+	if err := json.Unmarshal([]byte(stand.SignIn("a")), &login); err != nil {
+		t.Fatal(err)
+	}
+	headers := func(said string) time.Duration {
+		t.Helper()
+		request, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/messages", strings.NewReader("{}"))
+		request.Header.Set("Authorization", "Bearer "+login.OAuth.AccessToken)
+		if said != "" {
+			request.Header.Set("X-Test-Think", said)
+		}
+		sent := time.Now()
+		response, err := server.Client().Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = response.Body.Close()
+		return time.Since(sent)
+	}
+	if took := headers(""); took < 200*time.Millisecond {
+		t.Errorf("the stand-in's own delay: the headers came after %s", took)
+	}
+	if took := headers("0s"); took >= 200*time.Millisecond {
+		t.Errorf("a request that says none: the headers came after %s", took)
 	}
 }
