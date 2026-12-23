@@ -549,10 +549,10 @@ What the server does for both:
 
 The menu bar app, a bare `vibemon` on Linux and `vibemon proxy` are not changed by it.
 
-> **One server, one volume, and the server alone holds its logins.** Refreshing a login ends the
+> **One server, and it alone holds its logins.** Refreshing a login ends the
 > refresh token that was used. `vibemon serve` refreshes every login it holds, so nothing else may:
 > run one replica, on one volume with one writer, and stop the old instance before the new one
-> starts. A login you give to a server must exist nowhere else: not in the vault of the menu bar
+> starts, or run [several replicas](#several-replicas-shared-mode), of which one is active. A login you give to a server must exist nowhere else: not in the vault of the menu bar
 > app, not in a Claude Code or codex home, not on a second server. Log in for the server in a
 > throwaway directory, pipe the file in, delete the directory. The same account on your laptop is
 > a login of its own.
@@ -899,13 +899,120 @@ usage not yet written to the database is kept in `runs.json` across the restart.
   With Docker: `docker run --rm -it -v vibemon-data:/data busybox:1.37`.
 - **Logins after a restore from a backup:** log in again (see the boxed paragraph above).
 
+### Several replicas (shared mode)
+
+With `VIBEMON_SEAL_KEYS` set, `serve` keeps its state sealed in PostgreSQL, needs no volume and runs as several
+replicas. **Exactly one is active**: it alone admits requests, refreshes and polls. The others stand by and pass every
+request on to it. When it ends or dies, another one becomes active. Without the variable `serve` works on files, as
+described above. More replicas add no throughput.
+
+#### Setting up
+
+You need:
+
+- **PostgreSQL** (tested with 18) with a **synchronous standby**: a failover that loses a commit can lose a login.
+- **At least two nodes.** The replicas spread over them; on one node the second pod stays `Pending`.
+- **The environment** of [Run it](#run-it) without `VIBEMON_STATE` and `VIBEMON_CODEX_HOMES`, plus:
+
+| Variable | Default | |
+|---|---|---|
+| `VIBEMON_SEAL_KEYS` | none | turns shared mode on: `id:base64`, several separated by commas, the first seals and all open. A key is `openssl rand -base64 32` |
+| `VIBEMON_PEER_LISTEN` | `:6664` | the port the replicas pass requests to each other on |
+| `VIBEMON_POD_IP` | none | required: the address the other replicas reach this one at |
+| `DATABASE_URL` | none | required, PostgreSQL |
+
+Keep the sealing keys apart from the database's backup: whoever has both has every account, and without the keys
+every account has to be signed in again.
+
+[`deploy/kubernetes-ha/`](deploy/kubernetes-ha) holds the manifests: two replicas, a disruption budget, the spread
+over nodes, a NetworkPolicy that opens the peer port between the replicas only, and the Secret's shape. Adjust the
+image tag, the host and the two namespace names, put the Secret `vibemon-env` in place, then
+`kubectl apply -k deploy/kubernetes-ha`. Scrape every pod, not the Service's address.
+
+#### Importing an installation with files
+
+The import takes the logins, keys, runs and spend of a server's state directory into PostgreSQL, once. **After it there
+is no way back that keeps the logins** (below). The old server's `DATABASE_URL` has to be the same PostgreSQL already:
+a `vibemon.db` in the state directory refuses the import. Accounts in a Mac's keychain cannot be imported; sign them
+in anew.
+
+1. Stop the old server: `kubectl -n vibemon scale deploy/vibemon --replicas 0`.
+2. Put the Secret with `VIBEMON_SEAL_KEYS` in place.
+3. Run [`import-job.yaml`](deploy/kubernetes-ha/import-job.yaml), first with `--check` added to its args: it reads and
+   seals everything and writes nothing. It needs a database the old server has migrated.
+4. Delete the Job, run it without `--check`, and read its log.
+5. `kubectl apply -k deploy/kubernetes-ha`.
+
+Outside Kubernetes the Job is `vibemon state import --state <dir> --codex-homes <dir>`. The import renames the files it
+has read to `*.imported`. One that broke off is run again; one that was completed changes nothing. It refuses while the
+old server runs, with logins that are still pending (`vibemon capture --pending` on the old server first), with two
+accounts that hold the same refresh token, with a link where a file or home belongs, and on a database that already
+holds accounts. Every imported login waits 60 s before its first refresh. Keep the old volume until the new
+installation has run for a while.
+
+#### Updating
+
+A new image tag, rolled out. A new replica is ready only when it can open and read the whole stored state with its own
+keys, so a wrong image or a missing sealing key stops the rollout and leaves the working replica alone. Two versions
+run beside each other during a rollout.
+
+Changing the sealing key takes three rollouts: add the new key **last** and roll out; put it **first** and roll out;
+remove the old one once `vibemon_seal_key_retirable` is 1.
+
+#### What a client sees
+
+| Event | Open streams | New requests |
+|---|---|---|
+| Rollout, node drain | go on on the old replica, up to `drainSeconds` | are held until the new active one has loaded the state |
+| The active process killed | are cut | are held until its 10 s have run out and the state is loaded |
+| A node lost | those through it are cut | the same; connections Kubernetes still sends to the node fail |
+| A standby stopped | end within `drainSeconds`, then are cut | reach another replica |
+| PostgreSQL away | go on, up to `drainSeconds` | 503, and soon the ingress's own error, since no replica is ready |
+
+A held request is answered 503 with `Retry-After` after 20 s at most. Dashboard sockets are closed at each of these and
+connect again. A cut stream has ended with status 200 and part of an answer; the next request of the run goes to the
+same account while it is usable.
+
+Measured with the cluster test (`test/kind/run.sh`: three nodes on one machine, a small state, short requests every
+200 ms), so take them as the order of magnitude and not as a promise: deleting the active pod, draining its node and
+five rollouts in a row lost no request, with about 1 s at most without an answer. Powering off the active node left up
+to 10 s without an answer, and a part of the connections kept failing until Kubernetes had taken the lost node's pod
+out of the Service.
+
+Nothing moves a pod back: after a node drain or loss both replicas may share a node. With more than two nodes they do
+not. `kubectl -n vibemon rollout restart deploy/vibemon` spreads them again.
+
+#### What refuses
+
+- `serve` without `VIBEMON_SEAL_KEYS` on a database that was imported: it would work beside the replicas' state.
+- `serve` with it but without `DATABASE_URL` or `VIBEMON_POD_IP`.
+- The command line's account verbs (and a bare `vibemon`) where `VIBEMON_SEAL_KEYS` is set: use the dashboard or
+  the API.
+- A login that was used already, or that another account holds: sign in again.
+- A second use of a refresh token: a refresh is written down before it is sent, and nobody else takes it over.
+
+#### The way back, and lost logins
+
+**There is no way back to files that keeps the logins:** the files hold refresh tokens that are spent. To go back,
+start on an empty volume and sign in to each account again; setup-tokens and API keys are entered again.
+
+A login is lost, and a person signs in to that one account once, in these cases:
+
+| Case | What you see |
+|---|---|
+| The active process is killed (SIGKILL, out of memory, lost node) during a call to the provider's token endpoint | once the access token has run out: "a refresh was interrupted: sign in again", and an alert. Runs move to other accounts |
+| It got a new pair, cannot reach the database, and is ended before it can | before: the alert that a login is not stored. **Do not end this replica**; bring the database back |
+| The provider renewed the login and its answer was lost | "sign in again" after the next try |
+
+A restored backup of the database makes every login refreshed since then unusable.
+
 ### Dashboard, health, metrics, alerts
 
 - **Dashboard:** with an IdP, `VIBEMON_PUBLIC_URL`. The desktop's loopback dashboard is off in the
   image; with `VIBEMON_WEB=127.0.0.1:6660` it runs too, read by
   `kubectl -n vibemon port-forward deploy/vibemon 6660:6660` and <http://localhost:6660>. No account
   is "active" on a server.
-- **`/healthz`:** 200 while the process serves.
+- **`/healthz`:** 200 while the process serves; it never asks the database.
 - **`/readyz`:** 200 when the vault can be read and, with an IdP, the database answers a ping
   within 3 s. "No usable account" does not make it unready; the admission's 503 says more.
 - **`/metrics`:** Prometheus text format. Label values come from closed sets: the harness (`claude`,
@@ -925,6 +1032,11 @@ usage not yet written to the database is kept in `runs.json` across the restart.
 | `vibemon_refresh_total{harness,outcome}` | counter | the server's login refreshes |
 | `vibemon_usage_tokens_total`, `vibemon_usage_cost_usd_total` | counters | metered tokens and cost |
 | `vibemon_usage_unpriced_tokens_total{harness}`, `vibemon_usage_unreadable_total{harness}` | counters | tokens of a model without a price (counted at the vendor's highest price), answers the meter could not read |
+| `vibemon_active` | gauge | [shared mode](#several-replicas-shared-mode), every replica: 1 on the active one. The gauges of accounts and runs come from it only |
+| `vibemon_active_changes_total` | counter | shared mode: changes of the active replica |
+| `vibemon_login_unstored` | gauge | shared mode: new pairs of tokens that are only in this replica's memory |
+| `vibemon_attempt_open_seconds`, `vibemon_seal_key_retirable` | gauges | shared mode, the active one: the age of the oldest open refresh; 1 when the old sealing key can be removed |
+| `vibemon_forward_wait_seconds` | summary | shared mode: how long passed requests were held |
 | `vibemon_state_reset_total{file}` | counter | state files set aside at start because they did not parse |
 | `vibemon_http_requests_total{route,method,status}`, `vibemon_http_request_duration_seconds{route,method}`, `vibemon_http_requests_in_flight` | counter, histogram, gauge | with an IdP: the dashboard's and the API's requests by route template |
 
@@ -938,6 +1050,7 @@ Alert rules: [`deploy/prometheus/rules.yml`](deploy/prometheus/rules.yml), teste
   the codex one on a server without a codex endpoint. It fires too while the target is down.
 - **`VibemonUnpricedModel`:** the unpriced tokens grew in the last hour, or their series appeared.
 - **`VibemonStateReset`:** `vibemon_state_reset_total > 0`, until the next restart.
+- **`VibemonNoActiveReplica`**, **`VibemonLoginNotStored`**, **`VibemonRefreshInterrupted`:** shared mode.
 
 The server's counters start again at every restart, and a counter whose first sample is already
 above 0 shows no `increase()`. The rules on rare counters are written for that.
