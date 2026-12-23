@@ -616,10 +616,10 @@ reports) is refused with what replaced them.
 | `listen` | `:6661` | the public listener: both harnesses, the dashboard and its API; `VIBEMON_LISTEN` replaces it (the image sets it) |
 | `ops` | `:6663` | `/healthz`, `/readyz`, `/metrics`; never behind the ingress; `VIBEMON_OPS_LISTEN` replaces it (the image sets it) |
 | `runsPerAccount` | 3 | live runs per subscription account before the next one is used; 0 means no bound; a key account has none |
-| `runInflight` | 16 | requests of one run (a key's session, a lease token) in flight at once; above it 429 with `Retry-After: 1` |
+| `runInflight` | 16 | requests of one run (a key's session, a lease token) in flight at once; above it 429 with `Retry-After: 1`. In [shared mode](#several-replicas-shared-mode) the bounds count the requests of the answering process only |
 | `userInflight` | 16 | requests of one user's keys in flight together (not its lease tokens'); above it 429 |
 | `keyRuns` | 32 | live sessions one API key keeps (a session is live for 30 minutes after its last request); a new one above it gets 429 "too many sessions of this API key" |
-| `maxInflight` | 64 | requests in flight on the listener; above it 503. Times the largest body (32 MiB) it bounds memory |
+| `maxInflight` | 64 | requests in flight on the listener; above it 503. The memory limit follows from it ([below](#memory)) |
 | `drainSeconds` | 100 | how long SIGTERM waits for streams before it closes them |
 | `bodySeconds` | 60 | how long a request's body may take to arrive after its headers; then 408 |
 | `pricesFile` | empty | replaces the embedded `prices.json` |
@@ -629,6 +629,17 @@ reports) is refused with what replaced them.
 Their defaults need no file. A user keeps at most 256 live lease tokens.
 Above the server's bound a request gets 503, above the others 429, and the client retries. A request's body has `bodySeconds` (60) from its headers to
 arrive, or the request ends with 408; the answer then streams for as long as it takes.
+
+#### Memory
+
+Bodies are kept for a resend, so the memory limit follows from `maxInflight`:
+
+    limit = maxInflight x 40 MiB + 512 MiB
+
+(32 MiB is the largest body, the rest is what Go needs to read it), with `GOMEMLIMIT` at about 90 % of the limit. For
+the default of 64 that is 3 GiB with `GOMEMLIMIT=2700MiB`, as the manifests set it. A smaller machine needs a smaller
+`maxInflight`: 1 GiB goes with 12. It matters beyond the restart: a process killed for lack of memory during a refresh
+of a login can lose that login. The figures are calculated, not measured.
 
 ### Spreading the weekly windows of ChatGPT logins
 
@@ -743,7 +754,7 @@ Admins manage pools in a browser session only, never with a key: `GET /api/v1/po
 `POST /api/v1/pools` `{name, title}` (a name is 1 to 63 of a-z, 0-9 and `-`), `PUT` and `DELETE
 /api/v1/pools/{id}`, `PUT` and `DELETE /api/v1/pools/{id}/accounts/{accountId}` and
 `.../keys/{keyId}`. The ids are in the answer of `settings`: a pool made again under an old name is
-another pool.
+another pool. A new key names its pools the same way, by id: `POST /api/v1/keys` `{name, scopes, pools}`.
 
 #### Going back to a version without named pools
 
@@ -925,7 +936,8 @@ Keep the sealing keys apart from the database's backup: whoever has both has eve
 every account has to be signed in again.
 
 [`deploy/kubernetes-ha/`](deploy/kubernetes-ha) holds the manifests: two replicas, a disruption budget, the spread
-over nodes, a NetworkPolicy that opens the peer port between the replicas only, and the Secret's shape. Adjust the
+over nodes, a NetworkPolicy that opens the peer port between the replicas only, the memory limit that goes with
+`maxInflight` ([Memory](#memory)) and the Secret's shape. Adjust the
 image tag, the host and the two namespace names, put the Secret `vibemon-env` in place, then
 `kubectl apply -k deploy/kubernetes-ha`. Scrape every pod, not the Service's address.
 
@@ -963,15 +975,24 @@ remove the old one once `vibemon_seal_key_retirable` is 1.
 
 | Event | Open streams | New requests |
 |---|---|---|
-| Rollout, node drain | go on on the old replica, up to `drainSeconds` | are held until the new active one has loaded the state |
+| Rollout, node drain | go on on the old replica, up to `drainSeconds`; no request it took is cut before that | are held until the new active one has loaded the state |
 | The active process killed | are cut | are held until its 10 s have run out and the state is loaded |
 | A node lost | those through it are cut | the same; connections Kubernetes still sends to the node fail |
 | A standby stopped | end within `drainSeconds`, then are cut | reach another replica |
 | PostgreSQL away | go on, up to `drainSeconds` | 503, and soon the ingress's own error, since no replica is ready |
 
+A replica that was told to end, a standby too, is not ready from then on and keeps its public listener for 5 s,
+passing requests on, so that none finds it gone before Kubernetes has taken it out of the Service. It exits only when
+nothing would be lost with it: no refresh of its own is running or still open in the database, and no pair of tokens is
+unstored.
+
 A held request is answered 503 with `Retry-After` after 20 s at most. Dashboard sockets are closed at each of these and
 connect again. A cut stream has ended with status 200 and part of an answer; the next request of the run goes to the
 same account while it is usable.
+
+The bounds per run and per user count the requests of the answering process only: during a change of the active replica
+a user can have up to the bound on the old one and again on the new one. So a 429 "too many requests" always means the
+client's own requests. A login whose refresh is open at another process is asked about again every 5 s.
 
 Measured with the cluster test (`test/kind/run.sh`: three nodes on one machine, a small state, short requests every
 200 ms), so take them as the order of magnitude and not as a promise: deleting the active pod, draining its node and
