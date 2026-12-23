@@ -46,3 +46,21 @@ groups:
       # accounts whose month's spend restarted at 0. Fires until the next restart.
       - alert: VibemonStateReset
         expr: vibemon_state_reset_total > 0
+
+      # Several replicas (deploy/kubernetes-ha); a single server has none of these series.
+      # No replica is active: nothing is served. A handover takes seconds.
+      - alert: VibemonNoActiveReplica
+        expr: max by (job) (vibemon_active) == 0
+        for: 1m
+
+      # A new pair of tokens is only in the memory of this replica: the database did not take it. Do not end the
+      # replica; bring the database back.
+      - alert: VibemonLoginNotStored
+        expr: vibemon_login_unstored > 0
+        for: 1m
+
+      # A refresh call takes 20 s at most. An older open one was left by a replica that is gone, or waits to be
+      # stored (VibemonLoginNotStored). If the first: once the access token has expired, sign in again.
+      - alert: VibemonRefreshInterrupted
+        expr: vibemon_attempt_open_seconds > 60
+        for: 1m

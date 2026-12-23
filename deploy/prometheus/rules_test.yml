@@ -60,3 +60,34 @@ tests:
         alertname: VibemonUnpricedModel
         exp_alerts:
           - exp_labels: {harness: claude}
+  # Both replicas stand by. One of them active: quiet.
+  - interval: 1m
+    input_series:
+      - series: 'vibemon_active{job="vibemon",instance="a:6663"}'
+        values: '1x5 0x10'
+      - series: 'vibemon_active{job="vibemon",instance="b:6663"}'
+        values: '0x15'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: VibemonNoActiveReplica
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: VibemonNoActiveReplica
+        exp_alerts:
+          - exp_labels: {job: vibemon}
+  # A pair the database did not take, and a refresh nobody ended.
+  - interval: 1m
+    input_series:
+      - series: 'vibemon_login_unstored{instance="a:6663"}'
+        values: '1x10'
+      - series: 'vibemon_attempt_open_seconds{instance="a:6663"}'
+        values: '0+60x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: VibemonLoginNotStored
+        exp_alerts:
+          - exp_labels: {instance: "a:6663"}
+      - eval_time: 5m
+        alertname: VibemonRefreshInterrupted
+        exp_alerts:
+          - exp_labels: {instance: "a:6663"}
