@@ -1,0 +1,175 @@
+package replicas_test
+
+import (
+	"fmt"
+	"net/http"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// An outage of the database for every replica: nothing answers meanwhile, and afterwards one is active
+// again and the stored login works, also the one whose new pair came while the database was away.
+func TestOutageOfTheDatabase(t *testing.T) {
+	for _, during := range []bool{false, true} {
+		t.Run(fmt.Sprintf("during a refresh %v", during), func(t *testing.T) {
+			scenario(t)
+			c := newCluster(t, 3, "", "a")
+			c.answers("run", "a")
+			var held *barrier
+			victim := make(chan reply, 1)
+			if during {
+				held = c.provider.hold(rotated, "a")
+				c.provider.revoke("a")
+				go func() { victim <- c.send("run", "", "") }()
+				held.await(t)
+			}
+			replicas := c.all()
+			for _, r := range replicas {
+				r.proxy.cut()
+			}
+			eventually(t, "nobody is active", func() bool { return c.activeOne(nil) == nil })
+			if during {
+				held.release()
+				<-victim
+			}
+			if got := c.send("run", "", ""); got.status == http.StatusOK {
+				t.Errorf("answered without a database: %+v", got)
+			}
+			began := time.Now()
+			for _, r := range replicas {
+				r.proxy.restore()
+			}
+			// The replica that was active ends: a process is active once at most.
+			t.Logf("new requests answered again %s after the database came back", c.gap(began, "run"))
+			c.answers("run", "a")
+			want := 0
+			if during {
+				want = 1
+			}
+			if n := c.provider.refreshes("a"); n != want {
+				t.Errorf("%d calls of the token endpoint, want %d", n, want)
+			}
+		})
+	}
+}
+
+// labelUsage is what the API says of a label's usage.
+type labelUsage struct {
+	Final     bool  `json:"final"`
+	Unmetered int64 `json:"unmetered"`
+	Entries   []struct {
+		Kind   string `json:"kind"`
+		Tokens int64  `json:"tokens"`
+	} `json:"entries"`
+}
+
+func (u labelUsage) tokens(kind string) (n int64) {
+	for _, e := range u.Entries {
+		if e.Kind == kind {
+			n += e.Tokens
+		}
+	}
+	return n
+}
+
+func (c *cluster) mint(label string) (id, token string) {
+	c.t.Helper()
+	var minted struct {
+		ID    string `json:"id"`
+		Token string `json:"token"`
+	}
+	// The routes of lease tokens take an API key, not the browser.
+	c.withKey(http.MethodPost, "/api/v1/tokens", map[string]any{"label": label}, http.StatusCreated, &minted)
+	c.provider.keepSecret(minted.Token)
+	return minted.ID, minted.Token
+}
+
+// Every answer is counted once, across handovers, a cut database and a woken process: those that ended
+// before the change and the long one that ends after it.
+func TestUsageAcrossChanges(t *testing.T) {
+	scenario(t)
+	c := newCluster(t, 4, `{"drainSeconds":60}`, "a")
+	_, token := c.mint("job")
+	answers := 0
+	ask := func(n int) {
+		t.Helper()
+		for range n {
+			if got := c.send("lease", token, ""); got.status != http.StatusOK {
+				t.Fatalf("a request: %+v", got)
+			}
+			answers++
+		}
+	}
+	for i, change := range []struct {
+		name string
+		do   func(active *replica) (undo func())
+	}{
+		{"a handover", func(r *replica) func() { r.signal(syscall.SIGTERM); return func() {} }},
+		{"a woken process", func(r *replica) func() { r.signal(syscall.SIGSTOP); return func() { r.signal(syscall.SIGCONT) } }},
+		{"a cut database", func(r *replica) func() { r.proxy.cut(); return r.proxy.restore }},
+	} {
+		ask(3)
+		name := fmt.Sprintf("long-%d", i)
+		long := c.provider.holdMessage(name)
+		done := make(chan reply, 1)
+		go func() { done <- c.send("lease", token, name) }()
+		long.await(t)
+		active := c.awaitActive(nil)
+		undo := change.do(active)
+		c.awaitActive(active)
+		ask(2)
+		undo()
+		long.release()
+		if got := <-done; got.status != http.StatusOK {
+			t.Fatalf("the long answer over %s: %+v", change.name, got)
+		}
+		answers++
+	}
+	var usage labelUsage
+	complete := func() bool {
+		c.withKey(http.MethodGet, "/api/v1/usage?label=job", nil, http.StatusOK, &usage)
+		return usage.tokens("input") >= int64(10*answers)
+	}
+	if !within(45*time.Second, complete) || usage.tokens("input") != int64(10*answers) || usage.tokens("output") != int64(5*answers) || usage.Unmetered != 0 {
+		t.Errorf("usage of %d answers: %+v", answers, usage)
+	}
+}
+
+// The bounds of a run hold while its streams lie with processes that are no longer active.
+func TestBoundsAcrossThreeProcesses(t *testing.T) {
+	scenario(t)
+	c := newCluster(t, 3, `{"drainSeconds":60,"runInflight":2,"userInflight":8}`, "a")
+	var streams []*barrier
+	done := make(chan reply, 2)
+	for i := range 2 {
+		name := fmt.Sprintf("stream-%d", i)
+		held := c.provider.holdMessage(name)
+		go func() { done <- c.send("bounded", "", name) }()
+		held.await(t)
+		streams = append(streams, held)
+		active := c.awaitActive(nil)
+		active.signal(syscall.SIGTERM)
+		c.awaitActive(active)
+	}
+	// Two processes are retiring, each with one stream; the third is active.
+	refused := func() {
+		t.Helper()
+		if got := c.send("bounded", "", ""); got.status != http.StatusTooManyRequests && got.status != http.StatusServiceUnavailable {
+			t.Errorf("a third request of the run: %+v", got)
+		}
+	}
+	refused()
+	c.answers("another run", "a")
+	streams[0].release()
+	if got := <-done; got.status != http.StatusOK {
+		t.Errorf("a stream over two changes: %+v", got)
+	}
+	if !within(30*time.Second, func() bool { return c.send("bounded", "", "").status == http.StatusOK }) {
+		t.Error("the run stays refused after one of its streams ended")
+	}
+	streams[1].release()
+	if got := <-done; got.status != http.StatusOK {
+		t.Errorf("a stream over one change: %+v", got)
+	}
+}
