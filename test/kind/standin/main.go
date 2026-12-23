@@ -23,6 +23,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/mxcd/vibemon/internal/oidctest"
+	"github.com/mxcd/vibemon/test/provider"
 )
 
 const usage = "usage: standin oidc|provider|key|load|get [flags]"
@@ -44,6 +45,7 @@ func run(args []string) error {
 	listen := flags.String("listen", ":8080", "oidc, provider: the address to listen on")
 	issuer := flags.String("issuer", "", "oidc: the URL the issuer calls itself")
 	server := flags.String("server", "", "key, load: vibemon's public URL")
+	signInAt := flags.String("provider", "", "key: the model provider's URL")
 	key := flags.String("key", "", "load: the API key to send with")
 	every := flags.Duration("every", 200*time.Millisecond, "load: the time between two requests")
 	if err := flags.Parse(args[1:]); err != nil {
@@ -67,9 +69,9 @@ func run(args []string) error {
 		}
 		select {}
 	case "provider":
-		return provider(*listen)
+		return http.ListenAndServe(*listen, provider.New())
 	case "key":
-		return setUp(*server)
+		return setUp(*server, *signInAt)
 	case "load":
 		load(*server, *key, *every)
 		return nil
@@ -139,7 +141,7 @@ func signIn(server string) (*http.Client, error) {
 }
 
 // setUp adds the made-up accounts as an admin and prints a new API key with the inference scope.
-func setUp(server string) error {
+func setUp(server, provider string) error {
 	client, err := signIn(server)
 	if err != nil {
 		return err
@@ -163,11 +165,14 @@ func setUp(server string) error {
 		}
 		return json.Unmarshal(got, answer)
 	}
-	login := fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"made-up-access","refreshToken":"made-up-refresh",`+
-		`"expiresAt":%d,"scopes":["user:inference","user:profile"]}}`, time.Now().Add(8*time.Hour).UnixMilli())
+	// The provider's own word on who signs in: a login it can tell apart and renew.
+	status, login, err := send(client, http.MethodPost, provider+"/test/signin?name=login", nil, nil)
+	if err != nil || status != http.StatusOK {
+		return errors.Join(err, fmt.Errorf("sign-in at the provider: %d %s", status, login))
+	}
 	for _, account := range []map[string]any{
-		{"kind": "claude", "method": "key", "name": "made-up-key", "credential": "sk-ant-api03-made-up"},
-		{"kind": "claude", "method": "login", "credential": login},
+		{"kind": "claude", "method": "key", "name": "made-up-key", "credential": "sk-ant-api03-made-up-kind"},
+		{"kind": "claude", "method": "login", "credential": string(login)},
 	} {
 		if err := post("/api/v1/accounts", account, nil); err != nil {
 			return err

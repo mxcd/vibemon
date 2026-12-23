@@ -193,7 +193,7 @@ in_traefik() {
     --overrides="{\"spec\":{$on_control_plane}}" -- "$@" >/dev/null
 }
 
-in_traefik setup key -server "$public"
+in_traefik setup key -server "$public" -provider "$provider"
 eventually 120 "the accounts and the key are made" \
   sh -c "kubectl --context kind-$name -n traefik get pod setup -o jsonpath='{.status.phase}' | grep -qE 'Succeeded|Failed'"
 key=$(k -n traefik logs setup | tail -1)
@@ -339,4 +339,11 @@ k -n vibemon rollout undo deployment/vibemon
 k -n vibemon rollout status deployment/vibemon --timeout=10m
 eventually 300 "settled after the way back" settled
 
+# The provider counts every use of a login: a second call with one signs a person out.
+faults=$(k -n monitoring exec deployment/probe -- /standin get "$provider/test/report" | grep -o '"faults":[^]]*]*')
+say "the provider's faults over the whole run: $faults"
+case $faults in
+  '"faults":null'*) ;;
+  *) exit 1 ;;
+esac
 say "all scenarios ran"
