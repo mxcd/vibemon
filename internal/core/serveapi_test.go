@@ -373,24 +373,20 @@ func TestALoginThatExpiresDuringTheLookupIsRefused(t *testing.T) {
 	}
 }
 
+// fullDisk takes no write of a secret.
+type fullDisk struct{ secretStore }
+
+func (fullDisk) write(string, string) error { return errors.New("disk full") }
+
 // Codex's review of round 6: an adopt that wrote over a home's login and then failed to register
 // the account puts the login it found back, so a failed add never costs the server that login.
 func TestAFailedAdoptPutsTheHomesLoginBack(t *testing.T) {
 	s := quietServe(t)
 	homes := codexHomes(t)
-	calls := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		calls++
-		if calls > 1 { // the identification passes, the registration after the write fails
-			w.WriteHeader(http.StatusBadGateway)
-			return
-		}
-		fmt.Fprint(w, `{"email":"moved@x.io","plan_type":"pro","rate_limit":{}}`)
-	}))
-	t.Cleanup(srv.Close)
-	old := codexUsageURL
-	codexUsageURL = srv.URL
-	t.Cleanup(func() { codexUsageURL = old })
+	usageByToken(t, map[string]string{"tok-1": "moved@x.io"})
+	files := secrets
+	secrets = fullDisk{files} // the registration after the write fails
+	t.Cleanup(func() { secrets = files })
 	path := filepath.Join(homes, "moved@x.io", "auth.json")
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
