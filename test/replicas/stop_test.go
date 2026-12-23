@@ -13,9 +13,6 @@ import (
 	"time"
 )
 
-// thinking is how long the provider takes to the headers of every fourth session's requests.
-const thinking = 2500 * time.Millisecond
-
 // A planned stop loses no request: two replicas answer a steady stream, one is told to stop, another
 // takes its place, and so on, in turn the active one and the standby. VIBEMON_REPLICAS_STOPS sets how
 // many stops each of the clusters makes.
@@ -37,7 +34,8 @@ type lost struct {
 	to            string // what the replica it was sent to was at the last stop
 	status        int
 	after, lasted time.Duration // after the last SIGTERM, to the answer
-	thought       bool
+	slow          bool // the provider takes 1 to 5 s to the headers
+	seen          bool // the provider got the request
 	body          string
 }
 
@@ -56,7 +54,7 @@ func stopUnderLoad(t *testing.T, stops int) {
 	client := &http.Client{Timeout: 45 * time.Second, Transport: direct}
 	for worker := range 24 {
 		sessions.Go(func() {
-			thought := worker%4 == 0
+			slow := worker%2 == 0
 			for n := 0; ; n++ {
 				select {
 				case <-done:
@@ -71,8 +69,10 @@ func stopUnderLoad(t *testing.T, stops int) {
 				request.Header.Set("Authorization", "Bearer "+c.key)
 				request.Header.Set("Content-Type", "application/json")
 				request.Header.Set("X-Claude-Code-Session-Id", "stream-"+strconv.Itoa(worker))
-				if thought {
-					request.Header.Set("X-Test-Think", thinking.String())
+				id := "stop-" + strconv.Itoa(worker) + "-" + strconv.Itoa(n)
+				request.Header.Set("X-Test-Id", id)
+				if slow { // spread over 1 to 5 s; the others take the stand-in's own delay
+					request.Header.Set("X-Test-Think", (time.Second + time.Duration((worker*131+n*977)%4000)*time.Millisecond).String())
 				}
 				sent := time.Now()
 				response, err := client.Do(request)
@@ -91,7 +91,7 @@ func stopUnderLoad(t *testing.T, stops int) {
 				if to == stopped {
 					role = "the stopped " + stoppedAs
 				}
-				losses = append(losses, lost{to: role, status: response.StatusCode, thought: thought,
+				losses = append(losses, lost{to: role, status: response.StatusCode, slow: slow, seen: c.provider.AnsweredBy(id) != "",
 					after: sent.Sub(stoppedAt).Round(time.Millisecond), lasted: time.Since(sent).Round(time.Millisecond),
 					body: strings.TrimSpace(string(body))})
 				mu.Unlock()
@@ -137,9 +137,10 @@ func stopUnderLoad(t *testing.T, stops int) {
 	t.Logf("%d stops, %d answers, %d of them not 200", stops, answered.Load(), len(losses))
 	kinds := map[string]int{}
 	for _, l := range losses {
-		kind := l.to + ", slow provider " + strconv.FormatBool(l.thought) + ": " + strconv.Itoa(l.status) + " " + l.body
+		kind := l.to + ", slow " + strconv.FormatBool(l.slow) + ", the provider got it " + strconv.FormatBool(l.seen) +
+			": " + strconv.Itoa(l.status) + " " + l.body
 		if kinds[kind]++; kinds[kind] <= 3 {
-			t.Errorf("%s (sent %s after SIGTERM, answered after %s, slow provider %v)", kind, l.after, l.lasted, l.thought)
+			t.Errorf("%s (sent %s after SIGTERM, answered after %s)", kind, l.after, l.lasted)
 		}
 	}
 	said := map[string]int{}

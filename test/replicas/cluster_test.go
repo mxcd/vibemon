@@ -32,6 +32,10 @@ import (
 
 const admin = "ada"
 
+// firstByte is how long the provider takes to the headers of an answer, as a real one does, unless a
+// request says otherwise: a change of the active process meets requests that have no answer yet.
+const firstByte = 300 * time.Millisecond
+
 // manyRuns is the configuration of a scenario that opens sessions until something happens: a key keeps
 // only so many runs, 32 by default, and every further one is answered 429.
 const manyRuns = `{"drainSeconds":20,"keyRuns":100000}`
@@ -103,6 +107,7 @@ func newCluster(t *testing.T, n int, config string, accounts ...string) *cluster
 	_, _ = rand.Read(random)
 	c := &cluster{t: t, provider: newProvider(t), database: testdatabase.PostgresURL(t),
 		sealKey: base64.StdEncoding.EncodeToString(random)}
+	c.provider.Think(firstByte)
 	_, _ = rand.Read(random)
 	c.session = base64.StdEncoding.EncodeToString(random)
 	issuer, err := oidctest.Start("vibemon", oidctest.User{Subject: admin, Email: "ada@example.com", EmailVerified: true, Name: "Ada Lovelace"})
