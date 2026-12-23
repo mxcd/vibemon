@@ -57,3 +57,14 @@ func TestImportRefusesTheUsersOwnDirectories(t *testing.T) {
 	}
 	source.Close()
 }
+
+// A process without a home must not take the directory it runs in for one.
+func TestAnEmptyHomeIsNoHome(t *testing.T) {
+	t.Setenv("HOME", "")
+	before := systemHome
+	systemHome = func() (string, error) { return "", nil }
+	t.Cleanup(func() { systemHome = before })
+	if homes := userHomes(); len(homes) != 0 {
+		t.Errorf("homes: %q", homes)
+	}
+}

@@ -97,7 +97,8 @@ func userHomes() []string {
 	if home, err := systemHome(); err == nil {
 		homes = append(homes, home)
 	}
-	return homes
+	// without a home a directory of it would be a relative path, one of wherever this runs
+	return slices.DeleteFunc(homes, func(home string) bool { return home == "" })
 }
 
 // within reports whether dir is of, or lies in it: it or one of its parents is that directory, by
