@@ -2,13 +2,16 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	livewireclient "github.com/govengers/livewire/client"
 
 	"github.com/mxcd/vibemon/internal/controller"
@@ -413,5 +416,141 @@ func TestDatabaseAwayIsNot401(t *testing.T) {
 	}
 	if _, err := admission.PoolAccounts(ctx, "x"); err == nil {
 		t.Error("accounts of a pool without a database")
+	}
+}
+
+// settingsSocket subscribes the browser session to the settings page's live read and answers a wait
+// for a push of which holds is true. The Go client of livewire takes API keys only, which may not read
+// this, so the frames are spoken here.
+func settingsSocket(t *testing.T, c *caller) func(t *testing.T, holds func(s settings) bool) {
+	t.Helper()
+	address, err := url.Parse(c.app.server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	header := http.Header{"Origin": {c.app.server.URL}}
+	for _, cookie := range c.client.Jar.Cookies(address) {
+		header.Add("Cookie", cookie.String())
+	}
+	connection, response, err := websocket.DefaultDialer.DialContext(t.Context(), "ws://"+address.Host+controller.BasePath+"/socket", header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = response.Body.Close()
+	t.Cleanup(func() { _ = connection.Close() })
+	if err := connection.WriteJSON(map[string]string{"id": "1", "op": "subscribe", "target": "namedPoolSettings"}); err != nil {
+		t.Fatal(err)
+	}
+	return func(t *testing.T, holds func(s settings) bool) {
+		t.Helper()
+		last := ""
+		_ = connection.SetReadDeadline(time.Now().Add(15 * time.Second))
+		for {
+			var frame struct {
+				Kind    string          `json:"kind"`
+				Payload json.RawMessage `json:"payload"`
+				Error   json.RawMessage `json:"error"`
+			}
+			if err := connection.ReadJSON(&frame); err != nil {
+				t.Fatalf("no push showed the change (%v); the last one: %s", err, last)
+			}
+			if frame.Error != nil || frame.Kind == "error" {
+				t.Fatalf("the live read failed: %s %s", frame.Error, frame.Payload)
+			}
+			if frame.Kind == "" {
+				continue // the answer to the subscribe
+			}
+			last = string(frame.Payload)
+			var s settings
+			if err := json.Unmarshal(frame.Payload, &s); err != nil {
+				t.Fatal(err)
+			}
+			if holds(s) {
+				return
+			}
+		}
+	}
+}
+
+// The settings page shows what its live read pushes and reloads nothing by itself: every kind of
+// change must push, made through the API or in the vault alone.
+func TestPoolSettingsFollowEveryChange(t *testing.T) {
+	app := startTestApplication(t, "")
+	ada := app.signIn(t, "ada")
+	shows := settingsSocket(t, ada)
+	shows(t, func(s settings) bool { return len(s.Pools) == 0 && len(s.Accounts) == 2 })
+
+	var keyID, filing string
+	add := map[string]any{"kind": "claude", "method": "key", "credential": "sk-ant-api-x", "name": "ci"}
+	filed := func(s settings) string {
+		for _, account := range s.Accounts {
+			if account.Name == "ci" {
+				return account.ID
+			}
+		}
+		return ""
+	}
+	for _, step := range []struct {
+		name   string
+		change func(t *testing.T)
+		holds  func(s settings) bool
+	}{
+		{"a pool made", func(t *testing.T) { ada.makePool("fast") },
+			func(s settings) bool { return len(s.Pools) == 1 }},
+		{"a pool renamed", func(t *testing.T) {
+			ada.expect(http.MethodPut, "/api/v1/pools/fast", map[string]any{"title": "Faster"}, http.StatusOK)
+		}, func(s settings) bool { return len(s.Pools) == 1 && s.Pools[0].Title == "Faster" }},
+		{"an account added to the vault", func(t *testing.T) {
+			ada.must(http.MethodPost, "/api/v1/accounts", add, http.StatusCreated, nil)
+		}, func(s settings) bool { filing = filed(s); return filing != "" }},
+		{"an account put into a pool", func(t *testing.T) {
+			ada.expect(http.MethodPut, "/api/v1/pools/fast/accounts/"+filing, nil, http.StatusNoContent)
+		}, func(s settings) bool { return len(s.Pools) == 1 && len(s.Pools[0].Accounts) == 1 }},
+		{"an account that is ready no more", func(t *testing.T) {
+			until := time.Now().Add(time.Hour)
+			app.pool.mutex.Lock()
+			for i := range app.pool.accounts {
+				app.pool.accounts[i].BenchedUntil = &until
+			}
+			app.pool.mutex.Unlock()
+			app.pool.changed()
+		}, func(s settings) bool {
+			return len(s.Pools) == 1 && s.Pools[0].Kinds[0].Accounts == 1 && s.Pools[0].Kinds[0].Ready == 0
+		}},
+		{"an account taken out of a pool", func(t *testing.T) {
+			ada.expect(http.MethodDelete, "/api/v1/pools/fast/accounts/"+filing, nil, http.StatusNoContent)
+		}, func(s settings) bool { return len(s.Pools) == 1 && len(s.Pools[0].Accounts) == 0 }},
+		{"an account removed", func(t *testing.T) {
+			ada.expect(http.MethodDelete, "/api/v1/accounts/key:ci", nil, http.StatusNoContent)
+		}, func(s settings) bool { return filed(s) == "" }},
+		{"an account filed again", func(t *testing.T) {
+			ada.must(http.MethodPost, "/api/v1/accounts", add, http.StatusCreated, nil)
+		}, func(s settings) bool { again := filed(s); return again != "" && again != filing }},
+		{"an account removed in the vault alone", func(t *testing.T) {
+			if err := app.pool.Remove("key:ci"); err != nil {
+				t.Fatal(err)
+			}
+			app.pool.changed()
+		}, func(s settings) bool { return filed(s) == "" }},
+		{"a pooled key made", func(t *testing.T) { _, keyID = ada.pooledKey("fast") },
+			func(s settings) bool { return len(s.Keys) == 1 && len(s.Pools) == 1 && len(s.Pools[0].Keys) == 1 }},
+		{"a pool withdrawn from a key", func(t *testing.T) {
+			ada.expect(http.MethodDelete, "/api/v1/pools/fast/keys/"+keyID, nil, http.StatusNoContent)
+		}, func(s settings) bool { return len(s.Keys) == 1 && len(s.Keys[0].Pools) == 0 }},
+		{"a pool opened to a key", func(t *testing.T) {
+			ada.expect(http.MethodPut, "/api/v1/pools/fast/keys/"+keyID, nil, http.StatusNoContent)
+		}, func(s settings) bool { return len(s.Keys) == 1 && len(s.Keys[0].Pools) == 1 }},
+		{"a key revoked", func(t *testing.T) {
+			ada.expect(http.MethodDelete, "/api/v1/keys/"+keyID, nil, http.StatusNoContent)
+		}, func(s settings) bool { return len(s.Keys) == 0 }},
+		{"a pool deleted", func(t *testing.T) {
+			ada.expect(http.MethodDelete, "/api/v1/pools/fast", nil, http.StatusNoContent)
+		}, func(s settings) bool { return len(s.Pools) == 0 }},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			ada.t = t
+			step.change(t)
+			shows(t, step.holds)
+		})
 	}
 }
