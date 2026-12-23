@@ -1,7 +1,10 @@
 package core
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
@@ -19,6 +22,27 @@ import (
 func inFiles() bool {
 	_, files := store.(*fileStore)
 	return files
+}
+
+// readDocument reads the document into what a writer changes and writes back, or what a decision is
+// taken on. Only "not there" is empty: any other failure to read, taken for empty, would let the next
+// write replace what is stored. A body that does not parse is passed over with files, as ever (parsed
+// is false); any other store holds only what a serve wrote, so there it is an error.
+func readDocument(name string, into any) (parsed bool, err error) {
+	raw, err := store.Read(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := json.Unmarshal(raw, into); err != nil {
+		if inFiles() {
+			return false, nil
+		}
+		return false, fmt.Errorf("the %s document does not parse: %w", name, err)
+	}
+	return true, nil
 }
 
 // errVaultBusy: vaultLock(false) found the vault's lock held.

@@ -31,6 +31,7 @@ type memStore struct {
 	finished  map[string][]byte // by request id
 	unread    error             // what Login answers, when set
 	stoodDown atomic.Bool       // another process is the active one
+	failRead  string            // the document whose next Read fails
 }
 
 func (m *memStore) Active() bool { return !m.stoodDown.Load() }
@@ -38,6 +39,10 @@ func (m *memStore) Active() bool { return !m.stoodDown.Load() }
 func (m *memStore) Read(name string) ([]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.failRead == name {
+		m.failRead = ""
+		return nil, errors.New("no answer")
+	}
 	body, ok := m.documents[name]
 	if !ok {
 		return nil, fs.ErrNotExist

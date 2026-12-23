@@ -218,7 +218,14 @@ func (s *server) ranking(kind, family string) (rankView, error) {
 	if err != nil {
 		return rankView{}, err
 	}
-	p, st := loadPrefs(), readFleet()
+	p, err := storedPrefs()
+	if err != nil {
+		return rankView{}, err
+	}
+	st, err := loadFleet()
+	if err != nil {
+		return rankView{}, err
+	}
 	if kind == kindClaude && !slices.ContainsFunc(p.Order, func(k string) bool { return v[k] != nil && v[k].kind() == kindClaude }) {
 		p.Order = []string{autoSlot} // V13: an order that names no Claude account reads as auto
 	}
