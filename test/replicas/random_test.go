@@ -47,13 +47,15 @@ func TestAtRandomUnderLoad(t *testing.T) {
 	var inFaults time.Duration
 	// faults is odd while a fault lasts and grows with each, so that a request knows whether one touched it.
 	var faults atomic.Int64
-	for i := range 4 {
+	for i := range 16 {
 		sessions.Add(1)
 		go func() {
 			defer sessions.Done()
+			spread := rand.New(rand.NewPCG(seed, uint64(i)+1)) // of the times to the first byte
 			for n := 0; ; n++ {
 				before := faults.Load()
-				got := c.send("load-"+strconv.Itoa(i)+"-"+strconv.Itoa(n/64), "", "")
+				think := time.Duration(spread.IntN(3000)) * time.Millisecond
+				got := c.sendWith("load-"+strconv.Itoa(i)+"-"+strconv.Itoa(n/64), "", "", think.String())
 				inFault := before%2 == 1 || faults.Load() != before
 				mu.Lock()
 				statuses[got.status]++

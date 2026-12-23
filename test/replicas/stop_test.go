@@ -34,8 +34,8 @@ type lost struct {
 	to            string // what the replica it was sent to was at the last stop
 	status        int
 	after, lasted time.Duration // after the last SIGTERM, to the answer
-	slow          bool // the provider takes 1 to 5 s to the headers
-	seen          bool // the provider got the request
+	slow          bool          // the provider takes 1 to 5 s to the headers
+	seen          bool          // the provider got the request
 	body          string
 }
 
@@ -54,7 +54,7 @@ func stopUnderLoad(t *testing.T, stops int) {
 	client := &http.Client{Timeout: 45 * time.Second, Transport: direct}
 	for worker := range 24 {
 		sessions.Go(func() {
-			slow := worker%2 == 0
+			slow := worker/2%2 == 0 // of both halves that start at either replica
 			for n := 0; ; n++ {
 				select {
 				case <-done:

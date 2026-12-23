@@ -492,6 +492,11 @@ var requestNumber struct {
 
 // send is one request of a session through the service; bearer is the API key when empty.
 func (c *cluster) send(session, bearer, hold string) reply {
+	return c.sendWith(session, bearer, hold, "")
+}
+
+// sendWith is send with the time the provider takes to the headers, the stand-in's own when empty.
+func (c *cluster) sendWith(session, bearer, hold, think string) reply {
 	requestNumber.Lock()
 	requestNumber.n++
 	id := strconv.Itoa(requestNumber.n)
@@ -510,6 +515,9 @@ func (c *cluster) send(session, bearer, hold string) reply {
 	request.Header.Set("X-Test-Id", id)
 	if hold != "" {
 		request.Header.Set("X-Test-Hold", hold)
+	}
+	if think != "" {
+		request.Header.Set("X-Test-Think", think)
 	}
 	response, err := (&http.Client{Timeout: 45 * time.Second}).Do(request)
 	if err != nil {
