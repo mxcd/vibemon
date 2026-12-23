@@ -315,6 +315,7 @@ func (s *server) dispatch(tok runToken, a *Account) error {
 		err = s.runStore.Dispatch(state.Request{ID: tok.ID, RunID: tok.Worker, UserID: held.UserID, AccountKey: a.UUID}, body)
 	}
 	if err != nil {
+		s.struckUnsent(tok)
 		return &unsentError{err}
 	}
 	s.mu.Lock()
@@ -322,6 +323,20 @@ func (s *server) dispatch(tok runToken, a *Account) error {
 	s.sent[tok.ID] = true
 	s.dispatched[tok.Worker], s.dirty = true, true
 	return nil
+}
+
+// struckUnsent ends a request whose dispatch failed: the store may have taken it all the same, so
+// its row is struck with the next save, as of a request that used nothing. One that was written down
+// before, for another account, ends with its request.
+func (s *server) struckUnsent(tok runToken) {
+	s.mu.Lock()
+	var late map[string]requestResult
+	if !s.sent[tok.ID] {
+		s.sent[tok.ID], s.dispatched[tok.Worker] = true, true
+		late = s.endLocked(tok.ID, requestResult{})
+	}
+	s.mu.Unlock()
+	s.finish(late)
 }
 
 // unsentError: the store did not take the request, or the process has stood down: it does not go out.

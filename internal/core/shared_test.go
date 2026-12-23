@@ -33,6 +33,7 @@ type memStore struct {
 	stoodDown atomic.Bool       // another process is the active one
 	failRead  string            // the document whose next Read fails
 	failSave  bool              // SaveRuns fails
+	lostReply bool              // Dispatch writes and fails
 }
 
 func (m *memStore) Active() bool { return !m.stoodDown.Load() }
@@ -135,6 +136,9 @@ func (m *memStore) Dispatch(request state.Request, run []byte) error {
 	}
 	m.runs[request.RunID] = slices.Clone(run)
 	m.earlier = append(slices.DeleteFunc(m.earlier, func(r state.Request) bool { return r.ID == request.ID }), request)
+	if m.lostReply {
+		return errors.New("no answer")
+	}
 	return nil
 }
 
@@ -671,5 +675,34 @@ func TestADispatchCarriesNoTotals(t *testing.T) {
 	}
 	if !stored.Lease || stored.Account != "key:k" || stored.Usage != nil || stored.Unmetered != 0 || stored.Pending != nil || stored.PendingUnmetered != 0 {
 		t.Errorf("stored: %s", c.m.runs["w"])
+	}
+}
+
+// A dispatch the store took and did not answer leaves no row behind: the next save strikes it, and a
+// process that stands down before that says that it used nothing.
+func TestAFailedDispatchIsStruck(t *testing.T) {
+	for _, standsDown := range []bool{false, true} {
+		c := newCountedRuns(t)
+		s := c.next()
+		c.m.lostReply = true
+		s.runs["w"] = &run{Lease: true, inflight: 1}
+		tok := &runToken{Worker: "w", ID: "q"}
+		if err := s.dispatch(*tok, c.account); err == nil {
+			t.Fatal("dispatched")
+		}
+		s.leave(tok)
+		if standsDown {
+			s.relinquish()
+			if got := string(c.m.finished["q"]); got != "{}" {
+				t.Errorf("written into the row: %q", got)
+			}
+			continue
+		}
+		if err := s.saveRuns(); err != nil {
+			t.Fatal(err)
+		}
+		if len(c.m.earlier) != 0 {
+			t.Errorf("rows left: %+v", c.m.earlier)
+		}
 	}
 }
