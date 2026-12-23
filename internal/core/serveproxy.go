@@ -377,7 +377,7 @@ attempts:
 		}
 		if err := s.dispatch(tok, a); err != nil {
 			if resp != nil {
-				resp.Body.Close()
+				_ = resp.Body.Close()
 			}
 			return nil, err
 		}

@@ -66,7 +66,7 @@ func claudeRefreshServer(t *testing.T, status int, body string) {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(status)
-		fmt.Fprint(w, body)
+		_, _ = fmt.Fprint(w, body)
 	}))
 	before := tokenURL
 	tokenURL = srv.URL
@@ -298,8 +298,8 @@ func TestADispatchAndASaveDoNotCross(t *testing.T) {
 	<-d.saving
 	go func() { sent <- s.dispatch(runToken{Worker: "w", ID: "r"}, &Account{UUID: "new"}) }()
 	select {
-	case <-sent:
-		t.Fatal("a dispatch passed a save under way")
+	case err := <-sent:
+		t.Fatalf("a dispatch passed a save under way: %v", err)
 	case <-time.After(50 * time.Millisecond):
 	}
 	d.release <- struct{}{}
