@@ -27,6 +27,13 @@ func TestARefreshTheStoreHoldsBackCountsAsNoFailure(t *testing.T) {
 		if wait := b.penalise("a", errors.New("the provider did not answer"), now); wait != backoffBase {
 			t.Errorf("%v: the first failure waits %s", refusal, wait)
 		}
+		// a wait that runs already is not shortened: a request begun before the failure is refused after it
+		if wait := b.penalise("a", wrapped, now.Add(time.Minute)); wait != backoffBase-time.Minute {
+			t.Errorf("%v: %s of the failure's wait left", refusal, wait)
+		}
+		if state, waiting := b.waiting("a", now.Add(time.Minute+storeRetry+time.Second)); !waiting || state.reason != "the provider did not answer" {
+			t.Errorf("%v: the failure's wait was cut short: %v %q", refusal, waiting, state.reason)
+		}
 		// what a real failure earned stays
 		b.penalise("a", wrapped, now)
 		if wait := b.penalise("a", errors.New("the provider did not answer"), now); wait != 2*backoffBase {

@@ -180,9 +180,12 @@ func (b *backoffs) penalise(key string, err error, now time.Time) time.Duration 
 	// The store holds a refresh back before anything is sent: no provider to spare and no failure of
 	// the account. It is asked again as often as the row is read; the store keeps a longer wait itself.
 	if errors.Is(err, state.ErrAttemptOpen) || errors.Is(err, state.ErrWaiting) {
-		s.reason, s.until = truncate(err.Error(), 90), now.Add(storeRetry)
+		// A wait that runs already, of a failure at the provider, is not shortened.
+		if until := now.Add(storeRetry); until.After(s.until) {
+			s.reason, s.until = truncate(err.Error(), 90), until
+		}
 		(*b)[key] = s
-		return storeRetry
+		return s.until.Sub(now)
 	}
 	s.failures++
 
