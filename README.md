@@ -998,7 +998,9 @@ Measured with the cluster test (`test/kind/run.sh`: three nodes on one machine, 
 200 ms), so take them as the order of magnitude and not as a promise: deleting the active pod, draining its node and
 ten rollouts in a row lost no request, with about 1 s at most without an answer. Powering off the active node left
 about 10 s without an answer (the time for which a replica that is silent stays the active one), and a part of the connections kept failing until Kubernetes had taken the lost node's pod
-out of the Service.
+out of the Service. For up to 2 minutes after a node is lost, a new connection that happens to use the source port of an
+unanswered one can still go to the lost pod's old address, also after other pods answer again: the client node's
+conntrack keeps that entry for 120 s.
 
 Nothing moves a pod back: after a node drain or loss both replicas may share a node. With more than two nodes they do
 not. `kubectl -n vibemon rollout restart deploy/vibemon` spreads them again.

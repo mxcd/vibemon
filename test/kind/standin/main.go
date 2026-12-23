@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"os"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -79,7 +81,7 @@ func run(args []string) error {
 		if flags.NArg() != 1 {
 			return errors.New("usage: standin get <url>")
 		}
-		status, body, err := send(&http.Client{Timeout: 10 * time.Second}, http.MethodGet, flags.Arg(0), nil, nil)
+		status, body, err := send(context.Background(), &http.Client{Timeout: 10 * time.Second}, http.MethodGet, flags.Arg(0), nil, nil)
 		if err != nil {
 			return err
 		}
@@ -92,8 +94,8 @@ func run(args []string) error {
 	return errors.New(usage)
 }
 
-func send(client *http.Client, method, address string, header http.Header, body []byte) (int, []byte, error) {
-	request, err := http.NewRequest(method, address, bytes.NewReader(body))
+func send(ctx context.Context, client *http.Client, method, address string, header http.Header, body []byte) (int, []byte, error) {
+	request, err := http.NewRequestWithContext(ctx, method, address, bytes.NewReader(body))
 	if err != nil {
 		return 0, nil, err
 	}
@@ -153,7 +155,7 @@ func setUp(server, provider string) error {
 		}
 		header := http.Header{"Content-Type": {"application/json"}, "Origin": {server},
 			"Idempotency-Key": {uuid.NewString()}}
-		status, got, err := send(client, http.MethodPost, server+path, header, raw)
+		status, got, err := send(context.Background(), client, http.MethodPost, server+path, header, raw)
 		if err != nil {
 			return err
 		}
@@ -166,7 +168,7 @@ func setUp(server, provider string) error {
 		return json.Unmarshal(got, answer)
 	}
 	// The provider's own word on who signs in: a login it can tell apart and renew.
-	status, login, err := send(client, http.MethodPost, provider+"/test/signin?name=login", nil, nil)
+	status, login, err := send(context.Background(), client, http.MethodPost, provider+"/test/signin?name=login", nil, nil)
 	if err != nil || status != http.StatusOK {
 		return errors.Join(err, fmt.Errorf("sign-in at the provider: %d %s", status, login))
 	}
@@ -188,13 +190,40 @@ func setUp(server, provider string) error {
 	return nil
 }
 
+type portKey struct{}
+
+// dialNotingPort dials and writes the connection's source port to the *atomic.Int32 in ctx, also when
+// nothing answers: the error of a failed dial does not name it. The kernel still chooses the port.
+func dialNotingPort(ctx context.Context, network, address string) (net.Conn, error) {
+	socket := -1
+	dialer := net.Dialer{Timeout: 3 * time.Second, Control: func(_, _ string, raw syscall.RawConn) error {
+		// A second handle on the socket: the dialer closes its own when the dial fails.
+		return raw.Control(func(fd uintptr) { socket, _ = syscall.Dup(int(fd)) })
+	}}
+	conn, err := dialer.DialContext(ctx, network, address)
+	if socket >= 0 {
+		defer func() { _ = syscall.Close(socket) }()
+		local, nameErr := syscall.Getsockname(socket)
+		if port, ok := ctx.Value(portKey{}).(*atomic.Int32); ok && nameErr == nil {
+			switch local := local.(type) {
+			case *syscall.SockaddrInet4:
+				port.Store(int32(local.Port))
+			case *syscall.SockaddrInet6:
+				port.Store(int32(local.Port))
+			}
+		}
+	}
+	return conn, err
+}
+
 // load starts a request each every, whether the earlier ones are answered or not, and writes a line for
-// each as it ends: when it began (ms), how long it took (ms), the status (0: no answer, then why).
+// each as it ends: when it began (ms), how long it took (ms), the status (0: no answer), its source port,
+// and, unless the status is 200, why: the error or the body of the answer.
 func load(server, key string, every time.Duration) {
 	// A connection to a pod whose node is gone is never answered: give it up as a client behind an ingress
 	// would, or such requests fill the bound below and nothing new is sent.
 	client := &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{
-		DisableKeepAlives: true, DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
+		DisableKeepAlives: true, DialContext: dialNotingPort,
 	}}
 	header := http.Header{"Content-Type": {"application/json"}, "Authorization": {"Bearer " + key},
 		"Anthropic-Version": {"2023-06-01"}}
@@ -208,12 +237,18 @@ func load(server, key string, every time.Duration) {
 		go func() {
 			defer open.Add(-1)
 			began := time.Now()
-			status, _, err := send(client, http.MethodPost, server+"/v1/messages", header, body)
+			var port atomic.Int32
+			status, answer, err := send(context.WithValue(context.Background(), portKey{}, &port),
+				client, http.MethodPost, server+"/v1/messages", header, body)
 			why := ""
-			if err != nil {
+			switch {
+			case err != nil:
 				status, why = 0, " "+err.Error()
+			case status != http.StatusOK:
+				why = " " + strings.Join(strings.Fields(string(answer)), " ")
 			}
-			fmt.Printf("request %d %d %d%s\n", began.UnixMilli(), time.Since(began).Milliseconds(), status, why)
+			fmt.Printf("request %d %d %d port=%d%s\n",
+				began.UnixMilli(), time.Since(began).Milliseconds(), status, port.Load(), why)
 		}()
 	}
 }

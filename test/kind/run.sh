@@ -328,6 +328,20 @@ docker start "$node" >/dev/null
 k wait --for=condition=Ready "node/$node" --timeout=5m
 eventually 600 "settled after the node came back" settled
 
+# A SYN to a node that is off is never answered, and the client node's conntrack keeps its entry for 120 s.
+# A new connection that draws the same source port matches it and goes to the old pod's address, which the
+# next rollout leaves without a pod. That is the lost node, not the rollout: wait until those entries are
+# gone, with the load stopped, as a reused port would give its entry another 120 s.
+no_unanswered_syns() {
+  local entries
+  entries=$(docker exec "$name-control-plane" conntrack -L -p tcp --orig-port-dst 6661 --state SYN_SENT 2>/dev/null) &&
+    [ -z "$entries" ]
+}
+docker exec "$name-control-plane" pkill -STOP -f '^/standin load'
+eventually 150 "the entries of unanswered connections are gone" no_unanswered_syns
+docker exec "$name-control-plane" pkill -CONT -f '^/standin load'
+eventually 60 "a request is answered again" answered_now
+
 # Several in a row: one request that goes astray at a rollout is rare.
 from=$(now)
 for _ in 1 2 3 4 5 6 7 8 9 10; do
