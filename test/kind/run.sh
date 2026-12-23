@@ -295,7 +295,7 @@ fi
 
 read -r pod ip node <<<"$(active)"
 from=$(now)
-docker stop "$node" >/dev/null
+docker kill "$node" >/dev/null # power off: nothing in it is told
 # The node is found lost after about 40 s; its pods stay listed for minutes, so ask for the other only.
 eventually 300 "another replica is active" other_active "$pod"
 sleep 90
@@ -304,12 +304,15 @@ docker start "$node" >/dev/null
 k wait --for=condition=Ready "node/$node" --timeout=5m
 eventually 600 "settled after the node came back" settled
 
+# Several in a row: one request that goes astray at a rollout is rare.
 from=$(now)
-k -n vibemon rollout restart deployment/vibemon
-k -n vibemon rollout status deployment/vibemon --timeout=10m
-eventually 300 "settled after the rollout" settled
+for _ in 1 2 3 4 5; do
+  k -n vibemon rollout restart deployment/vibemon
+  k -n vibemon rollout status deployment/vibemon --timeout=10m
+  eventually 300 "settled after the rollout" settled
+done
 sleep 5
-report "a rollout under load" "$from"
+report "five rollouts under load" "$from"
 
 read -r pod ip node <<<"$(active)"
 before=$(replicas | cut -d' ' -f1 | sort)
