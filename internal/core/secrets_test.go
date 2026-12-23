@@ -302,3 +302,63 @@ func TestFileSecretsForgetReportsAFailedDelete(t *testing.T) {
 		t.Error("a vault that could not be deleted must be an error")
 	}
 }
+
+// addKeyFromStdin is `vibemon add-key`, as far as its error.
+func addKeyFromStdin(t *testing.T) error {
+	t.Helper()
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := write.WriteString("sk-ant-api03-made-up\n"); err != nil {
+		t.Fatal(err)
+	}
+	write.Close()
+	before := os.Stdin
+	os.Stdin = read
+	defer func() {
+		os.Stdin = before
+		read.Close()
+	}()
+	return cmdAddKey([]string{"a-key"})
+}
+
+// assertUnreadableVaultStaysShut: a vault that cannot be read is not an empty one, also under a path that says
+// "could not be found". Nothing starts on it and nothing replaces it.
+func assertUnreadableVaultStaysShut(t *testing.T) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every file")
+	}
+	sandbox(t)
+	state := filepath.Join(t.TempDir(), "could not be found")
+	t.Setenv("VIBEMON_STATE", state)
+	t.Setenv("VIBEMON_CODEX_HOMES", t.TempDir())
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	vault := filepath.Join(state, "vault.json")
+	if err := os.WriteFile(vault, []byte("{}"), 0); err != nil {
+		t.Fatal(err)
+	}
+
+	if engine, err := OpenServe(&ServeOptions{Listen: "127.0.0.1:0", Ops: "127.0.0.1:0"}); err == nil {
+		engine.Close()
+		t.Error("serve started on a vault it cannot read")
+	}
+	if loaded, err := loadVault(); err == nil {
+		t.Errorf("read as %v", loaded)
+	}
+	if err := addKeyFromStdin(t); err == nil {
+		t.Error("add-key stored beside a vault it cannot read")
+	}
+
+	if err := os.Chmod(vault, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if kept, err := os.ReadFile(vault); err != nil || string(kept) != "{}" {
+		t.Errorf("the vault was replaced: %q, %v", kept, err)
+	}
+}
+
+func TestAnUnreadableVaultIsNotAnEmptyOne(t *testing.T) { assertUnreadableVaultStaysShut(t) }

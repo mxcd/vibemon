@@ -11,7 +11,7 @@ import (
 // secretStore holds the two secrets vibemon touches: Claude Code's own login (ccService) and our
 // vault (vaultService). macOS keeps both in the keychain (keychain_darwin.go), Linux in plain files
 // (secrets_linux.go). The rules in CLAUDE.md hold for both: write verifies before it returns, and a
-// missing secret reads as an error matching fs.ErrNotExist or security's "could not be found".
+// missing secret, and nothing else, reads as an error matching fs.ErrNotExist.
 type secretStore interface {
 	read(service string) (string, error)
 	write(service, secret string) error

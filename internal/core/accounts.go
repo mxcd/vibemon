@@ -203,10 +203,10 @@ type Vault map[string]*Account
 func loadVault() (Vault, error) {
 	raw, err := secrets.read(vaultService)
 	if err != nil {
-		// Only a missing item means "no vault yet": security's "could not be found", or no file on
-		// Linux. Any other failure (locked keychain, prompt denied, unreadable file) must not read as
-		// empty: the next save would replace every stored account.
-		if errors.Is(err, fs.ErrNotExist) || strings.Contains(err.Error(), "could not be found") {
+		// Only a missing item means "no vault yet", and the store says which that is. Any other failure
+		// (locked keychain, prompt denied, unreadable file) must not read as empty: the next save would
+		// replace every stored account.
+		if errors.Is(err, fs.ErrNotExist) {
 			return Vault{}, nil
 		}
 		return nil, err
