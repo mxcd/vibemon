@@ -1,0 +1,379 @@
+package peer
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// row is the leadership row the standby reads.
+type row struct {
+	mutex  sync.Mutex
+	holder Holder
+	err    error
+}
+
+func (r *row) set(holder Holder) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.holder = holder
+}
+
+func (r *row) read(context.Context) (Holder, error) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	return r.holder, r.err
+}
+
+// replica is a peer port with a handler behind it.
+type replica struct {
+	address string
+	active  atomic.Bool
+	arrived atomic.Int32
+}
+
+func startReplica(t *testing.T, secret string, handler http.HandlerFunc) *replica {
+	t.Helper()
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	running := &replica{address: inner.Addr().String()}
+	running.active.Store(true)
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		running.arrived.Add(1)
+		handler(w, r)
+	})}
+	go func() {
+		_ = server.Serve(Listen(inner, func() (string, bool) { return secret, running.active.Load() }))
+	}()
+	t.Cleanup(func() { _ = server.Close() })
+	return running
+}
+
+// standby is a server that passes everything on. read counts what it has read of request bodies.
+func standby(t *testing.T, leadership *row, wait time.Duration) (url string, read *atomic.Int64) {
+	t.Helper()
+	forwarder, err := NewForwarder(&Options{Active: leadership.read, Wait: wait, Retry: 5 * time.Millisecond, Watch: 10 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	read = &atomic.Int64{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = &counted{ReadCloser: r.Body, read: read}
+		forwarder.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	return server.URL, read
+}
+
+type counted struct {
+	io.ReadCloser
+	read *atomic.Int64
+}
+
+func (c *counted) Read(p []byte) (int, error) {
+	n, err := c.ReadCloser.Read(p)
+	c.read.Add(int64(n))
+	return n, err
+}
+
+type result struct {
+	status int
+	header http.Header
+	body   string
+}
+
+func post(t *testing.T, url, body string) <-chan result {
+	t.Helper()
+	done := make(chan result, 1)
+	go func() {
+		response, err := http.Post(url, "application/json", strings.NewReader(body))
+		if err != nil {
+			done <- result{body: err.Error()}
+			return
+		}
+		defer func() { _ = response.Body.Close() }()
+		raw, _ := io.ReadAll(response.Body)
+		done <- result{response.StatusCode, response.Header, string(raw)}
+	}()
+	return done
+}
+
+func await(t *testing.T, done <-chan result) result {
+	t.Helper()
+	select {
+	case got := <-done:
+		return got
+	case <-time.After(10 * time.Second):
+		t.Fatal("no answer")
+		return result{}
+	}
+}
+
+func refused(t *testing.T, got result) {
+	t.Helper()
+	if got.status != http.StatusServiceUnavailable || got.header.Get("Retry-After") != "5" || !strings.Contains(got.body, "overloaded_error") {
+		t.Errorf("want a retryable 503, got %d %q %s", got.status, got.header.Get("Retry-After"), got.body)
+	}
+}
+
+// A request and its answer pass as they are: nothing is added, taken or compressed.
+func TestPeerPassesARequestUnchanged(t *testing.T) {
+	var seen *http.Request
+	var sent []byte
+	active := startReplica(t, "s", func(w http.ResponseWriter, r *http.Request) {
+		seen = r.Clone(context.Background())
+		sent, _ = io.ReadAll(r.Body)
+		w.Header().Set("X-Answer", "yes")
+		w.WriteHeader(http.StatusTeapot)
+		_, _ = io.WriteString(w, "answer")
+	})
+	url, _ := standby(t, &row{holder: Holder{1, active.address, "s"}}, time.Second)
+	request, _ := http.NewRequest(http.MethodPut, url+"/a%2Fb?x=1;y=%zz", strings.NewReader("body"))
+	request.Host = "public.example"
+	request.Header.Set("Authorization", "Bearer key")
+	request.Header.Set("X-Forwarded-For", "192.0.2.1")
+	request.Header.Set("X-Forwarded-Proto", "https")
+	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	raw, _ := io.ReadAll(response.Body)
+	if response.StatusCode != http.StatusTeapot || response.Header.Get("X-Answer") != "yes" || string(raw) != "answer" {
+		t.Errorf("answer: %d %v %s", response.StatusCode, response.Header, raw)
+	}
+	if seen.Method != http.MethodPut || seen.RequestURI != "/a%2Fb?x=1;y=%zz" || seen.Host != "public.example" || string(sent) != "body" {
+		t.Errorf("request: %s %s %s %q", seen.Method, seen.RequestURI, seen.Host, sent)
+	}
+	for name, want := range map[string]string{"Authorization": "Bearer key", "X-Forwarded-For": "192.0.2.1", "X-Forwarded-Proto": "https",
+		"X-Forwarded-Host": "", "Accept-Encoding": ""} {
+		if got := seen.Header.Get(name); got != want {
+			t.Errorf("%s: %q, want %q", name, got, want)
+		}
+	}
+}
+
+// A listener that does not know the secret gets the 32 random bytes of each try and nothing else.
+func TestPeerSendsNothingWithoutTheHandshake(t *testing.T) {
+	for name, reply := range map[string]func(net.Conn){
+		"a wrong answer": func(conn net.Conn) { _, _ = conn.Write(bytes.Repeat([]byte{1}, 32)) },
+		"an HTTP server": func(conn net.Conn) {
+			_, _ = io.WriteString(conn, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+		},
+		"a closed one": func(net.Conn) {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			foreign, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = foreign.Close() })
+			var mutex sync.Mutex
+			var received []int
+			go func() {
+				for {
+					conn, err := foreign.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						challenge := make([]byte, 32)
+						_, _ = io.ReadFull(conn, challenge)
+						reply(conn)
+						_ = conn.(*net.TCPConn).CloseWrite()
+						more, _ := io.ReadAll(conn)
+						mutex.Lock()
+						received = append(received, len(more))
+						mutex.Unlock()
+						_ = conn.Close()
+					}()
+				}
+			}()
+			url, read := standby(t, &row{holder: Holder{1, foreign.Addr().String(), "s"}}, 100*time.Millisecond)
+			refused(t, await(t, post(t, url+"/v1/messages", "secret prompt")))
+			mutex.Lock()
+			defer mutex.Unlock()
+			if len(received) == 0 {
+				t.Fatal("never tried")
+			}
+			for _, more := range received {
+				if more != 0 {
+					t.Errorf("%d bytes after the challenge", more)
+				}
+			}
+			if read.Load() != 0 {
+				t.Errorf("the body was read: %d bytes", read.Load())
+			}
+		})
+	}
+}
+
+// A replica that is not active closes; the request is held, its body unread, until the row names one
+// that answers, and arrives there once.
+func TestPeerHoldsUntilOneIsActive(t *testing.T) {
+	echo := func(w http.ResponseWriter, r *http.Request) { _, _ = io.Copy(w, r.Body) }
+	old, next := startReplica(t, "old", echo), startReplica(t, "new", echo)
+	old.active.Store(false)  // handed over
+	next.active.Store(false) // loading
+	leadership := &row{holder: Holder{1, old.address, "old"}}
+	url, read := standby(t, leadership, 5*time.Second)
+	done := post(t, url, "held")
+	time.Sleep(50 * time.Millisecond)
+	leadership.set(Holder{2, next.address, "new"})
+	time.Sleep(50 * time.Millisecond)
+	select {
+	case got := <-done:
+		t.Fatalf("answered while nobody was active: %d %s", got.status, got.body)
+	default:
+	}
+	if read.Load() != 0 {
+		t.Errorf("the body was read while held: %d bytes", read.Load())
+	}
+	next.active.Store(true)
+	if got := await(t, done); got.status != http.StatusOK || got.body != "held" {
+		t.Fatalf("%d %s", got.status, got.body)
+	}
+	if old.arrived.Load() != 0 || next.arrived.Load() != 1 {
+		t.Errorf("arrived: old %d, new %d", old.arrived.Load(), next.arrived.Load())
+	}
+}
+
+func TestPeerGivesUpAfterTheWait(t *testing.T) {
+	for name, leadership := range map[string]*row{
+		"nobody":          {},
+		"no database":     {err: io.ErrUnexpectedEOF},
+		"nothing listens": {holder: Holder{1, "127.0.0.1:1", "s"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			url, _ := standby(t, leadership, 50*time.Millisecond)
+			refused(t, await(t, post(t, url+"/v1/messages", "x")))
+		})
+	}
+	url, _ := standby(t, &row{}, 10*time.Millisecond)
+	if got := await(t, post(t, url+"/backend-api/codex/responses", "x")); !strings.Contains(got.body, `"code":"busy"`) {
+		t.Errorf("codex: %s", got.body)
+	}
+}
+
+// A peer that took the request and then stands still, or cuts the connection, is not asked twice.
+func TestPeerSendsOnce(t *testing.T) {
+	t.Run("stopped after the handshake, the epoch changes", func(t *testing.T) {
+		stopped := make(chan struct{})
+		active := startReplica(t, "s", func(http.ResponseWriter, *http.Request) { <-stopped })
+		leadership := &row{holder: Holder{1, active.address, "s"}}
+		url, _ := standby(t, leadership, 5*time.Second)
+		t.Cleanup(func() { close(stopped) }) // runs first: closing the standby waits for its request
+		done := post(t, url, "x")
+		time.Sleep(50 * time.Millisecond)
+		select {
+		case got := <-done:
+			t.Fatalf("given up in the same epoch: %d %s", got.status, got.body)
+		default:
+		}
+		leadership.set(Holder{2, active.address, "s"})
+		refused(t, await(t, done))
+		if got := active.arrived.Load(); got != 1 {
+			t.Errorf("arrived %d times", got)
+		}
+	})
+	t.Run("cut after the request arrived", func(t *testing.T) {
+		active := startReplica(t, "s", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+		})
+		url, _ := standby(t, &row{holder: Holder{1, active.address, "s"}}, time.Second)
+		refused(t, await(t, post(t, url, "x")))
+		time.Sleep(50 * time.Millisecond)
+		if got := active.arrived.Load(); got != 1 {
+			t.Errorf("arrived %d times", got)
+		}
+	})
+}
+
+// Once the headers are there a new epoch cuts nothing: the stream goes on.
+func TestPeerStreamOutlivesItsEpoch(t *testing.T) {
+	more := make(chan struct{})
+	active := startReplica(t, "s", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "first\n")
+		_ = http.NewResponseController(w).Flush()
+		<-more
+		_, _ = io.WriteString(w, "second\n")
+	})
+	leadership := &row{holder: Holder{1, active.address, "s"}}
+	url, _ := standby(t, leadership, time.Second)
+	response, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	lines := bufio.NewReader(response.Body)
+	if line, err := lines.ReadString('\n'); line != "first\n" {
+		t.Fatalf("%q %v", line, err)
+	}
+	leadership.set(Holder{2, "", ""})
+	time.Sleep(50 * time.Millisecond)
+	close(more)
+	if line, err := lines.ReadString('\n'); line != "second\n" {
+		t.Fatalf("%q %v", line, err)
+	}
+}
+
+func TestPeerPassesAnUpgrade(t *testing.T) {
+	active := startReplica(t, "s", func(w http.ResponseWriter, r *http.Request) {
+		conn, buffered, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: echo\r\nConnection: Upgrade\r\n\r\n")
+		line, _ := buffered.ReadString('\n')
+		_, _ = io.WriteString(conn, line)
+	})
+	url, _ := standby(t, &row{holder: Holder{1, active.address, "s"}}, time.Second)
+	conn, err := net.Dial("tcp", strings.TrimPrefix(url, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n")
+	reader := bufio.NewReader(conn)
+	response, err := http.ReadResponse(reader, nil)
+	if err != nil || response.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatal(response, err)
+	}
+	_, _ = io.WriteString(conn, "hello\n")
+	if line, err := reader.ReadString('\n'); line != "hello\n" {
+		t.Fatalf("%q %v", line, err)
+	}
+}
+
+// A client of the peer port that says nothing holds up nobody, and one without the secret's answer
+// never reaches the handler.
+func TestPeerListenerWaitsForNobody(t *testing.T) {
+	active := startReplica(t, "s", func(w http.ResponseWriter, _ *http.Request) {})
+	silent, err := net.Dial("tcp", active.address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = silent.Close() }()
+	url, _ := standby(t, &row{holder: Holder{1, active.address, "s"}}, time.Second)
+	if got := await(t, post(t, url, "x")); got.status != http.StatusOK {
+		t.Fatalf("%d %s", got.status, got.body)
+	}
+}
