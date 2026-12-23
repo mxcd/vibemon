@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -47,7 +48,16 @@ func run(args []string) error {
 	}
 	switch args[0] {
 	case "oidc":
-		_, err := oidctest.StartAt(*listen, *issuer, "vibemon",
+		// vibemon takes an issuer only over https: the certificate of the run lies in the image.
+		certificate, err := tls.LoadX509KeyPair("/tls.crt", "/tls.key")
+		if err != nil {
+			return err
+		}
+		listener, err := tls.Listen("tcp", *listen, &tls.Config{Certificates: []tls.Certificate{certificate}})
+		if err != nil {
+			return err
+		}
+		_, err = oidctest.StartAt(listener, *issuer, "vibemon",
 			oidctest.User{Subject: admin, Email: admin + "@example.com", EmailVerified: true, Name: "Ada Lovelace"})
 		if err != nil {
 			return err

@@ -26,11 +26,21 @@ cleanup() {
   status=$?
   trap '' INT TERM HUP
   set +e
+  # What the cluster knows about a failed run, before it is gone.
+  if [ "$status" -ne 0 ]; then
+    k get pods -A -o wide
+    k -n vibemon describe pods | tail -60
+    k -n vibemon logs -l app.kubernetes.io/name=vibemon --tail=40 --prefix
+    k -n vibemon logs -l app.kubernetes.io/name=vibemon --tail=20 --prefix --previous
+  fi
   kind delete cluster --name "$name" --kubeconfig "$KUBECONFIG" || status=1
   if docker network inspect "$name" >/dev/null 2>&1; then
     docker network rm "$name" >/dev/null || status=1
   fi
-  for image in "vibemon:$name" "standin:$name"; do
+  if docker container inspect "$name-files" >/dev/null 2>&1; then
+    docker rm "$name-files" >/dev/null || status=1
+  fi
+  for image in "vibemon:$name" "standin:$name" "vibemon-release:$name" "standin-build:$name"; do
     if docker image inspect "$image" >/dev/null 2>&1; then
       docker image rm "$image" >/dev/null || status=1
     fi
@@ -57,8 +67,6 @@ eventually() {
   until "$@"; do
     if ((SECONDS >= end)); then
       say "never: $what" >&2
-      k get pods -A -o wide >&2 || true
-      k -n vibemon logs -l app.kubernetes.io/name=vibemon --tail=50 >&2 || true
       return 1
     fi
     sleep 1
@@ -67,10 +75,34 @@ eventually() {
 
 # --- images and cluster -------------------------------------------------------------------------------
 
+# vibemon takes an identity provider only over https: an authority of this run's own, which both images trust.
+mkdir "$work/tls"
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=test-authority \
+  -keyout "$work/tls/ca.key" -out "$work/tls/ca.crt" 2>/dev/null
+openssl req -newkey rsa:2048 -nodes -subj /CN=oidc.standins.svc -keyout "$work/tls/tls.key" -out "$work/tls/tls.csr" 2>/dev/null
+openssl x509 -req -days 2 -in "$work/tls/tls.csr" -CA "$work/tls/ca.crt" -CAkey "$work/tls/ca.key" -CAcreateserial \
+  -extfile <(echo subjectAltName=DNS:oidc.standins.svc) -out "$work/tls/tls.crt" 2>/dev/null
+chmod 644 "$work/tls/tls.key" # made for this run, and read by the images' user
+
+# with_files <image> <new image> <file>=<path>...: the image with those files in it, without a build.
+with_files() {
+  local from=$1 to=$2 container pair
+  shift 2
+  container=$(docker create --name "$name-files" "$from")
+  for pair in "$@"; do
+    docker cp "${pair%%=*}" "$container:${pair#*=}"
+  done
+  docker commit "$container" "$to" >/dev/null
+  docker rm "$container" >/dev/null
+}
+
 docker buildx create --name "$name" >/dev/null
-docker buildx build --builder "$name" --load -q -t "vibemon:$name" \
+docker buildx build --builder "$name" --load -q -t "vibemon-release:$name" \
   -f "$root/docker/vibemon.Dockerfile" --build-arg GOTAGS=replicatest --build-arg "VERSION=$name" "$root"
-docker buildx build --builder "$name" --load -q -t "standin:$name" -f "$root/test/kind/Dockerfile" "$root"
+docker buildx build --builder "$name" --load -q -t "standin-build:$name" -f "$root/test/kind/Dockerfile" "$root"
+authority="$work/tls/ca.crt=/etc/ssl/certs/ca-certificates.crt"
+with_files "vibemon-release:$name" "vibemon:$name" "$authority"
+with_files "standin-build:$name" "standin:$name" "$authority" "$work/tls/tls.crt=/tls.crt" "$work/tls/tls.key=/tls.key"
 
 # Two workers: the replicas spread over nodes, and one can be drained or stopped. Everything that is not
 # vibemon stays on the control plane, so that only vibemon is disturbed.
@@ -91,7 +123,7 @@ done
 
 # --- stand-ins ----------------------------------------------------------------------------------------
 
-issuer=http://oidc.standins.svc:8080
+issuer=https://oidc.standins.svc:8443
 provider=http://provider.standins.svc:8080
 public=http://vibemon.vibemon.svc:6661
 database="postgres://vibemon:made-up@postgres.standins.svc:5432/vibemon?sslmode=disable"
@@ -112,9 +144,10 @@ EOF
 }
 
 standing standins postgres 5432 postgres:18 '"env":[{"name":"POSTGRES_USER","value":"vibemon"},{"name":"POSTGRES_PASSWORD","value":"made-up"}],"readinessProbe":{"exec":{"command":["pg_isready","-h","127.0.0.1","-U","vibemon"]}}'
-standing standins oidc 8080 "standin:$name" "\"args\":[\"oidc\",\"-issuer\",\"$issuer\"],\"readinessProbe\":{\"httpGet\":{\"path\":\"/.well-known/openid-configuration\",\"port\":8080}}"
+standing standins oidc 8443 "standin:$name" "\"args\":[\"oidc\",\"-listen\",\":8443\",\"-issuer\",\"$issuer\"],\"readinessProbe\":{\"tcpSocket\":{\"port\":8443}}"
 standing standins provider 8080 "standin:$name" '"args":["provider"]'
-standing monitoring probe 8080 "standin:$name" "\"args\":[\"oidc\",\"-issuer\",\"$issuer\"]"
+# It only has to run: metrics are read by exec into it.
+standing monitoring probe 8080 "standin:$name" '"args":["provider"]'
 for one in standins/postgres standins/oidc standins/provider monitoring/probe; do
   k -n "${one%/*}" rollout status "deployment/${one#*/}" --timeout=5m
 done

@@ -11,7 +11,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"html/template"
 	"math/big"
 	"net"
@@ -58,15 +57,12 @@ func Start(clientID string, users ...User) (*Issuer, error) {
 	return issuer, nil
 }
 
-// StartAt starts an issuer that listens on address and calls itself url: for one that other hosts reach.
-func StartAt(address, url, clientID string, users ...User) (*Issuer, error) {
-	listener, err := net.Listen("tcp", address)
-	if err != nil {
-		return nil, err
-	}
+// StartAt starts an issuer on a listener of the caller's, which may speak TLS, and calls itself url: for one that
+// other hosts reach.
+func StartAt(listener net.Listener, url, clientID string, users ...User) (*Issuer, error) {
 	issuer, err := newIssuer(clientID, users)
 	if err != nil {
-		return nil, errors.Join(err, listener.Close())
+		return nil, err
 	}
 	_ = issuer.server.Listener.Close()
 	issuer.server.Listener = listener
