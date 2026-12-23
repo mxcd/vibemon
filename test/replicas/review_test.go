@@ -108,7 +108,9 @@ func TestAThrottledRefreshWithoutADatabaseIsClosedBeforeTheProcessEnds(t *testin
 	held.Release()
 	<-victim
 	c.awaitActive(holder)
-	if within(drain+40*time.Second, holder.ended) {
+	// Longer than the drain and than the 60 s an exit may wait for usage that is not written, which the
+	// cut database keeps open too.
+	if within(drain+80*time.Second, holder.ended) {
 		t.Error("the process ended while its attempt is open")
 	}
 	holder.proxy.restore()
@@ -132,7 +134,8 @@ func polls(r *replica) (n int) {
 }
 
 // A process stopped in the middle of a poll, and woken after another one is active, calls the provider
-// no more.
+// no more. It does not prove the check before a send by itself (the unit test does): it shows that the
+// whole holds together.
 func TestAWokenProcessPollsNoMore(t *testing.T) {
 	scenario(t)
 	c := newCluster(t, 3, "", "a", "b")
@@ -213,8 +216,7 @@ func TestStalledUploadsLeaveAStandbyItsSlots(t *testing.T) {
 		_, _ = fmt.Fprintf(conn, "POST /v1/messages HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{\"model\":", c.key)
 		stalled = append(stalled, conn)
 	}
-	// The admitted ones are answered once their body is late. One that was refused for want of a slot
-	// gets its answer only when its client goes on or goes: the server reads an unread body first.
+	// The admitted ones are answered once their body is late, the refused ones without waiting for theirs.
 	var answered atomic.Int32
 	var reading sync.WaitGroup
 	for _, conn := range stalled {
@@ -226,8 +228,8 @@ func TestStalledUploadsLeaveAStandbyItsSlots(t *testing.T) {
 		})
 	}
 	reading.Wait()
-	if n := answered.Load(); n < 2 {
-		t.Errorf("%d stalled uploads were answered 10 s after they stopped, want those of both slots", n)
+	if n := answered.Load(); int(n) != len(stalled) {
+		t.Errorf("%d of %d stalled uploads were answered 10 s after they stopped", n, len(stalled))
 	}
 	// With those four still open.
 	if status, err := through(); status != http.StatusOK {
@@ -236,7 +238,8 @@ func TestStalledUploadsLeaveAStandbyItsSlots(t *testing.T) {
 }
 
 // A replica that cannot open the stored state is never ready and never active, also when the active one
-// dies and it is the only other one: a healthy one that comes later takes over.
+// dies and it is the only other one: a healthy one that comes later takes over. It does not prove the
+// check before an election by itself (the unit test does): it shows that the whole holds together.
 func TestAReplicaWithoutTheKeyNeverTakesOver(t *testing.T) {
 	scenario(t)
 	c := newCluster(t, 1, "")
