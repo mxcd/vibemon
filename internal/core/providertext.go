@@ -7,9 +7,9 @@ import (
 	"strings"
 )
 
-// Nothing a provider writes into an error reaches a log, the stored state or an answer of vibemon: it can echo the
-// credential the request carried. What may be said of a refusal is its status, a code of the lists below and
-// vibemon's own words.
+// Nothing a provider writes into an error reaches a log, the stored state or an answer of vibemon's own: it can echo
+// the credential the request carried. What may be said of a refusal there is its status, a code of the lists below and
+// vibemon's own words. A provider's answer to a proxied request is passed to the harness as it is, which needs it.
 
 // errorCodes are OAuth's error codes and the error types and codes of the Messages and Codex APIs.
 var errorCodes = []string{
