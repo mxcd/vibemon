@@ -63,7 +63,13 @@ func startReplica(t *testing.T, secret string, handler http.HandlerFunc) *replic
 // standby is a server that passes everything on. read counts what it has read of request bodies.
 func standby(t *testing.T, leadership *row, wait time.Duration) (url string, read *atomic.Int64) {
 	t.Helper()
-	forwarder, err := NewForwarder(&Options{Active: leadership.read, Wait: wait, Retry: 5 * time.Millisecond, Watch: 10 * time.Millisecond})
+	return draining(t, leadership, wait, 300*time.Millisecond)
+}
+
+// draining is a standby that gives the replica of an earlier epoch drain to answer.
+func draining(t *testing.T, leadership *row, wait, drain time.Duration) (url string, read *atomic.Int64) {
+	t.Helper()
+	forwarder, err := NewForwarder(&Options{Active: leadership.read, Wait: wait, Retry: 5 * time.Millisecond, Watch: 10 * time.Millisecond, Drain: drain})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,8 +288,12 @@ func TestPeerSendsOnce(t *testing.T) {
 			t.Fatalf("given up in the same epoch: %d %s", got.status, got.body)
 		default:
 		}
+		changed := time.Now()
 		leadership.set(Holder{2, active.address, "s"})
 		refused(t, await(t, done))
+		if took := time.Since(changed); took < 300*time.Millisecond {
+			t.Errorf("given up %s after the change, before the drain's time", took)
+		}
 		if got := active.arrived.Load(); got != 1 {
 			t.Errorf("arrived %d times", got)
 		}
@@ -383,7 +393,7 @@ func TestPeerListenerWaitsForNobody(t *testing.T) {
 func TestPeerLetsAStalledBodyGo(t *testing.T) {
 	for name, c := range map[string]struct {
 		wait   time.Duration // the deadline of the body
-		change bool          // another epoch begins
+		change bool          // another epoch begins, and its drain's time passes
 	}{"the deadline": {wait: 100 * time.Millisecond}, "a new epoch": {wait: time.Minute, change: true}} {
 		t.Run(name, func(t *testing.T) {
 			arrived := make(chan struct{}, 1)
@@ -393,6 +403,7 @@ func TestPeerLetsAStalledBodyGo(t *testing.T) {
 			})
 			leadership := &row{holder: Holder{1, active.address, "s"}}
 			forwarder, err := NewForwarder(&Options{Active: leadership.read, Retry: 5 * time.Millisecond, Watch: 10 * time.Millisecond,
+				Drain: 100 * time.Millisecond,
 				Passing: func(w http.ResponseWriter, _ *http.Request) {
 					_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(c.wait))
 				}})
@@ -433,4 +444,47 @@ func TestPeerLetsAStalledBodyGo(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A replica that handed over finishes what it took: its answer is awaited after the change.
+func TestPeerAwaitsTheAnswerOfAReplicaThatHandedOver(t *testing.T) {
+	answer := make(chan struct{})
+	active := startReplica(t, "s", func(w http.ResponseWriter, _ *http.Request) {
+		<-answer
+		_, _ = io.WriteString(w, "finished")
+	})
+	leadership := &row{holder: Holder{1, active.address, "s"}}
+	url, _ := draining(t, leadership, 5*time.Second, time.Minute)
+	done := post(t, url, "x")
+	for active.arrived.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	leadership.set(Holder{2, "", ""})
+	time.Sleep(100 * time.Millisecond) // the watch reads the new epoch several times
+	close(answer)
+	if got := await(t, done); got.status != http.StatusOK || got.body != "finished" {
+		t.Errorf("got %d %s", got.status, got.body)
+	}
+}
+
+// One that is killed closes its connections: that is refused at once, not after the drain.
+func TestPeerRefusesAtOnceWhenTheOldOneIsGone(t *testing.T) {
+	kill := make(chan struct{})
+	active := startReplica(t, "s", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-kill
+		if conn, _, err := http.NewResponseController(w).Hijack(); err == nil {
+			_ = conn.Close()
+		}
+	})
+	leadership := &row{holder: Holder{1, active.address, "s"}}
+	url, _ := draining(t, leadership, 5*time.Second, time.Minute)
+	done := post(t, url, "x")
+	for active.arrived.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	leadership.set(Holder{2, "", ""})
+	time.Sleep(50 * time.Millisecond)
+	close(kill)
+	refused(t, await(t, done))
 }

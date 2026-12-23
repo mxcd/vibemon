@@ -46,7 +46,7 @@ func TestADrainClosesTheListenerUnderLoad(t *testing.T) {
 				}
 				response, err := client.Get("http://" + serve.PublicAddress + "/v1/x")
 				if err != nil {
-					<-time.After(time.Millisecond)
+					<-time.After(10 * time.Millisecond) // refused once the listener is closed
 					continue
 				}
 				_ = response.Body.Close()

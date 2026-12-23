@@ -52,12 +52,16 @@ type Options struct {
 	Wait  time.Duration // how long a request is held for a peer in all; 0: 20 s
 	Retry time.Duration // pause between two tries; 0: 200 ms
 	Watch time.Duration // how often the epoch is read while an answer is awaited; 0: 1 s
+	// Drain is how long the replica of the epoch before may take to finish what it took: an answer's
+	// headers are awaited that long after the change; 0: not at all.
+	Drain time.Duration
 }
 
 // Forwarder passes requests on to the active replica. It holds a request, its body unread, until a
-// peer has proved itself, then sends it once. It gives up when the epoch changes before the answer's
-// headers have come, also in the middle of a body; after them there is no limit, as for any stream.
-// WebSockets pass.
+// peer has proved itself, then sends it once. After a change of the epoch it waits Drain for the
+// answer's headers, since a replica that handed over finishes what it took, and then gives up, also in
+// the middle of a body; one that was killed or whose node is lost ends the connection before. After
+// the headers there is no limit, as for any stream. WebSockets pass.
 type Forwarder struct{ options Options }
 
 // NewForwarder builds a Forwarder.
@@ -151,7 +155,7 @@ func (f *Forwarder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	proxy.ServeHTTP(w, r.WithContext(ctx))
 }
 
-// watch gives a request up when another epoch begins before the answer's headers are there.
+// watch gives a request up when the answer's headers are not there Drain after another epoch began.
 func (f *Forwarder) watch(ctx context.Context, epoch int64, heard <-chan struct{}, giveUp func()) {
 	ticker := time.NewTicker(f.options.Watch)
 	defer ticker.Stop()
@@ -167,10 +171,16 @@ func (f *Forwarder) watch(ctx context.Context, epoch int64, heard <-chan struct{
 		holder, err := f.options.Active(reading)
 		cancel()
 		// a failed read says nothing about the epoch
-		if err == nil && holder.Epoch != epoch {
-			giveUp()
-			return
+		if err != nil || holder.Epoch == epoch {
+			continue
 		}
+		select {
+		case <-ctx.Done():
+		case <-heard:
+		case <-time.After(f.options.Drain):
+			giveUp()
+		}
+		return
 	}
 }
 
@@ -200,7 +210,9 @@ func (f *Forwarder) reach(ctx context.Context) (net.Conn, Holder, error) {
 func connect(ctx context.Context, holder Holder) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, defaultHandshake)
 	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", holder.Address)
+	// A node that is lost sends nothing any more, not even a reset: the probes find that out.
+	dialer := &net.Dialer{KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: 5 * time.Second, Interval: 5 * time.Second, Count: 3}}
+	conn, err := dialer.DialContext(ctx, "tcp", holder.Address)
 	if err != nil {
 		return nil, err
 	}

@@ -410,6 +410,7 @@ attempts:
 			}
 			return nil, err
 		}
+		writtenDown(req.Context())
 		next, err := s.attempt(req, body, replay, kind, a, c)
 		if err != nil {
 			if resp != nil {

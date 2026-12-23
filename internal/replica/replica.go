@@ -47,6 +47,11 @@ type Engine interface {
 	Save() error
 	Relinquish()
 	Drain(cut context.Context, linger time.Duration)
+	// DrainWithin is how long Drain gives what is under way, at most: the same on every replica.
+	DrainWithin() time.Duration
+	// HoldBack admits nothing new on the public port and returns once what was admitted is written
+	// down, so that a planned handover refuses none of it. What the peer port brings is still taken.
+	HoldBack()
 	InFlight() int64
 	Exit()
 }
@@ -124,7 +129,7 @@ func New(options *Options) (*Replica, error) {
 // once nothing is left that would be lost with the process. cut (a second signal) ends the drain.
 func (r *Replica) Run(ctx, cut context.Context) error {
 	engine := r.options.Engine
-	forwarder, err := peer.NewForwarder(&peer.Options{Active: r.holder, Held: r.note, Passing: engine.BodyDeadline})
+	forwarder, err := peer.NewForwarder(&peer.Options{Active: r.holder, Held: r.note, Passing: engine.BodyDeadline, Drain: engine.DrainWithin()})
 	if err != nil {
 		return err
 	}
@@ -216,9 +221,13 @@ func (r *Replica) turn(ctx context.Context, failed <-chan error) (won bool, err 
 	case why := <-lost:
 		log.Printf("vibemon serve: %v", why)
 	}
-	// Admit nothing more first: from here on requests are passed on.
+	// No new proof on the peer port first; then nothing new is admitted: from here on requests are
+	// passed on.
 	r.ended.Store(true)
 	r.serving.Store(false)
+	if handover {
+		engine.HoldBack() // still active, and renewing
+	}
 	engine.Retire()
 	stop()
 	stopKeeping()

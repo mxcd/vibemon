@@ -34,6 +34,9 @@ type engine struct {
 	admitting atomic.Bool
 	inflight  atomic.Int64
 	bodies    atomic.Int64 // requests whose body got a deadline as they were passed
+	// slow, when set, is waited for before an answer.
+	slow  chan struct{}
+	taken atomic.Int64
 	// held, when set, is a stream that only a cut ends.
 	held bool
 	// parse, when set, stands for the engine reading the stored state.
@@ -55,7 +58,16 @@ func (e *engine) done() []string {
 	return slices.Clone(e.steps)
 }
 
-func (e *engine) here(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, e.name) }
+func (e *engine) here(w http.ResponseWriter, _ *http.Request) {
+	e.taken.Add(1)
+	if e.slow != nil {
+		<-e.slow
+	}
+	_, _ = io.WriteString(w, e.name)
+}
+
+func (e *engine) DrainWithin() time.Duration { return 30 * time.Second }
+func (e *engine) HoldBack()                  { e.step("hold") }
 
 func (e *engine) Listen(pass http.Handler) <-chan error {
 	e.pass = pass
@@ -296,7 +308,7 @@ func TestOneIsActiveAndHandsOver(t *testing.T) {
 		t.Error("a replica that hands over is ready")
 	}
 	w.ended(a)
-	want := []string{"load", "admit", "work", "retire", "stop", "save", "relinquish", "drain", "exit"}
+	want := []string{"load", "admit", "work", "hold", "retire", "stop", "save", "relinquish", "drain", "exit"}
 	if got := a.engine.done(); !slices.Equal(got, want) {
 		t.Errorf("steps %v", got)
 	}
@@ -543,5 +555,31 @@ func TestAStandbyThatEndsStillPassesOn(t *testing.T) {
 	w.ended(b)
 	if got := b.answer(); got != "" {
 		t.Errorf("after the linger the request was answered by %q", got)
+	}
+}
+
+// A request passed to the active replica and not yet answered at a planned handover is answered by it.
+func TestAPassedRequestSurvivesAPlannedHandover(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	release := make(chan struct{})
+	a := w.start("a", func(o *replica.Options, e *engine) { e.slow, o.Linger = release, 10*time.Second })
+	w.wait("a is ready", func() bool { return ready(a) })
+	b := w.start("b", nil)
+	w.wait("b is ready", func() bool { return ready(b) })
+	answered := make(chan string, 1)
+	go func() { answered <- b.answer() }()
+	w.wait("a has the request", func() bool { return a.engine.taken.Load() == 1 })
+	a.stop()
+	w.wait("b is active", func() bool { return strings.Contains(metrics(t, b), "vibemon_active 1\n") })
+	<-time.After(1500 * time.Millisecond) // the forwarder reads the epoch every second
+	close(release)
+	select {
+	case got := <-answered:
+		if got != "a" {
+			t.Errorf("answered by %q", got)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("no answer")
 	}
 }
