@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -51,20 +52,22 @@ func OpenImportSource(stateDir, homesDir string) (*ImportSource, error) {
 	return s, nil
 }
 
-// refuseDirectories refuses the directories the import may not touch: the user's interactive Codex
-// home, and on a Mac the desktop app's own, whose logins it renames out from under the app.
+// refuseDirectories refuses the directories the import may not touch.
 func (s *ImportSource) refuseDirectories() error {
-	home := os.Getenv("HOME")
-	for _, dir := range []string{s.state, s.homes} {
+	return errors.Join(refuseDirectory(s.state), refuseDirectory(s.homes))
+}
+
+// refuseDirectory refuses dir when it is, or lies in, the user's interactive Codex home or, on a Mac,
+// a directory of the desktop app, whose logins the import would rename out from under it.
+func refuseDirectory(dir string) error {
+	for _, home := range userHomes() {
 		if within(dir, filepath.Join(home, ".codex")) {
 			return fmt.Errorf("%s is the interactive login (~/.codex) and is never imported", dir)
 		}
-	}
-	if runtime.GOOS != "darwin" {
-		return nil
-	}
-	for _, own := range []string{filepath.Join(home, "Library", "Application Support", "vibemon"), filepath.Join(home, ".vibemon")} {
-		for _, dir := range []string{s.state, s.homes} {
+		if runtime.GOOS != "darwin" {
+			continue
+		}
+		for _, own := range []string{filepath.Join(home, "Library", "Application Support", "vibemon"), filepath.Join(home, ".vibemon")} {
 			if within(dir, own) {
 				return fmt.Errorf("%s belongs to the desktop app and is never imported", dir)
 			}
@@ -73,16 +76,65 @@ func (s *ImportSource) refuseDirectories() error {
 	return nil
 }
 
-// within reports whether dir is of, or lies in it, by name or behind links.
-func within(dir, of string) bool {
-	real := func(path string) string {
-		if resolved, err := filepath.EvalSymlinks(path); err == nil {
-			return resolved
-		}
-		return cleanPath(path)
+// systemHome is the home the system knows for this user; tests replace it.
+var systemHome = func() (string, error) {
+	u, err := user.Current()
+	if err != nil {
+		return "", err
 	}
-	relative, err := filepath.Rel(real(of), real(dir))
-	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
+	return u.HomeDir, nil
+}
+
+// userHomes are the homes whose directories are the user's: HOME, and whatever HOME says, the one the
+// system knows.
+func userHomes() []string {
+	homes := []string{os.Getenv("HOME")}
+	if home, err := systemHome(); err == nil {
+		homes = append(homes, home)
+	}
+	return homes
+}
+
+// within reports whether dir is of, or lies in it: it or one of its parents is that directory, by
+// the path as written or by the path behind its links.
+func within(dir, of string) bool {
+	paths := []string{dir}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		paths = append(paths, resolved)
+	}
+	for _, path := range paths {
+		path, err := filepath.Abs(path)
+		if err != nil {
+			return true // where it lies is unknown: refused
+		}
+		for {
+			if sameDir(path, of) {
+				return true
+			}
+			parent := filepath.Dir(path)
+			if parent == path {
+				break
+			}
+			path = parent
+		}
+	}
+	return false
+}
+
+// sameDir: by name, as the file system of a Mac compares it there, and by file for links.
+func sameDir(a, b string) bool {
+	absolute := func(path string) string {
+		if full, err := filepath.Abs(path); err == nil {
+			return full
+		}
+		return path
+	}
+	if first, second := absolute(a), absolute(b); first == second || runtime.GOOS == "darwin" && strings.EqualFold(first, second) {
+		return true
+	}
+	first, errFirst := os.Stat(a)
+	second, errSecond := os.Stat(b)
+	return errFirst == nil && errSecond == nil && os.SameFile(first, second)
 }
 
 func (s *ImportSource) lock() error {
@@ -103,8 +155,8 @@ func (s *ImportSource) lock() error {
 		return err
 	}
 	for _, home := range homes {
-		if isOwnCodexHome(home) {
-			return fmt.Errorf("%s is the interactive login (~/.codex) and is never imported", home)
+		if err := refuseDirectory(home); err != nil {
+			return err
 		}
 		release, err := importLock(filepath.Join(home, codexRefreshLock), true)
 		if err != nil {
