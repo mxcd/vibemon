@@ -112,3 +112,51 @@ func TestARetiredReplicaForgetsTheAccountGauges(t *testing.T) {
 		t.Errorf("still shown:\n%s", body)
 	}
 }
+
+// stuckWriter is a scraper that does not read.
+type stuckWriter struct {
+	*httptest.ResponseRecorder
+	writing, release chan struct{}
+	first            sync.Once
+}
+
+func (s *stuckWriter) Write(p []byte) (int, error) {
+	s.first.Do(func() { close(s.writing) })
+	<-s.release
+	return len(p), nil
+}
+
+// A scrape whose client does not read holds neither the retiring nor a request's counting.
+func TestAStuckScrapeHoldsNothing(t *testing.T) {
+	m := sharedStore(t)
+	beforeSecrets := secrets
+	t.Cleanup(func() { secrets = beforeSecrets })
+	t.Setenv("VIBEMON_STATE", "")
+	serve, err := OpenServe(&ServeOptions{Listen: "127.0.0.1:0", Ops: "127.0.0.1:0", Shared: m})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serve.Listen(http.NotFoundHandler())
+	t.Cleanup(func() { serve.Drain(context.Background(), 0); serve.Exit() })
+	serve.Admit()
+	scraper := &stuckWriter{ResponseRecorder: httptest.NewRecorder(), writing: make(chan struct{}), release: make(chan struct{})}
+	scraped := make(chan struct{})
+	go func() {
+		defer close(scraped)
+		serve.server.opsHandler().ServeHTTP(scraper, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	}()
+	defer func() { close(scraper.release); <-scraped }()
+	<-scraper.writing
+	for name, step := range map[string]func(){
+		"Retire":     serve.Retire,
+		"a counting": func() { serve.server.metrics.inc("vibemon_proxy_requests_total", "harness", kindClaude, "code", "200") },
+	} {
+		done := make(chan struct{})
+		go func() { defer close(done); step() }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s waits for the scraper", name)
+		}
+	}
+}

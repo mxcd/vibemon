@@ -115,11 +115,10 @@ func (s *Serve) Load() error { return s.server.loadState() }
 // Admit makes this process answer the requests itself.
 func (s *Serve) Admit() { s.server.admitting.Store(true) }
 
-// Retire admits nothing more: requests are passed on again, the poll ends after its current account,
-// and the metrics say nothing of the accounts any more.
+// Retire admits nothing more: requests are passed on again, the poll ends after its current account.
+// It waits for nobody who scrapes: the next scrape drops what /metrics says of the accounts.
 func (s *Serve) Retire() {
 	s.server.admitting.Store(false)
-	s.server.forgetGauges()
 	s.server.mon.stop()
 }
 

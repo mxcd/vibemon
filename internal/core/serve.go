@@ -440,8 +440,10 @@ func (s *server) opsHandler() http.Handler {
 		// concurrent render would see them half written.
 		s.scrapeMu.Lock()
 		defer s.scrapeMu.Unlock()
-		if !s.shared || s.admitting.Load() { // the accounts and runs are the active replica's to show
+		if !s.shared || s.admitting.Load() {
 			s.collectGauges()
+		} else { // the accounts and runs are the active replica's to show
+			s.metrics.reset(accountGauges...)
 		}
 		s.metrics.ServeHTTP(w, r)
 		if s.moreMetrics != nil {

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
@@ -125,7 +126,10 @@ func (m *metrics) write(w io.Writer) {
 
 func (m *metrics) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	m.write(w)
+	// Rendered first: every request counts under the lock write holds, and a client may read slowly.
+	var rendered bytes.Buffer
+	m.write(&rendered)
+	_, _ = w.Write(rendered.Bytes())
 }
 
 // collectGauges sets the gauges of plan 13.5 from the server's state, at each scrape. Label values
@@ -157,13 +161,6 @@ func (s *server) collectGauges() {
 
 // accountGauges are what collectGauges writes of the accounts and their runs.
 var accountGauges = []string{"vibemon_runs", "vibemon_account_usable", "vibemon_account_needs_login", "vibemon_account_window_percent"}
-
-// forgetGauges drops them: once another replica is active they are its to show.
-func (s *server) forgetGauges() {
-	s.scrapeMu.Lock()
-	defer s.scrapeMu.Unlock()
-	s.metrics.reset(accountGauges...)
-}
 
 // readiness is an account as the ranking sees it now, and whether it can take a new run.
 type readiness struct {
