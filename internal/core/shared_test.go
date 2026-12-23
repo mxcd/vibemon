@@ -720,3 +720,48 @@ func TestAFailedSecondDispatchCountsAsDispatched(t *testing.T) {
 		t.Errorf("rows left: %v", slices.Sorted(maps.Keys(c.m.runs)))
 	}
 }
+
+// A run the store has not got is stored as the dispatch sends it: without what is counted.
+func TestADispatchCarriesNoTotals(t *testing.T) {
+	c := newCountedRuns(t)
+	s := c.next()
+	lines := []usageTotal{{Model: "m", Billing: "billed", Tokens: map[string]int64{"input": 10}}}
+	s.runs["w"] = &run{Lease: true, Usage: lines, Unmetered: 1, Pending: lines, PendingUnmetered: 1}
+	c.start(s, "q")
+	var stored run
+	if err := json.Unmarshal(c.m.runs["w"], &stored); err != nil {
+		t.Fatal(err)
+	}
+	if !stored.Lease || stored.Account != "key:k" || stored.Usage != nil || stored.Unmetered != 0 || stored.Pending != nil || stored.PendingUnmetered != 0 {
+		t.Errorf("stored: %s", c.m.runs["w"])
+	}
+}
+
+// A dispatch the store took and did not answer leaves no row behind: the next save strikes it, and a
+// process that stands down before that says that it used nothing.
+func TestAFailedDispatchIsStruck(t *testing.T) {
+	for _, standsDown := range []bool{false, true} {
+		c := newCountedRuns(t)
+		s := c.next()
+		c.m.lostReply = true
+		s.runs["w"] = &run{Lease: true, inflight: 1}
+		tok := &runToken{Worker: "w", ID: "q"}
+		if err := s.dispatch(*tok, c.account); err == nil {
+			t.Fatal("dispatched")
+		}
+		s.leave(tok)
+		if standsDown {
+			s.relinquish()
+			if got := string(c.m.finished["q"]); got != "{}" {
+				t.Errorf("written into the row: %q", got)
+			}
+			continue
+		}
+		if err := s.saveRuns(); err != nil {
+			t.Fatal(err)
+		}
+		if len(c.m.earlier) != 0 {
+			t.Errorf("rows left: %+v", c.m.earlier)
+		}
+	}
+}
