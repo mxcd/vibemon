@@ -19,6 +19,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/mxcd/vibemon/internal/oidctest"
 )
 
@@ -147,7 +149,7 @@ func setUp(server string) error {
 			return err
 		}
 		header := http.Header{"Content-Type": {"application/json"}, "Origin": {server},
-			"Idempotency-Key": {fmt.Sprintf("standin-%d", time.Now().UnixNano())}}
+			"Idempotency-Key": {uuid.NewString()}}
 		status, got, err := send(client, http.MethodPost, server+path, header, raw)
 		if err != nil {
 			return err
