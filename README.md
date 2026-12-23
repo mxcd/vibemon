@@ -760,6 +760,10 @@ SELECT (SELECT count(*) FROM api_keys WHERE pooled AND revoked_at IS NULL)
 
 Start the old version only if the last line says 0.
 
+**Coming forward again, every pool is empty.** The old version writes the vault back without the filing
+ids of the accounts. The pools and their titles stay, but no pool holds an account. Put the accounts
+back into their pools (Pools), and make new pooled keys in place of the revoked ones.
+
 ### Lease tokens
 
 A client that runs units of work (an agent factory) holds an API key of a user with the scope
