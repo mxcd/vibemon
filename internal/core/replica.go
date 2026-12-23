@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/mxcd/vibemon/internal/state"
@@ -114,3 +115,12 @@ func (s *Serve) InFlight() int64 { return s.server.inflight.Load() }
 
 // Exit closes the ops listener.
 func (s *Serve) Exit() { _ = s.serving.ops.Close() }
+
+// Hostname is the replica's name on the network, "replica" when it has none.
+func Hostname() string {
+	name, err := os.Hostname()
+	if err != nil || name == "" {
+		return "replica"
+	}
+	return name
+}

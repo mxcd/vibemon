@@ -22,7 +22,12 @@ import (
 	"github.com/mxcd/vibemon/internal/testdatabase"
 )
 
-func TestMain(m *testing.M) { os.Exit(testdatabase.Main(m).Run()) }
+func TestMain(m *testing.M) {
+	if os.Getenv(replicaProcess) != "" {
+		os.Exit(serveAsReplica())
+	}
+	os.Exit(testdatabase.Main(m).Run())
+}
 
 // The people of the tests: ada is an admin by her verified email, bob and carol are users.
 var testUsers = []oidctest.User{

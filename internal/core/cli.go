@@ -24,12 +24,29 @@ var version = "dev"
 func Version() string { return version }
 
 // Main runs the command line os.Args names; a bare vibemon runs the app.
+// refuseOnReplica: beside a shared serve (VIBEMON_SEAL_KEYS) the accounts are not in files, so a verb
+// would read and write beside the state the replicas use.
+func refuseOnReplica(verb string) error {
+	switch verb {
+	case "version", "help", "-h", "--help":
+		return nil
+	}
+	if os.Getenv("VIBEMON_SEAL_KEYS") == "" {
+		return nil
+	}
+	return fmt.Errorf("vibemon %s: the accounts of a shared serve (VIBEMON_SEAL_KEYS) are managed in its dashboard", verb)
+}
+
 func Main() {
 	if len(os.Args) < 2 {
 		if err := runApp(); err != nil {
 			log.Fatalf("vibemon: %v", err)
 		}
 		return
+	}
+	if err := refuseOnReplica(os.Args[1]); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
 	}
 	var err error
 	switch os.Args[1] {

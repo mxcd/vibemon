@@ -9,7 +9,6 @@ import (
 	"os"
 	"time"
 
-	"github.com/govengers/auth/seal"
 	"github.com/govengers/config/v2"
 
 	"github.com/mxcd/vibemon/internal/core"
@@ -41,13 +40,9 @@ func runState(args []string, out io.Writer) error {
 	}, &config.LoadConfigOptions{DisableDotEnv: true}); err != nil {
 		return err
 	}
-	keys, err := seal.ParseKeys(sealKeys)
+	sealer, err := sealerOf(sealKeys)
 	if err != nil {
-		return fmt.Errorf("VIBEMON_SEAL_KEYS: %w", err)
-	}
-	sealer, err := seal.New(&seal.Options{Keys: keys})
-	if err != nil {
-		return fmt.Errorf("VIBEMON_SEAL_KEYS: %w", err)
+		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()

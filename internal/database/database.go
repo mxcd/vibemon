@@ -381,3 +381,16 @@ func (d *Database) Touch(ctx context.Context, tables ...string) {
 // Now is the time a row records: UTC, at the microsecond PostgreSQL keeps, so a value reads back as
 // it was written on both dialects.
 func Now() time.Time { return time.Now().UTC().Truncate(time.Microsecond) }
+
+// SharedImported reports whether an installation's state was imported into this database for shared
+// mode. A serve on files must not start on it: its files are not the state any more.
+func (d *Database) SharedImported(ctx context.Context) (bool, error) {
+	if d.pool == nil {
+		return false, nil // shared mode is PostgreSQL's alone
+	}
+	var imported bool
+	if err := d.pool.QueryRow(ctx, "SELECT imported_at IS NOT NULL FROM leadership").Scan(&imported); err != nil {
+		return false, fmt.Errorf("database: shared state: %w", err)
+	}
+	return imported, nil
+}

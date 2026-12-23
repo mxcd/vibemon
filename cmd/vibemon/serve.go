@@ -33,6 +33,7 @@ import (
 	"github.com/mxcd/vibemon/internal/repository"
 	"github.com/mxcd/vibemon/internal/server"
 	"github.com/mxcd/vibemon/internal/service"
+	"github.com/mxcd/vibemon/internal/sharedstate"
 	"github.com/mxcd/vibemon/internal/web"
 )
 
@@ -49,6 +50,10 @@ type configuration struct {
 	InsecureCookie   bool
 	Listen           string
 	OpsListen        string
+	// Shared mode (shared.go): the seal keys turn it on.
+	SealKeys   string
+	PeerListen string
+	PodIP      string
 }
 
 // dashboard reports whether the dashboard and its API run: only with an IdP to sign in at.
@@ -67,6 +72,9 @@ func loadConfiguration() (*configuration, error) {
 		config.Bool("VIBEMON_INSECURE_COOKIE").Default(false).Into(&c.InsecureCookie),
 		config.String("VIBEMON_LISTEN").Default("").Into(&c.Listen),
 		config.String("VIBEMON_OPS_LISTEN").Default("").Into(&c.OpsListen),
+		config.String("VIBEMON_SEAL_KEYS").Default("").Sensitive().Into(&c.SealKeys),
+		config.String("VIBEMON_PEER_LISTEN").Default(":6664").Into(&c.PeerListen),
+		config.String("VIBEMON_POD_IP").Default("").Into(&c.PodIP),
 	}, &config.LoadConfigOptions{DisableDotEnv: true}) // a CLI runs anywhere: never a stranger's .env
 	if err != nil {
 		return nil, err
@@ -104,21 +112,45 @@ func runServe(args []string) error {
 		return errors.New("vibemon serve needs VIBEMON_OIDC_ISSUER: the proxy admits only its users' API keys and lease tokens, " +
 			"and keys are made in the dashboard (the HMAC run tokens of server.json's endpoints are gone)")
 	}
-	engine, err := core.OpenServe(&core.ServeOptions{ConfigPath: *configPath, Listen: configuration.Listen, Ops: configuration.OpsListen})
+	options := &core.ServeOptions{ConfigPath: *configPath, Listen: configuration.Listen, Ops: configuration.OpsListen}
+	applicationOptions := &applicationOptions{Configuration: configuration}
+	var store *sharedstate.Store
+	if configuration.shared() {
+		if store, err = openSharedStore(context.Background(), configuration); err != nil {
+			return err
+		}
+		defer store.Close()
+		// The database's clock: what has expired for one replica has expired for the next.
+		options.Shared, options.Now, applicationOptions.Clock = store, store.Now, store.Now
+	}
+	engine, err := core.OpenServe(options)
 	if err != nil {
 		return err
+	}
+	applicationOptions.Pool, applicationOptions.Leases = engine, engine
+	if store == nil {
+		applicationOptions.SQLitePath = filepath.Join(core.StateDir(), "vibemon.db")
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
 	cut, cutNow := context.WithCancel(context.Background())
 	defer cutNow()
-	app, err := newApplication(ctx, &applicationOptions{Configuration: configuration, Pool: engine, Leases: engine,
-		SQLitePath: filepath.Join(core.StateDir(), "vibemon.db")})
+	app, err := newApplication(ctx, applicationOptions)
 	if err != nil {
 		engine.Close()
 		return err
 	}
 	defer app.close()
+	if store == nil {
+		imported, err := app.database.SharedImported(ctx)
+		if err == nil && imported {
+			err = errors.New("this database holds the state of shared mode: set VIBEMON_SEAL_KEYS")
+		}
+		if err != nil {
+			engine.Close()
+			return err
+		}
+	}
 	engine.MountApp(app.router)
 	engine.AdmitKeys(keyAdmission(app.services))
 	followAccessChanges(ctx, app, engine.ForgetUsable)
@@ -139,6 +171,15 @@ func runServe(args []string) error {
 	}
 	engine.AddMetrics(func(writer io.Writer) error { return writeMetrics(writer, app.metrics) })
 	pumpPoolChanges(ctx, app.database)
+	run := engine.Run
+	if store != nil {
+		one, err := newReplica(configuration, store, engine, app)
+		if err != nil {
+			engine.Close()
+			return err
+		}
+		run = one.Run
+	}
 	log.Printf("vibemon serve: dashboard at %s (database: %s)", configuration.PublicURL, app.database.Dialect())
 	// The first signal drains, a second cuts the drain short; both end in the same exit order, so a
 	// refresh in flight still stores its token.
@@ -151,7 +192,7 @@ func runServe(args []string) error {
 		log.Printf("vibemon serve: second signal, cutting the drain")
 		cutNow()
 	}()
-	return engine.Run(ctx, cut)
+	return run(ctx, cut)
 }
 
 // applicationOptions is what the dashboard and its API are built from: the configuration, the pool
@@ -164,6 +205,8 @@ type applicationOptions struct {
 	SQLitePath    string
 	// Events is where the wide events go: stderr, the journal, by default.
 	Events io.Writer
+	// Clock is the services' time; nil is this computer's.
+	Clock service.Clock
 }
 
 // application is the dashboard and its API: what serve mounts and the tests drive.
@@ -338,19 +381,19 @@ func newServices(c *configuration, db *database.Database, repositories *reposito
 	var set serviceSet
 	var failures [6]error
 	set.users, failures[0] = service.NewUserService(&service.UserServiceOptions{UserRepository: repositories.users, LocalLoginRepository: repositories.localLogins,
-		AuditRepository: repositories.audit, UnitOfWork: db, AdminEmails: c.AdminEmails})
+		AuditRepository: repositories.audit, UnitOfWork: db, AdminEmails: c.AdminEmails, Clock: options.Clock})
 	set.keys, failures[1] = service.NewAPIKeyService(&service.APIKeyServiceOptions{APIKeyRepository: repositories.keys,
-		UserRepository: repositories.users, NamedPoolRepository: repositories.namedPools})
+		UserRepository: repositories.users, NamedPoolRepository: repositories.namedPools, Clock: options.Clock})
 	set.namedPools, failures[5] = service.NewNamedPoolService(&service.NamedPoolServiceOptions{NamedPoolRepository: repositories.namedPools,
-		APIKeyRepository: repositories.keys, UserRepository: repositories.users, Pool: options.Pool})
+		APIKeyRepository: repositories.keys, UserRepository: repositories.users, Pool: options.Pool, Clock: options.Clock})
 	if failures[5] != nil {
 		return nil, failures[5]
 	}
 	set.pool, failures[2] = service.NewPoolService(&service.PoolServiceOptions{Pool: options.Pool, AccountRepository: repositories.accounts,
-		UserRepository: repositories.users, UnitOfWork: db, NamedPoolRepository: repositories.namedPools})
+		UserRepository: repositories.users, UnitOfWork: db, NamedPoolRepository: repositories.namedPools, Clock: options.Clock})
 	set.audit, failures[3] = service.NewAuditService(&service.AuditServiceOptions{AuditRepository: repositories.audit, UserRepository: repositories.users})
 	set.leases, failures[4] = service.NewLeaseService(&service.LeaseServiceOptions{LeaseRepository: repositories.leases,
-		UserRepository: repositories.users, Meter: options.Leases, NamedPools: set.namedPools})
+		UserRepository: repositories.users, Meter: options.Leases, NamedPools: set.namedPools, Clock: options.Clock})
 	return &set, errors.Join(failures[:]...)
 }
 

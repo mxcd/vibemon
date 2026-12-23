@@ -391,3 +391,20 @@ func TestASharedServePassesOnUntilItAdmits(t *testing.T) {
 		t.Error("the clock is not the store's")
 	}
 }
+
+// Beside a shared serve the account verbs would work beside the state the replicas use.
+func TestAccountVerbsAreRefusedOnAReplica(t *testing.T) {
+	t.Setenv("VIBEMON_SEAL_KEYS", "")
+	if err := refuseOnReplica("capture"); err != nil {
+		t.Errorf("without seal keys: %v", err)
+	}
+	t.Setenv("VIBEMON_SEAL_KEYS", "one:made-up")
+	for _, verb := range []string{"capture", "codex", "remove", "exec", "proxy"} {
+		if err := refuseOnReplica(verb); err == nil {
+			t.Errorf("%s is not refused", verb)
+		}
+	}
+	if err := refuseOnReplica("version"); err != nil {
+		t.Errorf("version: %v", err)
+	}
+}
