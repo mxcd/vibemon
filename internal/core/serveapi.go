@@ -328,8 +328,8 @@ func (s *Serve) Refresh() { go s.server.mon.poll(true) }
 
 // The account operations of the dashboard run the CLI's functions with an admission: check runs
 // under vault.lock before anything is written (Admit). A refusal of the check comes back as it is,
-// a store that did not answer as model.ErrBusy, any other failure as model.Invalid with core's own words: the credential was not one vibemon takes
-// (core's messages never quote a credential).
+// a store that did not answer as model.ErrBusy, any other failure as model.Invalid with core's own
+// words: the credential was not one vibemon takes (core's messages never quote a credential).
 
 // admission wraps a dashboard's check: it tells the check's own refusal from core's, and keeps what
 // the vault held under every key the write reaches, read under vault.lock (which the operation holds
@@ -555,16 +555,17 @@ func (s *Serve) Remove(key string) error {
 	if a == nil {
 		return ErrNoAccount
 	}
-	if err := forget(v, key); err != nil {
-		return err
-	}
 	// On the server nobody else uses a pooled ChatGPT login: its auth.json goes with the account, so
 	// no later filing can find it in the home and revive it (review round 2, A). The CLI keeps the
-	// home, where deleting it is the user's logout.
+	// home, where deleting it is the user's logout. It goes before the entry: after a failure the entry is
+	// still there, and a second removal does the whole work.
 	if a.kind() == kindCodex && a.APIKey == "" {
 		if err := dropCodexLogin(a.Email); err != nil {
 			return err
 		}
+	}
+	if err := forget(v, key); err != nil {
+		return err
 	}
 	s.changedVault()
 	return nil

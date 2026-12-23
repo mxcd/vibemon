@@ -387,7 +387,7 @@ func (s *server) enterAs(tok *runToken, userID, keyID string) string {
 		r = &run{UserID: userID, APIKeyID: keyID, FirstAt: now}
 		s.runs[tok.Worker] = r
 	}
-	if r.inflight >= s.cfg.RunInflight {
+	if r.inflight-r.earlier >= s.cfg.RunInflight {
 		return "run-busy"
 	}
 	r.inflight++
@@ -413,7 +413,7 @@ func (s *server) enterLease(tok *runToken, userID string) string {
 		r = &run{FirstAt: now}
 		s.runs[tok.Worker] = r
 	}
-	if r.inflight >= s.cfg.RunInflight {
+	if r.inflight-r.earlier >= s.cfg.RunInflight {
 		return "run-busy"
 	}
 	r.inflight++
