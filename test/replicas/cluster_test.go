@@ -32,6 +32,10 @@ import (
 
 const admin = "ada"
 
+// manyRuns is the configuration of a scenario that opens sessions until something happens: a key keeps
+// only so many runs, 32 by default, and every further one is answered 429.
+const manyRuns = `{"drainSeconds":20,"keyRuns":100000}`
+
 type output struct {
 	mu   sync.Mutex
 	text bytes.Buffer

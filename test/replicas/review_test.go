@@ -95,7 +95,7 @@ func TestARefreshFollowsNoRedirect(t *testing.T) {
 func TestAThrottledRefreshWithoutADatabaseIsClosedBeforeTheProcessEnds(t *testing.T) {
 	scenario(t)
 	drain := 10 * time.Second // the process would end this long after it stepped down
-	c := newCluster(t, 2, `{"drainSeconds":10}`, "a")
+	c := newCluster(t, 2, `{"drainSeconds":10,"keyRuns":100000}`, "a")
 	holder := c.awaitActive(nil)
 	c.answers("run", "a")
 	held := c.provider.Hold(provider.Accepted, "a")

@@ -116,7 +116,8 @@ func faultDuringARefresh(t *testing.T, codex bool) {
 // process has stored its pair, the account is used again by itself (plan section 3, rule 4).
 func TestAccountComesBackWhenAnotherProcessStoresItsPair(t *testing.T) {
 	scenario(t)
-	c := newCluster(t, 2, "", "a", "b")
+	// Every look for the account is a session of its own: the key must not run out of them.
+	c := newCluster(t, 2, manyRuns, "a", "b")
 	holder := c.awaitActive(nil)
 	c.order("a", "b")
 	c.answers("victim", "a")
@@ -136,5 +137,42 @@ func TestAccountComesBackWhenAnotherProcessStoresItsPair(t *testing.T) {
 		return c.send("later-"+strconv.FormatInt(time.Now().UnixNano(), 10), "", "").account == "a"
 	}) {
 		t.Error("15 s after its new login is stored, the account is still left alone")
+	}
+}
+
+// A person signs in anew while a stopped process holds the answer to a refresh of the old login. The
+// pair it stores when it wakes is late and must not replace theirs.
+func TestALatePairDoesNotReplaceANewSignIn(t *testing.T) {
+	for _, codex := range []bool{false, true} {
+		t.Run(map[bool]string{false: "claude", true: "codex"}[codex], func(t *testing.T) {
+			scenario(t)
+			c := newCluster(t, 2, `{"drainSeconds":20,"spreadWindows":false}`)
+			c.codex = codex
+			c.addAccount("a")
+			c.addAccount("b")
+			holder := c.awaitActive(nil)
+			c.order("a", "b")
+			c.answers("victim", "a")
+			held := c.provider.Hold(provider.Rotated, "a")
+			c.provider.Revoke("a")
+			victim := make(chan reply, 1)
+			go func() { victim <- c.send("victim", "", "") }()
+			await(t, held)
+			holder.signal(syscall.SIGSTOP)
+			c.awaitActive(holder)
+			c.gap(time.Now(), "probe")
+			c.addAccount("a") // the person's new login
+			c.answers("signed in", "a")
+			held.Release()
+			holder.signal(syscall.SIGCONT)
+			<-victim
+			eventually(t, "the woken process has ended", holder.ended)
+			// The next refresh brings whatever login is stored: the late pair's would be refused.
+			c.provider.Revoke("a")
+			c.answers("after", "a")
+			if n := c.count(`SELECT count(*) FROM logins WHERE rejected_generation = generation`); n != 0 {
+				t.Errorf("%d logins were refused by the provider: the stored one is not the person's", n)
+			}
+		})
 	}
 }

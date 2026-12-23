@@ -178,3 +178,32 @@ func TestBoundsAcrossThreeProcesses(t *testing.T) {
 		t.Error("the run stays refused after its streams ended")
 	}
 }
+
+// The active process is killed with a run's whole bound in open streams: the run is answered as soon as
+// another process is active, not only when the dead one's requests expire.
+func TestARunIsAnsweredAfterAKillWithItsBoundFull(t *testing.T) {
+	scenario(t)
+	c := newCluster(t, 2, `{"drainSeconds":60,"runInflight":2,"userInflight":2}`, "a")
+	active := c.awaitActive(nil)
+	done := make(chan reply, 2)
+	var streams []*provider.Barrier
+	for i := range 2 {
+		name := fmt.Sprintf("killed-%d", i)
+		held := c.provider.HoldMessage(name)
+		go func() { done <- c.send("bounded", "", name) }()
+		await(t, held)
+		streams = append(streams, held)
+	}
+	if got := c.send("bounded", "", ""); got.status != http.StatusTooManyRequests {
+		t.Errorf("a third request of the run: %+v", got)
+	}
+	active.end()
+	c.awaitActive(active)
+	if !within(10*time.Second, func() bool { return c.send("bounded", "", "").status == http.StatusOK }) {
+		t.Error("10 s after another process is active, the run is still refused")
+	}
+	for _, held := range streams {
+		held.Release()
+		<-done
+	}
+}
