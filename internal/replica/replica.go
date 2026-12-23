@@ -36,6 +36,8 @@ type Store interface {
 type Engine interface {
 	Listen(pass http.Handler) <-chan error
 	Local(unavailable http.Handler) http.Handler
+	// Parse reads everything that is stored as Load and the requests would, and changes nothing.
+	Parse(documents, logins, runs map[string][]byte) error
 	Load() error
 	Admit()
 	Retire()
@@ -65,7 +67,7 @@ type Options struct {
 	Gone    time.Duration // nobody active this long after stepping down ends the drain: 5 s
 	Results time.Duration // wait for usage that is not written: 60 s
 	Reseal  time.Duration // between two reseals: 1 min
-	Inspect time.Duration // between two proofs that the state opens: 30 s
+	Inspect time.Duration // between two proofs that the state opens and parses: 30 s
 	Poll    time.Duration // between two looks at what is left before the exit: 100 ms
 }
 
@@ -164,9 +166,12 @@ func (r *Replica) Run(ctx, cut context.Context) error {
 func (r *Replica) turn(ctx context.Context, failed <-chan error) (won bool, err error) {
 	store, engine := r.options.Store, r.options.Engine
 	for !won {
-		won, err = store.BecomeActive(ctx, r.options.Address, r.secret)
-		if err != nil && ctx.Err() == nil {
-			log.Printf("vibemon serve: standing by: %v", err)
+		// Only a replica that has just opened and parsed the whole state tries to take over.
+		if r.proven() {
+			won, err = store.BecomeActive(ctx, r.options.Address, r.secret)
+			if err != nil && ctx.Err() == nil {
+				log.Printf("vibemon serve: standing by: %v", err)
+			}
 		}
 		if won {
 			break
@@ -188,7 +193,12 @@ func (r *Replica) turn(ctx context.Context, failed <-chan error) (won bool, err 
 			lost <- err
 		}
 	}()
-	if err := engine.Load(); err != nil {
+	// Once more: the one before may have written since the last proof.
+	err = r.prove(keeping)
+	if err == nil {
+		err = engine.Load()
+	}
+	if err != nil {
 		stopKeeping()
 		r.handOver()
 		return true, err
@@ -313,15 +323,8 @@ func (r *Replica) watch(ctx context.Context) {
 		prove := time.Since(r.inspectedAt) >= r.options.Inspect
 		r.mu.Unlock()
 		if prove {
-			inspecting, done := context.WithTimeout(ctx, inspectWithin/2)
-			_, err := r.options.Store.Inspect(inspecting)
-			done()
-			if err == nil {
-				r.mu.Lock()
-				r.inspectedAt = time.Now()
-				r.mu.Unlock()
-			} else if ctx.Err() == nil {
-				log.Printf("vibemon serve: the stored state does not open: %v", err)
+			if err := r.prove(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("vibemon serve: the stored state cannot be served from: %v", err)
 			}
 		}
 		select {
@@ -330,6 +333,30 @@ func (r *Replica) watch(ctx context.Context) {
 		case <-time.After(r.options.Try):
 		}
 	}
+}
+
+// prove opens the whole stored state with this replica's keys and parses it.
+func (r *Replica) prove(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, inspectWithin/2)
+	defer cancel()
+	stored, err := r.options.Store.Inspect(ctx)
+	if err == nil {
+		err = r.options.Engine.Parse(stored.Documents, stored.Logins, stored.Runs)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.inspectedAt = time.Time{}
+	if err == nil {
+		r.inspectedAt = time.Now()
+	}
+	return err
+}
+
+// proven reports whether a proof of the last minute succeeded and none failed since.
+func (r *Replica) proven() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return time.Since(r.inspectedAt) < inspectWithin
 }
 
 // reseal keeps sealing under the first key, for as long as this process is active.

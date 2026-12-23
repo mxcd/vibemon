@@ -10,7 +10,7 @@ import (
 
 // Ready answers whether this replica takes requests: the active one once it has loaded the state; a
 // standby that read the row within the last 3 s with somebody active, or gone less than a minute, and
-// that has opened the whole stored state with its own keys within the last minute.
+// that has opened the whole stored state with its own keys and parsed it within the last minute.
 func (r *Replica) Ready(context.Context) error {
 	if r.ended.Load() {
 		return errors.New("replica: ending")
@@ -29,7 +29,7 @@ func (r *Replica) Ready(context.Context) error {
 	case r.gone >= goneWithin:
 		return errors.New("replica: nobody is active")
 	case time.Since(r.inspectedAt) > inspectWithin:
-		return errors.New("replica: the stored state was not opened")
+		return errors.New("replica: the stored state was not opened and parsed")
 	}
 	return nil
 }

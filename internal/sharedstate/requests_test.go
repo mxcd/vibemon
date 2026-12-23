@@ -79,7 +79,7 @@ func TestSealKeyChange(t *testing.T) {
 	if err := a.Write(state.DocumentVault, []byte("vault")); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.SaveRuns(nil, nil, []byte("meter"), nil); err != nil {
+	if err := a.SaveRuns(map[string][]byte{"run-1": []byte(`{"n":1}`)}, nil, []byte("meter"), nil); err != nil {
 		t.Fatal(err)
 	}
 	call := pause(t, a)
@@ -105,7 +105,7 @@ func TestSealKeyChange(t *testing.T) {
 	}
 	stored, err := w.open("c", next).Inspect(ctx)
 	if err != nil || string(stored.Logins[account]) != "second" || string(stored.Logins["idle"]) != "idle" ||
-		string(stored.Documents["vault"]) != "vault" || string(stored.Documents["meter"]) != "meter" {
+		string(stored.Documents["vault"]) != "vault" || len(stored.Runs) != 1 || stored.Runs["run-1"] == nil || string(stored.Documents["meter"]) != "meter" {
 		t.Fatalf("Inspect with the new key alone: %s, %v", stored, err)
 	}
 	later(b)
