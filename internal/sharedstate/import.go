@@ -26,8 +26,21 @@ type Source interface {
 	Retire(step func(string) error) error
 }
 
+// Migrated reports whether the database holds the tables of the shared state. The database of an
+// installation with files holds none before its first import.
+func (s *Store) Migrated(ctx context.Context) (bool, error) {
+	var there bool
+	if err := s.pool.QueryRow(ctx, "SELECT to_regclass('leadership') IS NOT NULL").Scan(&there); err != nil {
+		return false, fmt.Errorf("sharedstate: %w", err)
+	}
+	return there, nil
+}
+
 // ImportedAt reports when an import was completed; done is false before one.
 func (s *Store) ImportedAt(ctx context.Context) (at time.Time, done bool, err error) {
+	if migrated, err := s.Migrated(ctx); err != nil || !migrated {
+		return at, false, err
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return at, false, fmt.Errorf("sharedstate: %w", err)
@@ -45,7 +58,7 @@ var ErrImported = errors.New("an import was completed already")
 
 // Import moves source into the database, once. It is repeated after any failure: until it completes,
 // no process can become active, and a completed one is never repeated. With check everything is read
-// and sealed and nothing is written.
+// and sealed and nothing is written, also on a database without the tables yet.
 func (s *Store) Import(ctx context.Context, source Source, check bool) error {
 	snapshot, err := source.Read()
 	if err != nil {
@@ -54,6 +67,11 @@ func (s *Store) Import(ctx context.Context, source Source, check bool) error {
 	sealed, err := s.sealSnapshot(snapshot)
 	if err != nil {
 		return err
+	}
+	if check {
+		if migrated, err := s.Migrated(ctx); err != nil || !migrated {
+			return err // without the tables there is nothing in the database to refuse for
+		}
 	}
 	if err := s.replace(ctx, sealed, check); err != nil || check {
 		return err

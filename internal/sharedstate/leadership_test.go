@@ -1,0 +1,138 @@
+package sharedstate_test
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"io"
+	"net"
+	"net/url"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// swallowing passes connections on to the database. The first one that sends a statement holding lose
+// gets no answer any more, while the database still gets everything.
+type swallowing struct {
+	lose string
+	lost atomic.Bool
+}
+
+// url is the database's URL through the proxy.
+func (p *swallowing) url(t *testing.T, database string) string {
+	t.Helper()
+	target, err := url.Parse(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mutex sync.Mutex
+	var open []net.Conn
+	t.Cleanup(func() {
+		_ = listener.Close()
+		mutex.Lock()
+		defer mutex.Unlock()
+		for _, conn := range open {
+			_ = conn.Close()
+		}
+	})
+	query := target.Query()
+	network, server := "tcp", target.Host
+	if directory := query.Get("host"); directory != "" { // the test server listens on a socket
+		network, server = "unix", directory+"/.s.PGSQL."+cmp.Or(query.Get("port"), target.Port(), "5432")
+		query.Del("host")
+		query.Del("port")
+	}
+	go func() {
+		for {
+			client, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			upstream, err := net.Dial(network, server)
+			if err != nil {
+				_ = client.Close()
+				continue
+			}
+			mutex.Lock()
+			open = append(open, client, upstream)
+			mutex.Unlock()
+			p.pass(client, upstream)
+		}
+	}()
+	target.Host = listener.Addr().String()
+	// one round trip for a statement, so that it runs although its answer is lost
+	query.Set("default_query_exec_mode", "exec")
+	target.RawQuery = query.Encode()
+	return target.String()
+}
+
+func (p *swallowing) pass(client, upstream net.Conn) {
+	var deaf atomic.Bool
+	go func() {
+		buffer := make([]byte, 32*1024)
+		for {
+			n, err := client.Read(buffer)
+			if bytes.Contains(buffer[:n], []byte(p.lose)) && p.lost.CompareAndSwap(false, true) {
+				deaf.Store(true)
+			}
+			if _, failed := upstream.Write(buffer[:n]); err != nil || failed != nil {
+				_ = upstream.Close()
+				return
+			}
+		}
+	}()
+	go func() {
+		buffer := make([]byte, 32*1024)
+		for {
+			n, err := upstream.Read(buffer)
+			if deaf.Load() {
+				_, _ = io.Copy(io.Discard, upstream)
+				return
+			}
+			if _, failed := client.Write(buffer[:n]); err != nil || failed != nil {
+				_ = client.Close()
+				return
+			}
+		}
+	}()
+}
+
+// A try to become active whose answer is lost ends, and the next one gets an answer.
+func TestBecomeActiveWithoutAnAnswer(t *testing.T) {
+	w := newWorld(t)
+	proxy := &swallowing{lose: "name: BecomeActive"}
+	w.url = proxy.url(t, w.url)
+	a := w.open("a")
+	a.StopSettling()
+	tried := make(chan error, 1)
+	go func() {
+		became, err := a.BecomeActive(context.Background(), "a:6664", "s")
+		if became {
+			t.Error("active without an answer")
+		}
+		tried <- err
+	}()
+	select {
+	case err := <-tried:
+		if err == nil || !proxy.lost.Load() {
+			t.Fatalf("the try: %v, answer lost: %v", err, proxy.lost.Load())
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the try did not end")
+	}
+	// the database took the win; it runs out by itself, here at once
+	row, err := a.Leadership(context.Background())
+	if err != nil || row.Address != "a:6664" || row.Gone >= 0 {
+		t.Fatalf("the win that was lost: %+v, %v", row, err)
+	}
+	w.expire()
+	if became, err := a.BecomeActive(context.Background(), "a:6664", "s"); err != nil || !became {
+		t.Fatalf("the next try: %v, %v", became, err)
+	}
+}

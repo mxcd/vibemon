@@ -63,6 +63,9 @@ spec:
           envFrom:
             - secretRef:
                 name: vibemon-env
+          env:
+            # About 90 % of the memory limit below, so that Go collects before the kernel kills.
+            - {name: GOMEMLIMIT, value: 2700MiB}
           ports:
             - {name: public, containerPort: 6661}
             - {name: ops, containerPort: 6663}
@@ -82,8 +85,10 @@ spec:
               cpu: 50m
               memory: 128Mi
             limits:
-              # Bodies are kept for a resend: maxInflight times the largest body is the bound.
-              memory: 1Gi
+              # limit = maxInflight x 40 MiB + 512 MiB: bodies of up to 32 MiB are kept for a resend. GOMEMLIMIT is
+              # about 90 % of it. A smaller machine needs a smaller maxInflight in server.json (1 GiB goes with 12).
+              # A kill for lack of memory during a refresh of a login can lose that login.
+              memory: 3Gi
           volumeMounts:
             - {name: data, mountPath: /data}
       volumes:

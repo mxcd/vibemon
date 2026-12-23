@@ -2,6 +2,7 @@ package replica_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/mxcd/vibemon/internal/replica"
 	"github.com/mxcd/vibemon/internal/sharedstate"
+	"github.com/mxcd/vibemon/internal/state"
 	"github.com/mxcd/vibemon/internal/testdatabase"
 )
 
@@ -31,8 +33,11 @@ type engine struct {
 	pass      http.Handler
 	admitting atomic.Bool
 	inflight  atomic.Int64
+	bodies    atomic.Int64 // requests whose body got a deadline as they were passed
 	// held, when set, is a stream that only a cut ends.
 	held bool
+	// parse, when set, stands for the engine reading the stored state.
+	parse func(runs map[string][]byte) error
 
 	mu    sync.Mutex
 	steps []string
@@ -75,6 +80,15 @@ func (e *engine) Local(unavailable http.Handler) http.Handler {
 		e.here(w, r)
 	})
 }
+
+func (e *engine) Parse(_, _, runs map[string][]byte) error {
+	if e.parse == nil {
+		return nil
+	}
+	return e.parse(runs)
+}
+
+func (e *engine) BodyDeadline(http.ResponseWriter, *http.Request) { e.bodies.Add(1) }
 
 func (e *engine) Load() error { e.step("load"); return nil }
 func (e *engine) Admit()      { e.step("admit"); e.admitting.Store(true) }
@@ -133,11 +147,21 @@ func (w *world) listener() net.Listener {
 	return l
 }
 
+func key(id, secret string) seal.Key {
+	made := make([]byte, 32)
+	copy(made, "made-up key "+secret)
+	return seal.Key{ID: id, Secret: made}
+}
+
 func (w *world) open(name, secret string) *sharedstate.Store {
 	w.t.Helper()
-	key := make([]byte, 32)
-	copy(key, "made-up key "+secret)
-	sealer, err := seal.New(&seal.Options{Keys: []seal.Key{{ID: "one", Secret: key}}})
+	return w.openSealed(name, key("one", secret))
+}
+
+// openSealed opens a store that seals with the first key and opens with all.
+func (w *world) openSealed(name string, keys ...seal.Key) *sharedstate.Store {
+	w.t.Helper()
+	sealer, err := seal.New(&seal.Options{Keys: keys})
 	if err != nil {
 		w.t.Fatal(err)
 	}
@@ -182,12 +206,17 @@ func (w *world) start(name string, change func(*replica.Options, *engine)) *runn
 	return running
 }
 
+func (w *world) exec(statement string) {
+	w.t.Helper()
+	if _, err := w.raw.Exec(context.Background(), statement); err != nil {
+		w.t.Fatalf("%s: %v", statement, err)
+	}
+}
+
 // expire lets the active one's time run out in the database, which its process does not know of.
 func (w *world) expire() {
 	w.t.Helper()
-	if _, err := w.raw.Exec(context.Background(), `UPDATE leadership SET until = clock_timestamp()`); err != nil {
-		w.t.Fatal(err)
-	}
+	w.exec(`UPDATE leadership SET until = clock_timestamp()`)
 }
 
 // answer is who answers a request sent to r, "" when nobody does.
@@ -246,6 +275,9 @@ func TestOneIsActiveAndHandsOver(t *testing.T) {
 	w.wait("b is ready as a standby", func() bool { return ready(b) })
 	if got := b.answer(); got != "a" {
 		t.Fatalf("the standby's request was answered by %q", got)
+	}
+	if b.engine.bodies.Load() != 1 {
+		t.Errorf("the passed request's body has no deadline: %d", b.engine.bodies.Load())
 	}
 	if !ready(a) || !strings.Contains(metrics(t, a), "vibemon_active 1\n") || !strings.Contains(metrics(t, b), "vibemon_active 0\n") {
 		t.Errorf("active: %v\n%s\n%s", a.Ready(context.Background()), metrics(t, a), metrics(t, b))
@@ -348,4 +380,146 @@ func TestNotReadyWithoutTheState(t *testing.T) {
 	if err := other.Ready(context.Background()); err == nil {
 		t.Error("ready with a key that opens nothing")
 	}
+}
+
+// A throttled refresh leaves its attempt open while the database does not take the closing. Only its
+// holder may close it, so the holder stays until it has, and the next one can refresh.
+func TestNoExitWhileAnAttemptIsNotClosed(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	a := w.start("a", func(o *replica.Options, _ *engine) { o.Results = time.Millisecond })
+	w.wait("a answers", func() bool { return a.answer() == "a" })
+	if err := a.store.FileLogin("u", []byte(`{}`), "rt-1"); err != nil {
+		t.Fatal(err)
+	}
+	w.exec(`CREATE FUNCTION deaf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'deaf'; END $$`)
+	w.exec(`CREATE TRIGGER deaf BEFORE UPDATE ON logins FOR EACH ROW WHEN (NEW.attempt IS NULL AND OLD.attempt IS NOT NULL) EXECUTE FUNCTION deaf()`)
+	throttled := &state.CallError{Err: errors.New("throttled"), Unused: true, Wait: time.Millisecond}
+	if err := a.store.Refresh("u", func([]byte) ([]byte, string, error) { return nil, "", throttled }); !errors.Is(err, throttled) {
+		t.Fatalf("the throttled refresh: %v", err)
+	}
+	a.stop()
+	w.wait("a drained", func() bool { return slices.Contains(a.engine.done(), "drain") })
+	select {
+	case err := <-a.ended:
+		t.Fatalf("it ended with an attempt open: %v", err)
+	case <-time.After(1500 * time.Millisecond):
+	}
+	w.exec(`DROP TRIGGER deaf ON logins`)
+	w.ended(a)
+	b := w.start("b", nil)
+	w.wait("b answers", func() bool { return b.answer() == "b" })
+	if err := b.store.Refresh("u", func([]byte) ([]byte, string, error) { return []byte(`{"n":2}`), "rt-2", nil }); err != nil {
+		t.Errorf("the next one cannot refresh: %v", err)
+	}
+}
+
+// A replica that cannot read all of the state, for a key it lacks or a run it cannot parse, is not
+// ready and never takes over; one that can does.
+func TestOnlyWhoReadsAllTakesOver(t *testing.T) {
+	t.Parallel()
+	first, second := key("one", "first"), key("two", "second")
+	for name, breakIt := range map[string]func(*testing.T, *world) func(*replica.Options, *engine){
+		"the key of the preferences is missing": func(t *testing.T, w *world) func(*replica.Options, *engine) {
+			writer := w.openSealed("writer", second, first)
+			if became, err := writer.BecomeActive(context.Background(), "writer:1", "s"); err != nil || !became {
+				t.Fatal(became, err)
+			}
+			if err := writer.Write(state.DocumentPreferences, []byte("{}")); err != nil {
+				t.Fatal(err)
+			}
+			w.expire()
+			return nil
+		},
+		"a run does not parse": func(_ *testing.T, w *world) func(*replica.Options, *engine) {
+			w.exec(`INSERT INTO runs (id, body) VALUES ('run-1', '"odd"')`)
+			return func(_ *replica.Options, e *engine) {
+				e.parse = func(runs map[string][]byte) error {
+					if len(runs["run-1"]) > 0 {
+						return errors.New("the run run-1 does not parse")
+					}
+					return nil
+				}
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := newWorld(t)
+			change := breakIt(t, w)
+			epoch := func() (epoch int) {
+				if err := w.raw.QueryRow(context.Background(), `SELECT epoch FROM leadership`).Scan(&epoch); err != nil {
+					t.Fatal(err)
+				}
+				return epoch
+			}
+			before := epoch()
+			broken := w.start("broken", change)
+			select {
+			case err := <-broken.ended:
+				t.Fatalf("it ended: %v", err)
+			case <-time.After(time.Second):
+			}
+			if ready(broken) || epoch() != before {
+				t.Fatalf("ready %v, active %v", ready(broken), epoch() != before)
+			}
+			healthy := w.start("healthy", func(o *replica.Options, _ *engine) {
+				o.Store = w.openSealed("healthy", first, second)
+			})
+			w.wait("the healthy one answers", func() bool { return healthy.answer() == "healthy" })
+		})
+	}
+}
+
+// The proof before the take-over is not enough: the one that wins reads all of it again, and hands over
+// at once when it cannot.
+func TestWhoCannotReadAfterWinningHandsOver(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	var proofs atomic.Int32
+	a := w.start("a", func(o *replica.Options, e *engine) {
+		o.Inspect = time.Hour
+		e.parse = func(map[string][]byte) error {
+			if proofs.Add(1) > 1 {
+				return errors.New("written meanwhile, and it does not parse")
+			}
+			return nil
+		}
+	})
+	select {
+	case err := <-a.ended:
+		a.ended <- nil
+		if err == nil {
+			t.Error("ended without saying why")
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("it does not end")
+	}
+	if got := a.engine.done(); slices.Contains(got, "load") || slices.Contains(got, "admit") {
+		t.Errorf("steps %v", got)
+	}
+	var free bool
+	if err := w.raw.QueryRow(context.Background(), `SELECT until <= clock_timestamp() FROM leadership`).Scan(&free); err != nil || !free {
+		t.Errorf("handed over: %v, %v", free, err)
+	}
+}
+
+// A proof that fails takes the one before back.
+func TestAFailedProofTakesReadinessBack(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	a := w.start("a", nil)
+	w.wait("a answers", func() bool { return a.answer() == "a" })
+	var broken atomic.Bool
+	b := w.start("b", func(_ *replica.Options, e *engine) {
+		e.parse = func(map[string][]byte) error {
+			if broken.Load() {
+				return errors.New("it does not parse any more")
+			}
+			return nil
+		}
+	})
+	w.wait("b is ready", func() bool { return ready(b) })
+	broken.Store(true)
+	w.wait("b is not ready", func() bool { return !ready(b) })
 }

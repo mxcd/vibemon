@@ -158,6 +158,59 @@ func TestTimeIsTheDatabases(t *testing.T) {
 	}
 }
 
+// An expiry that has passed stays passed: a renewal does not put the time back.
+func TestTimeNeverGoesBack(t *testing.T) {
+	w := newWorld(t)
+	a := w.open("a")
+	var passed atomic.Int64
+	start := time.Now()
+	a.SetClock(func() time.Time { return start.Add(time.Duration(passed.Load())) })
+	if became, err := a.BecomeActive(context.Background(), "a", "s"); err != nil || !became {
+		t.Fatal(became, err)
+	}
+	passed.Store(int64(5 * time.Second))
+	before := a.Now()
+	if err := a.Renew(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if after := a.Now(); after.Before(before) {
+		t.Fatalf("back by %v", before.Sub(after))
+	}
+}
+
+// Of a renewal that was long under way nobody knows when the database answered: it renews the time
+// as the active one, and the clock runs on as before.
+func TestSlowRenewalDoesNotSetTheClock(t *testing.T) {
+	w := newWorld(t)
+	a := w.open("a")
+	start := time.Now()
+	passed, later, reads := time.Duration(0), time.Duration(0), 0
+	a.SetClock(func() time.Time {
+		if reads++; reads > 2 {
+			return start.Add(later)
+		}
+		return start.Add(passed)
+	})
+	if became, err := a.BecomeActive(context.Background(), "a", "s"); err != nil || !became {
+		t.Fatal(became, err)
+	}
+	a.StopSettling()
+	first := a.Now()
+	// the renewal begins after 5 s and is answered 2 s later
+	passed, later, reads = 5*time.Second, 7*time.Second, 0
+	// one read asks whether the process is active, one is the beginning
+	if err := a.Renew(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if moved := a.Now().Sub(first); moved < 6*time.Second {
+		t.Fatalf("the clock moved by %v", moved)
+	}
+	later = 12 * time.Second
+	if !a.Active() {
+		t.Fatal("the slow renewal did not count")
+	}
+}
+
 func TestDocuments(t *testing.T) {
 	w := newWorld(t)
 	a := w.active("a")

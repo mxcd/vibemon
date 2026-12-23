@@ -1,7 +1,9 @@
 package core
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -57,15 +59,67 @@ func (s *Serve) Local(unavailable http.Handler) http.Handler {
 	})
 }
 
+// Parse reads everything that is stored, as it comes from the store: the documents, the meter's among
+// them, the logins by account key and the runs by id. It changes nothing; a replica that cannot read
+// all of it must not become the active one.
+func (s *Serve) Parse(documents, logins, runs map[string][]byte) error {
+	read := func(what string, body []byte, into any) error {
+		if err := json.Unmarshal(body, into); err != nil {
+			return fmt.Errorf("%s does not parse: %w", what, err)
+		}
+		return nil
+	}
+	shapes := map[string]func() any{
+		state.DocumentVault:       func() any { return &Vault{} },
+		state.DocumentFleet:       func() any { return &fleetState{} },
+		state.DocumentPreferences: func() any { return &prefs{} },
+		"meter":                   func() any { return &runsFile{} },
+	}
+	for name, body := range documents {
+		shape, known := shapes[name]
+		if !known || name == state.DocumentVault && len(bytes.TrimSpace(body)) == 0 {
+			continue
+		}
+		if err := read("the document "+name, body, shape()); err != nil {
+			return err
+		}
+	}
+	for key, body := range logins {
+		into := any(&OAuth{})
+		if keyKind(key) == kindCodex {
+			into = &codexAuth{}
+		}
+		if err := read("the login of "+key, body, into); err != nil {
+			return err
+		}
+	}
+	for id, body := range runs {
+		if err := read("the run "+id, body, &run{}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// BodyDeadline gives the body of a request that is passed on as long as that of one answered here,
+// so that a client that stops in the middle of it does not keep its slot.
+func (s *Serve) BodyDeadline(w http.ResponseWriter, r *http.Request) {
+	if s.server.app == nil || harnessPath(r.URL.EscapedPath()) {
+		s.server.bodyDeadline(w, r)
+	}
+}
+
 // Load reads the state the replica serves from.
 func (s *Serve) Load() error { return s.server.loadState() }
 
 // Admit makes this process answer the requests itself.
 func (s *Serve) Admit() { s.server.admitting.Store(true) }
 
-// Retire admits nothing more: requests are passed on again, the poll ends after its current account.
+// Retire admits nothing more: requests are passed on again, the poll ends after its current account,
+// and the metrics say nothing of the accounts any more.
 func (s *Serve) Retire() {
 	s.server.admitting.Store(false)
+	s.server.forgetGauges()
 	s.server.mon.stop()
 }
 
@@ -90,27 +144,29 @@ func (s *Serve) Save() error { return s.server.saveLast() }
 func (s *Serve) Relinquish() { s.server.relinquish() }
 
 // Drain keeps the public listener for linger, passing on what still reaches it, then closes the
-// sockets passed on and keeps it for as long as requests are in flight, drainSeconds in all at most or until cut ends, and closes it. The ops
-// listener stays until Exit.
+// sockets passed on and the listener, lets what it took end, and waits for what came on the peer
+// port: drainSeconds in all at most or until cut ends. The ops listener stays until Exit.
 func (s *Serve) Drain(cut context.Context, linger time.Duration) {
 	ctx, cancel := context.WithTimeout(cut, time.Duration(s.server.cfg.DrainSeconds)*time.Second)
 	defer cancel()
+	select {
+	case <-ctx.Done():
+	case <-time.After(linger):
+	}
+	s.server.closeSockets()
+	// Also while requests keep coming: waiting for a moment without one first would keep it open.
+	if s.serving.public.Shutdown(ctx) != nil {
+		_ = s.serving.public.Close()
+		return
+	}
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
-	for began := time.Now(); time.Since(began) < linger || s.server.inflight.Load() > 0; {
-		if time.Since(began) >= linger {
-			s.server.closeSockets()
-		}
+	for s.server.inflight.Load() > 0 {
 		select {
 		case <-ctx.Done():
-			s.server.closeSockets()
-			_ = s.serving.public.Close()
 			return
 		case <-tick.C:
 		}
-	}
-	if s.serving.public.Shutdown(ctx) != nil {
-		_ = s.serving.public.Close()
 	}
 }
 

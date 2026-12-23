@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/mxcd/vibemon/internal/sharedstate/internal/sqlc"
 )
 
 // SetClock replaces this computer's clock.
@@ -28,3 +30,8 @@ func (s *Store) StopSettling() {
 
 // SetImportStep replaces what an import tells of each change.
 func (s *Store) SetImportStep(step func(string) error) { s.step = step }
+
+// RefuseUsed is what a sign-in asks about its refresh token, over the given connection.
+func RefuseUsed(ctx context.Context, db sqlc.DBTX, key, refreshToken string) error {
+	return refuseUsed(ctx, sqlc.New(db), key, digestColumn(refreshToken))
+}

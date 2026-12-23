@@ -79,6 +79,7 @@ type Database struct {
 	exclusive, aside *sidePool
 	sideWait         time.Duration
 	feed             *ChangeFeed
+	epoch            func() int64 // shared mode only (Fence)
 }
 
 // Open opens the database the options name; it does not migrate it.
@@ -179,6 +180,11 @@ func openSQLite(ctx context.Context, path string) (*Database, error) {
 	}
 	return &Database{dialect: SQLite, db: db, feed: NewChangeFeed()}, nil
 }
+
+// Fence makes every writing transaction of a PostgreSQL database check, right before it commits, that
+// the leadership row still names epoch's answer; 0 fences nothing. Call it before the database is used
+// by more than one goroutine.
+func (d *Database) Fence(epoch func() int64) { d.epoch = epoch }
 
 // Dialect is the SQL the database speaks.
 func (d *Database) Dialect() Dialect { return d.dialect }

@@ -145,19 +145,14 @@ func (s *Store) FileLogin(key string, body []byte, refreshToken string) error {
 
 // refuseUsed refuses a refresh token that was used before or that another account holds.
 func refuseUsed(ctx context.Context, q *sqlc.Queries, key string, filed pgtype.Text) error {
-	spent, err := q.IsSpent(ctx, filed.String)
-	if err != nil {
+	use, err := q.GetTokenUse(ctx, filed.String)
+	switch {
+	case err != nil:
 		return fmt.Errorf("sharedstate: login of %s: %w", key, err)
-	}
-	if spent {
+	case use.Spent:
 		return state.ErrSpent
-	}
-	holder, err := q.GetLoginHolder(ctx, filed)
-	if err == nil {
-		return &state.HeldError{AccountKey: holder}
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Errorf("sharedstate: login of %s: %w", key, err)
+	case use.Holder != "":
+		return &state.HeldError{AccountKey: use.Holder}
 	}
 	return nil
 }
@@ -292,9 +287,12 @@ func (s *Store) keep(begun attempt, next []byte, refreshToken string) error {
 	if refreshToken != "" {
 		stored = digest(refreshToken)
 	}
-	// The pair serves this process from now on, stored or not.
+	// The pair serves this process from now on, stored or not; but not over a login that was filed or
+	// removed while the answer was out.
 	s.mutex.Lock()
-	s.logins[begun.key] = login{Login: state.Login{Body: bytes.Clone(next), Generation: begun.generation}, readAt: s.leading.now()}
+	if held, ok := s.logins[begun.key]; ok && held.Generation == begun.generation {
+		s.logins[begun.key] = login{Login: state.Login{Body: bytes.Clone(next), Generation: begun.generation}, readAt: s.leading.now()}
+	}
 	s.mutex.Unlock()
 	s.settle(&ending{attempt: begun.id, key: begun.key, pair: true, run: func(ctx context.Context) error {
 		_, err := sqlc.New(s.pool).StoreLogin(ctx, sqlc.StoreLoginParams{

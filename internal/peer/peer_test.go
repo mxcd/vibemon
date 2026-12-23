@@ -377,3 +377,60 @@ func TestPeerListenerWaitsForNobody(t *testing.T) {
 		t.Fatalf("%d %s", got.status, got.body)
 	}
 }
+
+// A client that stops in the middle of its body holds the handler until the deadline set once the
+// request is passed, and no longer than the epoch.
+func TestPeerLetsAStalledBodyGo(t *testing.T) {
+	for name, c := range map[string]struct {
+		wait   time.Duration // the deadline of the body
+		change bool          // another epoch begins
+	}{"the deadline": {wait: 100 * time.Millisecond}, "a new epoch": {wait: time.Minute, change: true}} {
+		t.Run(name, func(t *testing.T) {
+			arrived := make(chan struct{}, 1)
+			active := startReplica(t, "s", func(_ http.ResponseWriter, r *http.Request) {
+				arrived <- struct{}{}
+				_, _ = io.ReadAll(r.Body)
+			})
+			leadership := &row{holder: Holder{1, active.address, "s"}}
+			forwarder, err := NewForwarder(&Options{Active: leadership.read, Retry: 5 * time.Millisecond, Watch: 10 * time.Millisecond,
+				Passing: func(w http.ResponseWriter, _ *http.Request) {
+					_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(c.wait))
+				}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ended := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(ended)
+				forwarder.ServeHTTP(w, r)
+			}))
+			conn, err := net.Dial("tcp", strings.TrimPrefix(server.URL, "http://"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(server.Close)
+			t.Cleanup(func() { _ = conn.Close() }) // first: Close waits for the handler
+			if _, err := io.WriteString(conn, "POST /v1/x HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n{"); err != nil {
+				t.Fatal(err)
+			}
+			<-arrived
+			if c.change {
+				leadership.set(Holder{2, active.address, "s"})
+			}
+			select {
+			case <-ended:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the handler does not end")
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+			response, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = response.Body.Close()
+			if response.StatusCode != http.StatusServiceUnavailable {
+				t.Errorf("answered %d", response.StatusCode)
+			}
+		})
+	}
+}

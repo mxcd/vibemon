@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/mxcd/vibemon/internal/sharedstate"
+	"github.com/mxcd/vibemon/internal/sharedstate/internal/sqlc"
 	"github.com/mxcd/vibemon/internal/state"
 )
 
@@ -287,6 +289,66 @@ func TestRemovedAndAddedAgainDuringARefresh(t *testing.T) {
 	}
 	if a.Unsettled() != (sharedstate.Unsettled{}) {
 		t.Fatalf("%+v", a.Unsettled())
+	}
+}
+
+// A pair that comes late and cannot be stored is not handed out over the login filed meanwhile.
+func TestLatePairDoesNotReplaceANewLogin(t *testing.T) {
+	w := newWorld(t)
+	a := w.active("a")
+	a.StopSettling()
+	w.signIn(a, account, "first", "token-1")
+	away := errors.New("the database is away")
+	if err := a.Refresh(account, func([]byte) ([]byte, string, error) {
+		if err := a.RemoveLogin(account); err != nil {
+			t.Error(err)
+		}
+		w.signIn(a, account, "new sign-in", "token-9")
+		w.held(a)
+		a.SetReach(func(context.Context) error { return away })
+		return []byte("second"), "token-2", nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := w.held(a); string(got.Body) != "new sign-in" {
+		t.Fatalf("the late pair took the new login's place: %+v", got)
+	}
+}
+
+// thenRuns is a connection after whose first read something else commits.
+type thenRuns struct {
+	sqlc.DBTX
+	then func()
+}
+
+func (t *thenRuns) QueryRow(ctx context.Context, statement string, arguments ...any) pgx.Row {
+	return thenRow{Row: t.DBTX.QueryRow(ctx, statement, arguments...), then: t.then}
+}
+
+type thenRow struct {
+	pgx.Row
+	then func()
+}
+
+func (r thenRow) Scan(into ...any) error {
+	defer r.then()
+	return r.Row.Scan(into...)
+}
+
+// A token that is rotated while a sign-in asks about it is refused all the same.
+func TestRotationWhileATokenIsAskedAbout(t *testing.T) {
+	w := newWorld(t)
+	a := w.active("a")
+	w.signIn(a, account, "first", "token-1")
+	rotate := sync.OnceFunc(func() {
+		if err := a.Refresh(account, answer("second", "token-2")); err != nil {
+			t.Error(err)
+		}
+	})
+	err := sharedstate.RefuseUsed(context.Background(), &thenRuns{DBTX: w.raw, then: rotate}, "another", "token-1")
+	var held *state.HeldError
+	if !errors.Is(err, state.ErrSpent) && !errors.As(err, &held) {
+		t.Fatalf("the token in use was let through: %v", err)
 	}
 }
 

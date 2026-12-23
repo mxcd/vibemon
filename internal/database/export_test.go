@@ -12,3 +12,6 @@ func (d *Database) MigrateTo(ctx context.Context, version int64) error {
 	_, err = provider.UpTo(ctx, version)
 	return err
 }
+
+// FenceNow runs a commit's fence and leaves the transaction open: a process stopped before its commit.
+func (t *Transaction) FenceNow(ctx context.Context) error { return t.fence(ctx) }

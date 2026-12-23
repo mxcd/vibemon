@@ -13,6 +13,7 @@ import (
 type Stored struct {
 	Documents map[string][]byte // the meter included
 	Logins    map[string][]byte // by account key
+	Runs      map[string][]byte // by id; they are not sealed
 }
 
 // Inspect reads and opens the whole stored state, for a replica to prove that it could take over: a
@@ -27,7 +28,14 @@ func (s *Store) Inspect(ctx context.Context) (Stored, error) {
 	if err != nil {
 		return Stored{}, fmt.Errorf("sharedstate: %w", err)
 	}
-	stored := Stored{Documents: map[string][]byte{}, Logins: map[string][]byte{}}
+	runs, err := queries.ListRuns(ctx)
+	if err != nil {
+		return Stored{}, fmt.Errorf("sharedstate: %w", err)
+	}
+	stored := Stored{Documents: map[string][]byte{}, Logins: map[string][]byte{}, Runs: map[string][]byte{}}
+	for _, row := range runs {
+		stored.Runs[row.ID] = []byte(row.Body)
+	}
 	for _, row := range documents {
 		if stored.Documents[row.Name], err = s.sealer.Open(documentData(row.Name), row.Body); err != nil {
 			return Stored{}, fmt.Errorf("sharedstate: document %s: %w", row.Name, err)

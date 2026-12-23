@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/mxcd/vibemon/internal/sharedstate/internal/sqlc"
 	"github.com/mxcd/vibemon/internal/state"
@@ -19,6 +20,11 @@ const (
 	// stepDownAfter: an active process whose last renewal that succeeded began longer ago steps down
 	// without asking, before another can take over.
 	stepDownAfter = 7 * time.Second
+	// slowRenewal: the database's time of a renewal longer under way than this is not taken over.
+	slowRenewal = time.Second
+	// tryFor bounds one try to become active: a connection that does not answer is dropped then. A win
+	// whose answer was lost runs out by itself.
+	tryFor = 5 * time.Second
 )
 
 // leading is what a process knows of its own time as the active one.
@@ -30,6 +36,7 @@ type leading struct {
 	renewed time.Time        // when the last renewal that succeeded began
 	// The database's time and the local instant it was measured at.
 	databaseTime, measuredAt time.Time
+	latest                   time.Time // the latest database's time given out
 }
 
 // now is this computer's time.
@@ -73,7 +80,13 @@ func (s *Store) BecomeActive(ctx context.Context, address, secret string) (bool,
 	if was {
 		return false, state.ErrNotActive
 	}
-	row, err := sqlc.New(s.renewal).BecomeActive(ctx, sqlc.BecomeActiveParams{Holder: s.holder, Address: address, Secret: secret})
+	ctx, cancel := context.WithTimeout(ctx, tryFor)
+	defer cancel()
+	var row sqlc.BecomeActiveRow
+	err := s.onRenewal(ctx, func(q *sqlc.Queries) (err error) {
+		row, err = q.BecomeActive(ctx, sqlc.BecomeActiveParams{Holder: s.holder, Address: address, Secret: secret})
+		return err
+	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -94,10 +107,36 @@ func (s *Store) BecomeActive(ctx context.Context, address, secret string) (bool,
 	return true, nil
 }
 
-// measured records a renewal that began at began and the database's time it answered.
+// onRenewal runs a statement on the connection of the renewals. One that did not answer is taken out
+// of the pool at once: closing it can take as long as it did not answer, and the next try needs its
+// place.
+func (s *Store) onRenewal(ctx context.Context, statement func(*sqlc.Queries) error) error {
+	conn, err := s.renewal.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	err = statement(sqlc.New(conn))
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		dropped := conn.Hijack()
+		go func() {
+			closing, cancel := context.WithTimeout(context.Background(), tryFor)
+			defer cancel()
+			_ = dropped.Close(closing)
+		}()
+		return err
+	}
+	conn.Release()
+	return err
+}
+
+// measured records a renewal that began at began and the database's time it answered. The first one
+// sets the clock however long it took, for want of any other.
 func (l *leading) measured(began, databaseTime time.Time) {
 	l.renewed = began
-	l.databaseTime, l.measuredAt = databaseTime, began.Add(l.clock().Sub(began)/2)
+	took := l.clock().Sub(began)
+	if l.databaseTime.IsZero() || took <= slowRenewal {
+		l.databaseTime, l.measuredAt = databaseTime, began.Add(took/2)
+	}
 }
 
 // Renew extends the time of the active one; state.ErrNotActive when it is over. Another error leaves
@@ -112,7 +151,11 @@ func (s *Store) Renew(ctx context.Context) error {
 	s.leading.mutex.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, stepDownAfter-RenewEvery)
 	defer cancel()
-	now, err := sqlc.New(s.renewal).StayActive(ctx, epoch)
+	var now pgtype.Timestamptz
+	err := s.onRenewal(ctx, func(q *sqlc.Queries) (err error) {
+		now, err = q.StayActive(ctx, epoch)
+		return err
+	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		s.StepDown()
 		return state.ErrNotActive
@@ -191,8 +234,8 @@ func (s *Store) HandOver(ctx context.Context) error {
 }
 
 // Now is the database's time as measured at the last renewal, carried on by this computer's clock,
-// so that what has expired for one replica has expired for the next. Before the first measurement it
-// is this computer's time.
+// so that what has expired for one replica has expired for the next. It never goes back. Before the
+// first measurement it is this computer's time.
 func (s *Store) Now() time.Time {
 	l := &s.leading
 	l.mutex.Lock()
@@ -200,5 +243,8 @@ func (s *Store) Now() time.Time {
 	if l.databaseTime.IsZero() {
 		return l.clock()
 	}
-	return l.databaseTime.Add(l.clock().Sub(l.measuredAt)).UTC()
+	if now := l.databaseTime.Add(l.clock().Sub(l.measuredAt)).UTC(); now.After(l.latest) {
+		l.latest = now
+	}
+	return l.latest
 }

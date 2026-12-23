@@ -136,13 +136,12 @@ func (s *server) collectGauges() {
 	for _, h := range []string{kindClaude, kindCodex} {
 		s.metrics.set("vibemon_proxy_inflight", float64(s.inflightOf[h].Load()), "harness", h)
 	}
-	accounts := []string{"vibemon_runs", "vibemon_account_usable", "vibemon_account_needs_login", "vibemon_account_window_percent"}
 	rows := s.readinessNow()
 	s.mu.Lock()
 	live := s.liveCountsLocked("", now)
 	s.mu.Unlock()
 
-	s.metrics.reset(accounts...) // a vault that cannot be read leaves them empty, not stale
+	s.metrics.reset(accountGauges...) // a vault that cannot be read leaves them empty, not stale
 	for _, r := range rows {
 		a := r.c.Account
 		l := []string{"harness", a.kind(), "account", a.Email}
@@ -154,6 +153,16 @@ func (s *server) collectGauges() {
 			s.metrics.set("vibemon_account_window_percent", u.Weekly.Percent, append(l, "window", "weekly")...)
 		}
 	}
+}
+
+// accountGauges are what collectGauges writes of the accounts and their runs.
+var accountGauges = []string{"vibemon_runs", "vibemon_account_usable", "vibemon_account_needs_login", "vibemon_account_window_percent"}
+
+// forgetGauges drops them: once another replica is active they are its to show.
+func (s *server) forgetGauges() {
+	s.scrapeMu.Lock()
+	defer s.scrapeMu.Unlock()
+	s.metrics.reset(accountGauges...)
 }
 
 // readiness is an account as the ranking sees it now, and whether it can take a new run.
