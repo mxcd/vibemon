@@ -5,7 +5,9 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -16,6 +18,12 @@ const randomFor = 45 * time.Second
 
 // Sessions ask without end while replicas are killed, stopped, cut off and ended and access tokens run
 // out. The seed is printed; VIBEMON_REPLICAS_SEED repeats it.
+//
+// What a client may get: 200 at any time. While a fault lasts, from its start until a new request is
+// answered again: a cut connection, a 503 (no replica is active, or a standby cannot pass the request
+// on) and a 502 that the service in front writes itself (it has no ready replica, or the connection to
+// one broke before the headers). Never a 429, since the bounds are out of the way here, never a 502
+// that a replica wrote, and none of the others outside a fault.
 func TestAtRandomUnderLoad(t *testing.T) {
 	scenario(t)
 	seed := uint64(time.Now().UnixNano())
@@ -35,16 +43,33 @@ func TestAtRandomUnderLoad(t *testing.T) {
 	var sessions sync.WaitGroup
 	var mu sync.Mutex
 	statuses := map[int]int{}
+	refusals := map[string]int{} // by status and what the answer says
+	var inFaults time.Duration
+	// faults is odd while a fault lasts and grows with each, so that a request knows whether one touched it.
+	var faults atomic.Int64
 	for i := range 4 {
 		sessions.Add(1)
 		go func() {
 			defer sessions.Done()
 			for n := 0; ; n++ {
+				before := faults.Load()
 				got := c.send("load-"+strconv.Itoa(i)+"-"+strconv.Itoa(n/64), "", "")
+				inFault := before%2 == 1 || faults.Load() != before
 				mu.Lock()
 				statuses[got.status]++
-				if got.replica502 {
+				if got.status != http.StatusOK {
+					refusals[strconv.Itoa(got.status)+" "+strings.TrimSpace(got.body)]++
+				}
+				switch {
+				case got.status == http.StatusOK:
+				case got.replica502:
 					t.Errorf("a replica answered 502: %s", got.body)
+				case got.status == http.StatusTooManyRequests:
+					t.Errorf("429 with the bounds out of the way: %s", got.body)
+				case !inFault:
+					t.Errorf("outside a fault: %d %s", got.status, got.body)
+				case got.status != 0 && got.status != http.StatusBadGateway && got.status != http.StatusServiceUnavailable:
+					t.Errorf("in a fault: %d %s", got.status, got.body)
 				}
 				mu.Unlock()
 				select {
@@ -88,12 +113,22 @@ func TestAtRandomUnderLoad(t *testing.T) {
 		}
 	}
 	var longest time.Duration
+	refused := func() (n int) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, count := range refusals {
+			n += count
+		}
+		return n
+	}
 	for n, end := 0, time.Now().Add(randomFor); time.Now().Before(end) && !t.Failed(); n++ {
 		active := c.awaitActive(nil)
 		if chance.IntN(2) == 0 {
 			c.provider.Revoke(names[chance.IntN(len(names))])
 		}
 		time.Sleep(time.Duration(chance.IntN(1500)) * time.Millisecond) // not an event: the moment of the fault
+		faults.Add(1)
+		before := refused()
 		began := time.Now()
 		var fault string
 		switch chance.IntN(4) {
@@ -118,11 +153,17 @@ func TestAtRandomUnderLoad(t *testing.T) {
 		t.Logf("%s, then another is active", fault)
 		gap := c.gap(began, "probe-"+strconv.Itoa(n))
 		longest = max(longest, gap)
-		t.Logf("%s: new requests answered again after %s", fault, gap)
+		t.Logf("%s: new requests answered again after %s, %d refused meanwhile", fault, gap, refused()-before)
+		faults.Add(1)
+		inFaults += time.Since(began)
 		fill()
 	}
 	close(done)
 	sessions.Wait()
+	t.Logf("%s of them in a fault; the faults ran for %s and more", inFaults.Round(time.Second), randomFor)
+	for said, n := range refusals {
+		t.Logf("%d times: %.200s", n, said)
+	}
 	t.Logf("answers by status (0: cut or none): %v; the longest gap: %s", statuses, longest)
 	if statuses[http.StatusOK] == 0 {
 		t.Fatal("nothing was answered")
@@ -146,13 +187,13 @@ func TestAtRandomUnderLoad(t *testing.T) {
 			}
 		}
 		c.order(order...)
-		session := "end-" + name
-		// A process that found a refresh of another one open leaves the account alone for minutes: only
-		// a new one says whether the stored login works.
-		active := c.awaitActive(nil)
-		active.signal(syscall.SIGTERM)
-		c.awaitActive(active)
-		c.answers(session, name)
-		fill()
+		// An account whose refresh another process had open may be left alone for a few seconds.
+		asked := 0
+		if !within(15*time.Second, func() bool {
+			asked++
+			return c.send("end-"+name+"-"+strconv.Itoa(asked), "", "").account == name
+		}) {
+			t.Errorf("account %s does not answer within 15 s", name)
+		}
 	}
 }
