@@ -17,6 +17,7 @@ import (
 // the proxy left them, and the account operations of the CLI. *core.Serve is the one main passes;
 // it holds the credentials, the service only decides who may touch which account (plan D8).
 type Pool interface {
+	Filer
 	Accounts() []model.PoolAccount
 	Runs() []model.PoolRun
 	// Rundown draws the charts and pools of the accounts uses names.
@@ -42,7 +43,9 @@ type PoolServiceOptions struct {
 	AccountRepository *repository.AccountRepository
 	UserRepository    *repository.UserRepository
 	UnitOfWork        UnitOfWork
-	Clock             Clock
+	// NamedPoolRepository keeps which named pools an account is in.
+	NamedPoolRepository *repository.NamedPoolRepository
+	Clock               Clock
 }
 
 // PoolService shows each user the accounts they may use and lets owners and admins change them.
@@ -51,16 +54,17 @@ type PoolService struct {
 	accounts   *repository.AccountRepository
 	users      *repository.UserRepository
 	unitOfWork UnitOfWork
+	named      *repository.NamedPoolRepository
 	now        Clock
 }
 
 // NewPoolService builds the service.
 func NewPoolService(options *PoolServiceOptions) (*PoolService, error) {
-	if options == nil || options.Pool == nil || options.AccountRepository == nil || options.UserRepository == nil || options.UnitOfWork == nil {
-		return nil, errors.New("service: PoolServiceOptions needs the Pool, the AccountRepository, the UserRepository and the UnitOfWork")
+	if options == nil || options.Pool == nil || options.AccountRepository == nil || options.UserRepository == nil || options.UnitOfWork == nil || options.NamedPoolRepository == nil {
+		return nil, errors.New("service: PoolServiceOptions needs the Pool, the AccountRepository, the UserRepository, the NamedPoolRepository and the UnitOfWork")
 	}
 	return &PoolService{pool: options.Pool, accounts: options.AccountRepository, users: options.UserRepository,
-		unitOfWork: options.UnitOfWork, now: clockOr(options.Clock)}, nil
+		unitOfWork: options.UnitOfWork, named: options.NamedPoolRepository, now: clockOr(options.Clock)}, nil
 }
 
 // access is who owns and who shares every account, read once per call.
@@ -105,9 +109,15 @@ func (a *access) manages(key string) bool {
 
 // Overview is what the dashboard's main view shows: the accounts the acting user may use, with who
 // owns them and, for those they manage, who they are shared with; the runs on those accounts and the
-// acting user's own; the order lists as far as they name visible accounts.
+// acting user's own; the order lists as far as they name visible accounts. An account's named pools are
+// shown to those who manage it, a run's pool to admins and the run's user, a run's account to those who
+// may see the account.
 func (s *PoolService) Overview(ctx context.Context) (*model.Overview, error) {
 	a, err := s.access(ctx)
+	if err != nil {
+		return nil, err
+	}
+	pools, err := s.poolsOfAccounts(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -121,11 +131,18 @@ func (s *PoolService) Overview(ctx context.Context) (*model.Overview, error) {
 		account.OwnerID = a.owners[account.Key]
 		if a.manages(account.Key) {
 			account.SharedWith = slices.Clone(a.shares[account.Key])
+			account.Pools = pools[account.Key]
 		}
 		overview.Accounts = append(overview.Accounts, account)
 	}
 	for _, run := range s.pool.Runs() {
 		if a.who.Admin || visible[run.Account] || run.UserID == a.who.UserID {
+			if !a.who.Admin && !visible[run.Account] {
+				run.Account = "" // a pooled key reaches accounts its user does not see
+			}
+			if !a.who.Admin && run.UserID != a.who.UserID {
+				run.Pool = ""
+			}
 			overview.Runs = append(overview.Runs, run)
 		}
 	}
@@ -140,6 +157,59 @@ func (s *PoolService) Overview(ctx context.Context) (*model.Overview, error) {
 	}
 	overview.Order, overview.CodexOrder = keep(s.pool.Order(model.KindClaude)), keep(s.pool.Order(model.KindCodex))
 	return overview, nil
+}
+
+// poolsOfAccounts is the names of each account's named pools, by account key. Without any account in a
+// pool the vault is not read.
+func (s *PoolService) poolsOfAccounts(ctx context.Context) (map[string][]string, error) {
+	members, err := s.named.Members(ctx)
+	if err != nil || len(members) == 0 {
+		return nil, err
+	}
+	pools, err := s.named.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	filings, err := s.pool.Filings()
+	if err != nil {
+		return nil, err
+	}
+	of := map[string][]string{}
+	for _, filing := range filings {
+		for _, pool := range pools {
+			if slices.ContainsFunc(members, func(m model.PoolMember) bool { return m.PoolID == pool.ID && m.AccountID == filing.ID }) {
+				of[filing.Key] = append(of[filing.Key], pool.Name)
+			}
+		}
+	}
+	return of, nil
+}
+
+// forgetFromPools takes the account under key out of every named pool, and with it every row whose
+// filing the vault holds no more (removed on the command line, say).
+func (s *PoolService) forgetFromPools(ctx context.Context, key string) error {
+	members, err := s.named.Members(ctx)
+	if err != nil || len(members) == 0 {
+		return err
+	}
+	filings, err := s.pool.Filings()
+	if err != nil {
+		return err
+	}
+	stays := map[string]bool{}
+	for _, filing := range filings {
+		if filing.Key != key {
+			stays[filing.ID] = true
+		}
+	}
+	for _, member := range members {
+		if !stays[member.AccountID] {
+			if err := s.named.ForgetAccount(ctx, member.AccountID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // Rundown is the charts of the accounts the acting user may use, and the pools of those accounts.
@@ -297,6 +367,9 @@ func (s *PoolService) RemoveAccount(ctx context.Context, key string) error {
 		return err
 	}
 	if err := s.accounts.Forget(ctx, key); err != nil {
+		return err
+	}
+	if err := s.forgetFromPools(ctx, key); err != nil {
 		return err
 	}
 	auditnote.Note(ctx, "removed the account %s", s.emailOf(key))

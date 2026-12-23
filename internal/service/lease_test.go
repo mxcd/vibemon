@@ -51,7 +51,7 @@ func mintBoundUnderConcurrency(t *testing.T, db *database.Database) {
 	f := newFixture(t, db)
 	ctx, identity := f.login(t, "bob-sub", "bob@example.com", true)
 	tokens, _ := repository.NewLeaseRepository(&repository.Options{Database: db})
-	leases, err := NewLeaseService(&LeaseServiceOptions{LeaseRepository: tokens, UserRepository: f.userRepo, Meter: noMeter{}})
+	leases, err := NewLeaseService(&LeaseServiceOptions{LeaseRepository: tokens, UserRepository: f.userRepo, NamedPools: f.named, Meter: noMeter{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +125,7 @@ func TestLeaseUsageJudgesTheLapseBeforeTheInFlight(t *testing.T) {
 		tokens, _ := repository.NewLeaseRepository(&repository.Options{Database: db})
 		minted := time.Now().UTC().Truncate(time.Microsecond)
 		clock := minted
-		leases, err := NewLeaseService(&LeaseServiceOptions{LeaseRepository: tokens, UserRepository: f.userRepo,
+		leases, err := NewLeaseService(&LeaseServiceOptions{LeaseRepository: tokens, UserRepository: f.userRepo, NamedPools: f.named,
 			Meter: steppingMeter{clock: &clock, step: 2 * time.Minute}, Clock: func() time.Time { return clock }})
 		if err != nil {
 			t.Fatal(err)
@@ -150,7 +150,7 @@ func TestLeaseUsageReadWaitIsBounded(t *testing.T) {
 	f := newFixture(t, db)
 	ctx, _ := f.login(t, "bob-sub", "bob@example.com", true)
 	tokens, _ := repository.NewLeaseRepository(&repository.Options{Database: db})
-	leases, _ := NewLeaseService(&LeaseServiceOptions{LeaseRepository: tokens, UserRepository: f.userRepo, Meter: noMeter{}})
+	leases, _ := NewLeaseService(&LeaseServiceOptions{LeaseRepository: tokens, UserRepository: f.userRepo, NamedPools: f.named, Meter: noMeter{}})
 	defer func(wait time.Duration) { usageReadWait = wait }(usageReadWait)
 	usageReadWait = 50 * time.Millisecond
 	leases.flushing.Lock()

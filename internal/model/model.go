@@ -146,6 +146,8 @@ type APIKey struct {
 	RevokedAt  *time.Time
 	// Pooled keys reach the accounts of their pools and no others; set when the key is made, for good.
 	Pooled bool
+	// Pools is the names of the key's named pools, filled by the service.
+	Pools []string
 }
 
 // Usable reports whether the key may act at now: not revoked, not expired.

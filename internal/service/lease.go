@@ -59,7 +59,9 @@ type LeaseServiceOptions struct {
 	LeaseRepository *repository.LeaseRepository
 	UserRepository  *repository.UserRepository
 	Meter           LeaseMeter
-	Clock           Clock
+	// NamedPools says which named pools a key and a lease may use.
+	NamedPools *NamedPoolService
+	Clock      Clock
 }
 
 // LeaseService mints, extends and revokes lease tokens, reads their usage by label, admits them on
@@ -70,6 +72,7 @@ type LeaseService struct {
 	tokens *repository.LeaseRepository
 	users  *repository.UserRepository
 	meter  LeaseMeter
+	pools  *NamedPoolService
 	now    Clock
 	// flushing is held for writing by a flush, from the take to the acknowledgement, and for reading
 	// by a usage read: a read sees each batch in exactly one place. A flush takes it before it takes a
@@ -80,11 +83,11 @@ type LeaseService struct {
 
 // NewLeaseService builds the service.
 func NewLeaseService(options *LeaseServiceOptions) (*LeaseService, error) {
-	if options == nil || options.LeaseRepository == nil || options.UserRepository == nil || options.Meter == nil {
-		return nil, errors.New("service: LeaseServiceOptions needs the LeaseRepository, the UserRepository and the Meter")
+	if options == nil || options.LeaseRepository == nil || options.UserRepository == nil || options.Meter == nil || options.NamedPools == nil {
+		return nil, errors.New("service: LeaseServiceOptions needs the LeaseRepository, the UserRepository, the Meter and the NamedPools")
 	}
 	return &LeaseService{tokens: options.LeaseRepository, users: options.UserRepository, meter: options.Meter,
-		now: clockOr(options.Clock)}, nil
+		pools: options.NamedPools, now: clockOr(options.Clock)}, nil
 }
 
 // MintedLeaseToken is a minted token and its text, which exists nowhere else and is answered once.
@@ -107,8 +110,8 @@ func (s *LeaseService) leaseFor(leaseSeconds *int) (time.Time, error) {
 	return s.now().Add(time.Duration(seconds) * time.Second), nil
 }
 
-// Mint mints a token of the acting user with the label, in the named pool; empty: none is named.
-// model.ErrForbidden for a pool the key may not use, model.ErrConflict when the user holds
+// Mint mints a token of the acting user with the label. A pooled key's lease stays in the named pool,
+// or in the key's only one when pool is empty. model.ErrForbidden for a pool the key may not use, model.ErrConflict when the user holds
 // leaseLiveMaximum tokens whose lease runs and that are not revoked.
 func (s *LeaseService) Mint(ctx context.Context, label, pool string, leaseSeconds *int) (*MintedLeaseToken, error) {
 	who, err := acting(ctx)
@@ -122,9 +125,13 @@ func (s *LeaseService) Mint(ctx context.Context, label, pool string, leaseSecond
 	if err != nil {
 		return nil, err
 	}
-	// There are no named pools yet: no key may use one.
-	if pool != "" {
-		return nil, model.ErrForbidden
+	pooled, pools, err := s.pools.OfKey(ctx, who.KeyID)
+	if err != nil {
+		return nil, err
+	}
+	chosen, err := leasePool(pooled, pools, pool)
+	if err != nil {
+		return nil, err
 	}
 	// The user's row is locked until the mutation commits: two mints of one user count and insert one
 	// after the other (SQLite's write lock serializes them anyway).
@@ -144,11 +151,20 @@ func (s *LeaseService) Mint(ctx context.Context, label, pool string, leaseSecond
 	encodedSecret := base64.RawURLEncoding.EncodeToString(secret)
 	token := model.LeaseToken{ID: hex.EncodeToString(id), UserID: who.UserID, Label: label, SecretHash: secretHash(encodedSecret),
 		CreatedAt: s.now(), LeaseUntil: until}
+	minted := &MintedLeaseToken{Text: LeaseTokenPrefix + token.ID + "." + encodedSecret}
+	if chosen != nil {
+		token.PoolID, minted.Pool = chosen.ID, chosen.Name
+	}
 	if err := s.tokens.Create(ctx, &token); err != nil {
 		return nil, err
 	}
-	auditnote.Note(ctx, "minted a lease token labelled %s", label)
-	return &MintedLeaseToken{Token: token, Text: LeaseTokenPrefix + token.ID + "." + encodedSecret}, nil
+	minted.Token = token
+	if minted.Pool != "" {
+		auditnote.Note(ctx, "minted a lease token labelled %s in the named pool %s", label, minted.Pool)
+	} else {
+		auditnote.Note(ctx, "minted a lease token labelled %s", label)
+	}
+	return minted, nil
 }
 
 // own is the acting user's token with the id: model.ErrNotFound for an unknown id or another user's.
@@ -170,7 +186,8 @@ func (s *LeaseService) own(ctx context.Context, id string) (*model.LeaseToken, s
 // Extend sets the token's lease to leaseSeconds from now, also for a token whose lease ran out: it is
 // revived, outside the bound of live tokens (that bounds what a user mints; refusing a revival would
 // turn capacity into a cut session, and the same key could mint a new token anyway). A revoked token
-// is model.ErrConflict.
+// is model.ErrConflict. A key without pools extends a lease without one, a pooled key a lease of a pool
+// it is authorized on; every other pairing is model.ErrForbidden.
 func (s *LeaseService) Extend(ctx context.Context, id string, leaseSeconds *int) (*model.LeaseToken, error) {
 	until, err := s.leaseFor(leaseSeconds)
 	if err != nil {
@@ -183,6 +200,9 @@ func (s *LeaseService) Extend(ctx context.Context, id string, leaseSeconds *int)
 	if token.RevokedAt != nil {
 		return nil, model.ErrConflict
 	}
+	if err := s.mayExtend(ctx, token); err != nil {
+		return nil, err
+	}
 	if err := s.tokens.Extend(ctx, userID, id, until); errors.Is(err, model.ErrNotFound) {
 		return nil, model.ErrConflict // revoked meanwhile
 	} else if err != nil {
@@ -191,6 +211,23 @@ func (s *LeaseService) Extend(ctx context.Context, id string, leaseSeconds *int)
 	token.LeaseUntil = until
 	auditnote.Note(ctx, "extended the lease token labelled %s", token.Label)
 	return token, nil
+}
+
+// mayExtend: the calling key and the lease are both without pools, or the key is on the lease's pool.
+func (s *LeaseService) mayExtend(ctx context.Context, token *model.LeaseToken) error {
+	who, err := acting(ctx)
+	if err != nil {
+		return err
+	}
+	pooled, pools, err := s.pools.OfKey(ctx, who.KeyID)
+	if err != nil {
+		return err
+	}
+	onPool := slices.ContainsFunc(pools, func(pool model.NamedPool) bool { return pool.ID == token.PoolID })
+	if pooled != (token.PoolID != "") || pooled && !onPool {
+		return model.ErrForbidden
+	}
+	return nil
 }
 
 // Revoke revokes the token: from the next request on the proxy refuses it; requests in flight end
@@ -324,38 +361,47 @@ func (s *LeaseService) DeleteExpired(ctx context.Context) (int, error) {
 	return s.tokens.DeleteBefore(ctx, s.now().Add(-leaseKeep))
 }
 
-// ResolveForProxy is the user, id and lease of a presented lease token for the proxy: a malformed,
-// unknown, wrong or revoked token and one of a deactivated user are auth.ErrUnauthenticated,
-// ErrLeaseLapsed one whose lease ran out. The token text never appears in an error.
-func (s *LeaseService) ResolveForProxy(ctx context.Context, text string) (userID, tokenID string, leaseUntil time.Time, err error) {
+// ResolveForProxy admits a presented lease token on the proxy: a malformed, unknown, wrong or revoked
+// token and one of a deactivated user are auth.ErrUnauthenticated, ErrLeasePool one whose named pool
+// may not be used any more, ErrLeaseLapsed one whose lease ran out. The pool is judged first: a client
+// waits for a lapsed lease to be extended, which a closed pool would refuse. The token text never
+// appears in an error.
+func (s *LeaseService) ResolveForProxy(ctx context.Context, text string) (model.LeaseAccess, error) {
+	var none model.LeaseAccess
 	id, secret, ok := parseSecret(LeaseTokenPrefix, text)
 	if !ok {
-		return "", "", time.Time{}, refusedKey("malformed lease token")
+		return none, refusedKey("malformed lease token")
 	}
 	token, err := s.tokens.Get(ctx, id)
 	if errors.Is(err, model.ErrNotFound) {
-		return "", "", time.Time{}, refusedKey("unknown lease token")
+		return none, refusedKey("unknown lease token")
 	}
 	if err != nil {
-		return "", "", time.Time{}, err
+		return none, err
 	}
 	if subtle.ConstantTimeCompare([]byte(secretHash(secret)), []byte(token.SecretHash)) != 1 {
-		return "", "", time.Time{}, refusedKey("wrong lease token")
+		return none, refusedKey("wrong lease token")
 	}
 	if token.RevokedAt != nil {
-		return "", "", time.Time{}, refusedKey("revoked lease token")
+		return none, refusedKey("revoked lease token")
 	}
 	user, err := s.users.Get(ctx, token.UserID)
 	if err != nil {
-		return "", "", time.Time{}, err
+		return none, err
 	}
 	if !user.Active {
-		return "", "", time.Time{}, refusedKey("user deactivated")
+		return none, refusedKey("user deactivated")
+	}
+	access := model.LeaseAccess{UserID: token.UserID, TokenID: token.ID, Until: token.LeaseUntil}
+	if token.PoolID != "" {
+		if access.Pool, err = s.pools.OfLease(ctx, token.PoolID, token.UserID); err != nil {
+			return none, err
+		}
 	}
 	if token.Over(s.now()) {
-		return "", "", time.Time{}, ErrLeaseLapsed
+		return none, ErrLeaseLapsed
 	}
-	return token.UserID, token.ID, token.LeaseUntil, nil
+	return access, nil
 }
 
 // LooksLikeLeaseToken reports whether text has a lease token's shape, for the proxy's admission.
