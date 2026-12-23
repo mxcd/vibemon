@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -58,6 +59,14 @@ type replica struct {
 
 	mu      sync.Mutex
 	stopped bool
+	sent    []string // the paths this replica called the provider with
+}
+
+// calls are the requests the provider received from this replica so far.
+func (r *replica) calls() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.sent...)
 }
 
 // cluster is the replicas with what surrounds them: the database, the stand-in provider, the identity
@@ -118,7 +127,7 @@ func newCluster(t *testing.T, n int, config string, accounts ...string) *cluster
 		r := c.start()
 		eventually(t, "a standby is ready", r.ready)
 	}
-	c.signInBrowser()
+	c.browser = c.signInBrowser(admin)
 	var created struct {
 		Secret string `json:"secret"`
 	}
@@ -179,15 +188,31 @@ func freeAddress(t *testing.T) string {
 	return l.Addr().String()
 }
 
-// start starts one replica with an environment made from nothing and a home of its own.
-func (c *cluster) start() *replica {
+// sealKeyOf is a further made-up seal key, the same for one name.
+func (c *cluster) sealKeyOf(name string) string {
+	key := sha256.Sum256([]byte(name + c.sealKey))
+	encoded := base64.StdEncoding.EncodeToString(key[:])
+	c.provider.KeepSecret(encoded)
+	return encoded
+}
+
+// start starts one replica with an environment made from nothing and a home of its own; more wins over it.
+func (c *cluster) start(more ...string) *replica {
 	c.t.Helper()
 	r := &replica{public: freeAddress(c.t), ops: freeAddress(c.t), proxy: newDBProxy(c.t, c.database),
 		output: &output{}, exited: make(chan struct{})}
-	r.command = exec.Command(binary, "serve")
+	// Every replica reaches the stand-in by an address of its own, so that the test knows who called.
+	stand := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		r.mu.Lock()
+		r.sent = append(r.sent, request.URL.Path)
+		r.mu.Unlock()
+		c.provider.ServeHTTP(w, request)
+	}))
+	c.t.Cleanup(stand.Close)
+	r.command = exec.Command(program, "serve")
 	r.command.Env = []string{
 		"HOME=" + c.t.TempDir(), "PATH=/usr/bin:/bin",
-		"VIBEMON_TEST_PROVIDER=" + c.provider.server.URL,
+		"VIBEMON_TEST_PROVIDER=" + stand.URL,
 		"DATABASE_URL=" + r.proxy.url,
 		"VIBEMON_SEAL_KEYS=one:" + c.sealKey,
 		"VIBEMON_CONFIG=" + c.config,
@@ -197,6 +222,7 @@ func (c *cluster) start() *replica {
 		"VIBEMON_OIDC_ISSUER=" + c.issuer.URL(), "VIBEMON_OIDC_CLIENT_ID=vibemon", "VIBEMON_OIDC_CLIENT_SECRET=made-up",
 		"VIBEMON_SESSION_KEY=" + c.session, "VIBEMON_ADMIN_EMAILS=ada@example.com",
 	}
+	r.command.Env = append(r.command.Env, more...) // the last of a name counts
 	r.command.Stdout, r.command.Stderr = r.output, r.output
 	if err := r.command.Start(); err != nil {
 		c.t.Fatal(err)
@@ -351,12 +377,13 @@ func (c *cluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "no replica", http.StatusBadGateway)
 }
 
-func (c *cluster) signInBrowser() {
+// signInBrowser signs a person of the identity provider in and answers their browser.
+func (c *cluster) signInBrowser(subject string) *http.Client {
 	c.t.Helper()
 	jar, _ := cookiejar.New(nil)
-	c.browser = &http.Client{Jar: jar, Timeout: 30 * time.Second}
-	c.issuer.SignInNext(admin)
-	response, err := c.browser.Get(c.front.URL + "/auth/login?return_to=/api/v1/me")
+	browser := &http.Client{Jar: jar, Timeout: 30 * time.Second}
+	c.issuer.SignInNext(subject)
+	response, err := browser.Get(c.front.URL + "/auth/login?return_to=/api/v1/me")
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -364,6 +391,7 @@ func (c *cluster) signInBrowser() {
 	if body, _ := io.ReadAll(response.Body); response.StatusCode != http.StatusOK || !strings.Contains(string(body), `"email"`) {
 		c.t.Fatalf("sign-in: %d %s", response.StatusCode, body)
 	}
+	return browser
 }
 
 // api calls the API as the signed-in admin.
