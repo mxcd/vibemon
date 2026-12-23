@@ -46,7 +46,8 @@ func runState(args []string, out io.Writer) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	// A dry run writes nothing, not even the schema: it needs a database that was migrated, or says so.
+	// A dry run writes nothing, not even the schema, so it also takes the database of the version
+	// before, which has no tables for the shared state.
 	if !*check {
 		db, err := openDatabase(ctx, databaseURL, "")
 		if err != nil {
@@ -82,6 +83,13 @@ func runState(args []string, out io.Writer) error {
 		return err
 	}
 	if *check {
+		migrated, err := store.Migrated(ctx)
+		if err != nil {
+			return err
+		}
+		if !migrated {
+			fmt.Fprintln(out, "the database has no tables for the shared state yet: the import will make them")
+		}
 		fmt.Fprintln(out, "the installation can be imported; nothing was written")
 		return nil
 	}
