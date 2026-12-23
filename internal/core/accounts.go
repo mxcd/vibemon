@@ -92,6 +92,8 @@ type Account struct {
 	UserID        string          `json:"userID,omitempty"`
 	OAuthAccount  json.RawMessage `json:"oauthAccount,omitempty"`
 	NeedsReauth   bool            `json:"needsReauth,omitempty"`
+	// Interrupted: a refresh is open elsewhere and the access token has run out (splitLogins).
+	Interrupted bool `json:"interrupted,omitempty"`
 	// LoginGeneration is the login NeedsReauth was found on, where the store keeps the logins apart
 	// (splitLogins); never set with files.
 	LoginGeneration int64     `json:"loginGeneration,omitempty"`

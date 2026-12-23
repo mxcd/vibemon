@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"slices"
+	"time"
 
 	"github.com/mxcd/vibemon/internal/model"
 	"github.com/mxcd/vibemon/internal/state"
@@ -50,7 +51,8 @@ func (s splitLogins) FileLogin(key string, body []byte, refreshToken string) err
 func (s splitLogins) RemoveLogin(key string) error { return busy(s.Store.RemoveLogin(key)) }
 
 // Read returns the vault with the Claude logins in it. A rejected login flags its entry, and a flag
-// found on an earlier login is gone.
+// found on an earlier login is gone. So does, for as long as it lasts, a login whose refresh another
+// process left open and whose access token has run out (Interrupted).
 func (s splitLogins) Read(name string) ([]byte, error) {
 	raw, err := s.Store.Read(name)
 	if err != nil || name != state.DocumentVault {
@@ -78,6 +80,8 @@ func (s splitLogins) Read(name string) ([]byte, error) {
 		}
 		a.NeedsReauth = login.Rejected || a.NeedsReauth && a.LoginGeneration == login.Generation
 		a.LoginGeneration = login.Generation
+		a.Interrupted = login.Open && !login.Rejected && a.accessExpired(login.Body)
+		a.NeedsReauth = a.NeedsReauth || a.Interrupted
 	}
 	return json.Marshal(v)
 }
@@ -92,6 +96,9 @@ func (s splitLogins) Write(name string, body []byte) error {
 		return err
 	}
 	for key, a := range v {
+		if a.Interrupted { // Read's, not the document's: it ends with the attempt
+			a.Interrupted, a.NeedsReauth = false, false
+		}
 		if !hasLogin(a) || a.kind() != kindClaude || a.OAuth.AccessToken == "" {
 			continue
 		}
@@ -115,4 +122,14 @@ func (s splitLogins) Write(name string, body []byte) error {
 		return err
 	}
 	return busy(s.Store.Write(name, raw))
+}
+
+// accessExpired reports whether the access token of the login has run out; body is what the store
+// holds of it.
+func (a *Account) accessExpired(body []byte) bool {
+	if a.kind() == kindClaude {
+		return a.OAuth.expired()
+	}
+	auth, err := parseCodexAuth(".", body)
+	return err == nil && codexTokenStale(auth.Tokens.AccessToken, time.Now().Add(-codexRefreshWindow))
 }

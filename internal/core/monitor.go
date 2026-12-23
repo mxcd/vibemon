@@ -386,6 +386,8 @@ func (m *monitor) pollOnce(includeParked bool) (switched bool) {
 		switch state, waiting := m.benched(a.UUID); {
 		case m.stopping.Load():
 			pa.Usage = previous[a.UUID] // stopping: the poll ends after the account it was at
+		case a.Interrupted:
+			pa.Error = "a refresh was interrupted: sign in again"
 		case pa.APIKey && m.server:
 			// An API key has no windows; nothing to show and nothing wrong.
 		case pa.APIKey:
