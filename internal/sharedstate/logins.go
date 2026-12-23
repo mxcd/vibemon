@@ -292,9 +292,12 @@ func (s *Store) keep(begun attempt, next []byte, refreshToken string) error {
 	if refreshToken != "" {
 		stored = digest(refreshToken)
 	}
-	// The pair serves this process from now on, stored or not.
+	// The pair serves this process from now on, stored or not; but not over a login that was filed or
+	// removed while the answer was out.
 	s.mutex.Lock()
-	s.logins[begun.key] = login{Login: state.Login{Body: bytes.Clone(next), Generation: begun.generation}, readAt: s.leading.now()}
+	if held, ok := s.logins[begun.key]; ok && held.Generation == begun.generation {
+		s.logins[begun.key] = login{Login: state.Login{Body: bytes.Clone(next), Generation: begun.generation}, readAt: s.leading.now()}
+	}
 	s.mutex.Unlock()
 	s.settle(&ending{attempt: begun.id, key: begun.key, pair: true, run: func(ctx context.Context) error {
 		_, err := sqlc.New(s.pool).StoreLogin(ctx, sqlc.StoreLoginParams{

@@ -290,6 +290,29 @@ func TestRemovedAndAddedAgainDuringARefresh(t *testing.T) {
 	}
 }
 
+// A pair that comes late and cannot be stored is not handed out over the login filed meanwhile.
+func TestLatePairDoesNotReplaceANewLogin(t *testing.T) {
+	w := newWorld(t)
+	a := w.active("a")
+	a.StopSettling()
+	w.signIn(a, account, "first", "token-1")
+	away := errors.New("the database is away")
+	if err := a.Refresh(account, func([]byte) ([]byte, string, error) {
+		if err := a.RemoveLogin(account); err != nil {
+			t.Error(err)
+		}
+		w.signIn(a, account, "new sign-in", "token-9")
+		w.held(a)
+		a.SetReach(func(context.Context) error { return away })
+		return []byte("second"), "token-2", nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := w.held(a); string(got.Body) != "new sign-in" {
+		t.Fatalf("the late pair took the new login's place: %+v", got)
+	}
+}
+
 // A sign-in ends an attempt and a wait, and what the old holder brings finds another generation.
 func TestSignInDuringARefresh(t *testing.T) {
 	w := newWorld(t)
