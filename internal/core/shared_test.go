@@ -657,3 +657,19 @@ func TestARequestBeforeALeaseBatchIsSavedLeavesItInTheRun(t *testing.T) {
 	c.m.failSave = false
 	c.counted(c.next(), 2, 2)
 }
+
+// A run the store has not got is stored as the dispatch sends it: without what is counted.
+func TestADispatchCarriesNoTotals(t *testing.T) {
+	c := newCountedRuns(t)
+	s := c.next()
+	lines := []usageTotal{{Model: "m", Billing: "billed", Tokens: map[string]int64{"input": 10}}}
+	s.runs["w"] = &run{Lease: true, Usage: lines, Unmetered: 1, Pending: lines, PendingUnmetered: 1}
+	c.start(s, "q")
+	var stored run
+	if err := json.Unmarshal(c.m.runs["w"], &stored); err != nil {
+		t.Fatal(err)
+	}
+	if !stored.Lease || stored.Account != "key:k" || stored.Usage != nil || stored.Unmetered != 0 || stored.Pending != nil || stored.PendingUnmetered != 0 {
+		t.Errorf("stored: %s", c.m.runs["w"])
+	}
+}
