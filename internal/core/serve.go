@@ -262,7 +262,8 @@ type server struct {
 	admitting atomic.Bool
 	// takesPassed: what the peer port brings is answered here, also while Serve.HoldBack waits.
 	takesPassed atomic.Bool
-	// arriving counts the harness requests that are admitted and not yet sent (arrive).
+	// arriving counts the harness requests that are admitted and not yet sent (arrive), and the proven
+	// connections of the peer port whose request has not counted itself (Arriving).
 	arriving atomic.Int64
 	shared   bool
 	// sockets ends, by closeSockets, the sockets passed on.

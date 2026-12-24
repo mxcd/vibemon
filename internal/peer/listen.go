@@ -10,6 +10,7 @@
 package peer
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"errors"
@@ -36,9 +37,11 @@ func answer(secret string, challenge []byte) []byte {
 
 // Listen wraps the peer port: a connection is accepted only after its handshake. secret answers the
 // current epoch's secret, and false while this process is not active or has not loaded the state: the
-// connection is then closed without an answer.
-func Listen(inner net.Listener, secret func() (string, bool)) net.Listener {
-	l := &listener{Listener: inner, secret: secret, accepted: make(chan net.Conn), failed: make(chan error), closed: make(chan struct{})}
+// connection is then closed without an answer. arriving counts a connection from before secret is
+// asked, so whoever stops answering it and then reads the count misses none; what it returns, which
+// takes it twice, is called when the connection ends, or before that by Counted.
+func Listen(inner net.Listener, secret func() (string, bool), arriving func() (counted func())) net.Listener {
+	l := &listener{Listener: inner, secret: secret, arriving: arriving, accepted: make(chan net.Conn), failed: make(chan error), closed: make(chan struct{})}
 	go l.run()
 	return l
 }
@@ -46,6 +49,7 @@ func Listen(inner net.Listener, secret func() (string, bool)) net.Listener {
 type listener struct {
 	net.Listener
 	secret   func() (string, bool)
+	arriving func() func()
 	accepted chan net.Conn
 	failed   chan error
 	closed   chan struct{}
@@ -80,6 +84,7 @@ func (l *listener) shake(conn net.Conn) {
 		_, err = io.ReadFull(conn, challenge)
 	}
 	if err == nil {
+		conn = &proven{Conn: conn, counted: l.arriving()}
 		secret, active := l.secret()
 		if !active || secret == "" {
 			_ = conn.Close()
@@ -98,6 +103,42 @@ func (l *listener) shake(conn net.Conn) {
 	case l.accepted <- conn:
 	case <-l.closed:
 		_ = conn.Close()
+	}
+}
+
+// proven is an accepted connection, counted as arriving until counted is called.
+type proven struct {
+	net.Conn
+	counted func()
+}
+
+func (c *proven) Close() error {
+	c.counted()
+	return c.Conn.Close()
+}
+
+// CloseWrite is how net/http ends an answer to a request whose body it did not read.
+func (c *proven) CloseWrite() error {
+	if half, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return half.CloseWrite()
+	}
+	return nil
+}
+
+type countedKey struct{}
+
+// ConnContext is the http.Server's on a listener of Listen: it lets Counted find the connection.
+func ConnContext(ctx context.Context, conn net.Conn) context.Context {
+	if c, ok := conn.(*proven); ok {
+		return context.WithValue(ctx, countedKey{}, c.counted)
+	}
+	return ctx
+}
+
+// Counted ends the arriving of the connection of the request of ctx: the request counts itself now.
+func Counted(ctx context.Context) {
+	if counted, ok := ctx.Value(countedKey{}).(func()); ok {
+		counted()
 	}
 }
 

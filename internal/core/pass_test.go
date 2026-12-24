@@ -23,7 +23,9 @@ func TestPassedBodyHasADeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	active := &http.Server{Handler: http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { _, _ = io.ReadAll(r.Body) })}
-	go func() { _ = active.Serve(peer.Listen(listener, func() (string, bool) { return "s", true })) }()
+	go func() {
+		_ = active.Serve(peer.Listen(listener, func() (string, bool) { return "s", true }, func() func() { return func() {} }))
+	}()
 	s := &server{cfg: &serverConfig{MaxInflight: 1}, bodyWait: 200 * time.Millisecond}
 	serve := &Serve{server: s}
 	forwarder, err := peer.NewForwarder(&peer.Options{Passing: serve.BodyDeadline, Active: func(context.Context) (peer.Holder, error) {
@@ -85,8 +87,10 @@ func TestAHeldRequestIsOneWhenItsOwnStandbyWins(t *testing.T) {
 	addRun(s, 1, kindClaude)
 	s.cfg.MaxInflight = 1
 	serve := &Serve{server: s}
-	local := &http.Server{Handler: serve.Local(http.HandlerFunc(peer.Refuse))}
-	go func() { _ = local.Serve(peer.Listen(listener, func() (string, bool) { return "s", true })) }()
+	local := &http.Server{Handler: serve.Local(http.HandlerFunc(peer.Refuse)), ConnContext: peer.ConnContext}
+	go func() {
+		_ = local.Serve(peer.Listen(listener, func() (string, bool) { return "s", true }, serve.Arriving))
+	}()
 	t.Cleanup(func() { _ = local.Close() })
 	var won atomic.Bool
 	forwarder, err := peer.NewForwarder(&peer.Options{Retry: 5 * time.Millisecond, Active: func(context.Context) (peer.Holder, error) {

@@ -17,6 +17,7 @@ import (
 	"github.com/govengers/auth/seal"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/mxcd/vibemon/internal/peer"
 	"github.com/mxcd/vibemon/internal/replica"
 	"github.com/mxcd/vibemon/internal/sharedstate"
 	"github.com/mxcd/vibemon/internal/state"
@@ -27,14 +28,16 @@ func TestMain(m *testing.M) { os.Exit(testdatabase.Main(m).Run()) }
 
 // engine is serve as far as a replica sees it: it answers its own name once it admits.
 type engine struct {
-	name      string
-	public    net.Listener
-	server    *http.Server
-	pass      http.Handler
-	admitting atomic.Bool
-	inflight  atomic.Int64
-	bodies    atomic.Int64  // requests whose body got a deadline as they were passed
-	drain     time.Duration // DrainWithin; 0: 30 s
+	name        string
+	public      net.Listener
+	server      *http.Server
+	pass        http.Handler
+	admitting   atomic.Bool
+	inflight    atomic.Int64
+	bodies      atomic.Int64  // requests whose body got a deadline as they were passed
+	drain       time.Duration // DrainWithin; 0: 30 s
+	arriving    atomic.Int64  // proven connections whose request has not counted itself
+	connections atomic.Int64  // and how many there ever were
 	// slow, when set, is waited for before an answer.
 	slow  chan struct{}
 	taken atomic.Int64
@@ -74,6 +77,11 @@ func (e *engine) DrainWithin() time.Duration {
 	return e.drain
 }
 func (e *engine) HoldBack() { e.step("hold") }
+func (e *engine) Arriving() func() {
+	e.arriving.Add(1)
+	e.connections.Add(1)
+	return sync.OnceFunc(func() { e.arriving.Add(-1) })
+}
 
 func (e *engine) Listen(pass http.Handler) <-chan error {
 	e.pass = pass
@@ -91,6 +99,7 @@ func (e *engine) Listen(pass http.Handler) <-chan error {
 
 func (e *engine) Local(unavailable http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peer.Counted(r.Context())
 		if !e.admitting.Load() {
 			unavailable.ServeHTTP(w, r)
 			return
@@ -195,9 +204,9 @@ func (w *world) openSealed(name string, keys ...seal.Key) *sharedstate.Store {
 func (w *world) start(name string, change func(*replica.Options, *engine)) *running {
 	w.t.Helper()
 	e := &engine{name: name, public: w.listener()}
-	peer := w.listener()
+	port := w.listener()
 	store := w.open(name, "first")
-	options := &replica.Options{Store: store, Engine: e, Peer: peer, Address: peer.Addr().String(),
+	options := &replica.Options{Store: store, Engine: e, Peer: port, Address: port.Addr().String(),
 		Try: 50 * time.Millisecond, Linger: 200 * time.Millisecond, Gone: 200 * time.Millisecond, Poll: 10 * time.Millisecond,
 		Inspect: 100 * time.Millisecond}
 	if change != nil {
@@ -576,6 +585,10 @@ func TestAPassedRequestSurvivesAPlannedHandover(t *testing.T) {
 	answered := make(chan string, 1)
 	go func() { answered <- b.answer() }()
 	w.wait("a has the request", func() bool { return a.engine.taken.Load() == 1 })
+	// the connection counted before its proof, and stopped counting when the request had it
+	if a.engine.connections.Load() == 0 || a.engine.arriving.Load() != 0 {
+		t.Errorf("connections %d, still arriving %d", a.engine.connections.Load(), a.engine.arriving.Load())
+	}
 	a.stop()
 	w.wait("b is active", func() bool { return strings.Contains(metrics(t, b), "vibemon_active 1\n") })
 	<-time.After(1500 * time.Millisecond) // the forwarder reads the epoch every second

@@ -54,7 +54,7 @@ func startReplica(t *testing.T, secret string, handler http.HandlerFunc) *replic
 		handler(w, r)
 	})}
 	go func() {
-		_ = server.Serve(Listen(inner, func() (string, bool) { return secret, running.active.Load() }))
+		_ = server.Serve(Listen(inner, func() (string, bool) { return secret, running.active.Load() }, func() func() { return func() {} }))
 	}()
 	t.Cleanup(func() { _ = server.Close() })
 	return running

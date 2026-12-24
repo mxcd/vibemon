@@ -2,14 +2,18 @@ package core
 
 import (
 	"bufio"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/mxcd/vibemon/internal/peer"
 )
 
 // heldBack is a replica that admits, over a stub upstream, with one lease run.
@@ -187,4 +191,84 @@ func TestARequestWrittenDownAndNotSentIsWaitedFor(t *testing.T) {
 		t.Errorf("answered %d", code)
 	}
 	<-done
+}
+
+// proof dials the peer port of serve and gets its proof, as a standby that holds a request does; the
+// request is not sent yet.
+func proof(t *testing.T, address string) net.Conn {
+	t.Helper()
+	conn, err := net.Dial("tcp", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if _, err := conn.Write(make([]byte, 32)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(conn, make([]byte, 32)); err != nil {
+		t.Fatal(err)
+	}
+	return conn
+}
+
+// A connection proven before a planned stop is waited for: its request's headers come later.
+func TestAProvenConnectionIsWaitedFor(t *testing.T) {
+	for name, c := range map[string]struct {
+		send, close bool
+		least, most time.Duration
+	}{
+		"headers 300 ms later":      {send: true, least: 300 * time.Millisecond, most: holdAtMost},
+		"it ends without a request": {close: true, most: time.Second},
+		"it stays silent":           {least: holdAtMost, most: holdAtMost + 2*time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			serve, _ := heldBack(t)
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var serving atomic.Bool
+			serving.Store(true)
+			local := &http.Server{Handler: serve.Local(http.HandlerFunc(peer.Refuse)), ConnContext: peer.ConnContext}
+			go func() {
+				_ = local.Serve(peer.Listen(listener, func() (string, bool) { return "s", serving.Load() }, serve.Arriving))
+			}()
+			t.Cleanup(func() { _ = local.Close() })
+			conn := proof(t, listener.Addr().String())
+			serving.Store(false) // as the replica does before HoldBack
+			if c.close {
+				_ = conn.Close()
+			}
+			began := time.Now()
+			done := holding(serve)
+			if c.send {
+				time.Sleep(c.least)
+				select {
+				case <-done:
+					t.Fatal("it did not wait for the request")
+				default:
+				}
+				if _, err := fmt.Fprintf(conn, "POST /v1/messages HTTP/1.1\r\nHost: x\r\nConnection: close\r\nX-Api-Key: %s\r\n"+
+					"Content-Length: 2\r\n\r\n{}", tokenFor(kindClaude, 1)); err != nil {
+					t.Fatal(err)
+				}
+				response, err := http.ReadResponse(bufio.NewReader(conn), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = response.Body.Close()
+				if response.StatusCode != http.StatusOK {
+					t.Errorf("answered %d", response.StatusCode)
+				}
+			}
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("still holding")
+			}
+			if took := time.Since(began); took < c.least || took > c.most {
+				t.Errorf("held for %s", took)
+			}
+		})
+	}
 }

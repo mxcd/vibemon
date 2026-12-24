@@ -9,8 +9,10 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
+	"github.com/mxcd/vibemon/internal/peer"
 	"github.com/mxcd/vibemon/internal/state"
 )
 
@@ -53,7 +55,11 @@ func (s *Serve) Local(unavailable http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r, sent := s.server.arrive(r)
 		defer sent()
-		if !s.server.takesPassed.Load() {
+		taken := s.server.takesPassed.Load()
+		// After the look: what arrive does not count, a request of the app, is taken or not while the
+		// connection still counts.
+		peer.Counted(r.Context())
+		if !taken {
 			sent()
 			unavailable.ServeHTTP(w, r)
 			return
@@ -119,24 +125,25 @@ func (s *Serve) Admit() {
 	s.server.admitting.Store(true)
 }
 
-// The bounds of HoldBack: the least for what is under way on a connection proven before, the most for
-// a body that arrives slowly.
-const (
-	holdAtLeast = 100 * time.Millisecond
-	holdAtMost  = 2 * time.Second
-)
+// holdAtMost bounds HoldBack: for a body that arrives slowly, and a proven connection that says nothing.
+const holdAtMost = 2 * time.Second
+
+// Arriving counts a connection of the peer port as arriving: from before its proof until counted is
+// called, by its request once that counts itself or by its end.
+func (s *Serve) Arriving() (counted func()) {
+	s.server.arriving.Add(1)
+	return sync.OnceFunc(func() { s.server.arriving.Add(-1) })
+}
 
 // HoldBack passes every new request of the public listener on again and returns once those admitted
-// here have been sent for the first time (past the last check of the time as the active one) or have
-// ended. It waits no longer for a process whose time
+// here, and those of connections proven on the peer port, have been sent for the first time (past the
+// last check of the time as the active one) or have ended. The count only falls from here on, apart
+// from requests passed on and connections refused at once, so the first zero is final. It waits no longer for a process whose time
 // as the active one is over: nothing is sent by it any more.
 func (s *Serve) HoldBack() {
 	s.server.admitting.Store(false)
 	began := time.Now()
-	for time.Since(began) < holdAtMost && s.server.runStore.Active() {
-		if s.server.arriving.Load() == 0 && time.Since(began) >= holdAtLeast {
-			return
-		}
+	for s.server.arriving.Load() > 0 && time.Since(began) < holdAtMost && s.server.runStore.Active() {
 		<-time.After(10 * time.Millisecond)
 	}
 }

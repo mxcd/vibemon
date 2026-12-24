@@ -52,6 +52,8 @@ type Engine interface {
 	// HoldBack admits nothing new on the public port and returns once what was admitted is written
 	// down, so that a planned handover refuses none of it. What the peer port brings is still taken.
 	HoldBack()
+	// Arriving counts a connection of the peer port for HoldBack to wait for, until counted is called.
+	Arriving() (counted func())
 	InFlight() int64
 	Exit()
 }
@@ -140,10 +142,11 @@ func (r *Replica) Run(ctx, cut context.Context) error {
 	passedHere := &http.Server{
 		Handler:           engine.Local(http.HandlerFunc(peer.Refuse)),
 		ReadHeaderTimeout: 10 * time.Second,
+		ConnContext:       peer.ConnContext,
 	}
 	failed := make(chan error, 2)
 	go func() {
-		failed <- passedHere.Serve(peer.Listen(r.options.Peer, func() (string, bool) { return r.secret, r.serving.Load() }))
+		failed <- passedHere.Serve(peer.Listen(r.options.Peer, func() (string, bool) { return r.secret, r.serving.Load() }, engine.Arriving))
 	}()
 	public := engine.Listen(forwarder)
 	go func() { failed <- <-public }()
