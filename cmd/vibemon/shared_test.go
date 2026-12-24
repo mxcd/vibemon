@@ -179,7 +179,7 @@ func TestAStalledUploadToTheAPIFreesTheStandbysSlot(t *testing.T) {
 	first := startReplica(t, databaseURL, issuer.URL())
 	eventually(t, "the first is active", func() bool { return first.has("vibemon_active 1") && first.ready() })
 	small := filepath.Join(t.TempDir(), "server.json")
-	if err := os.WriteFile(small, []byte(`{"maxInflight":1,"bodySeconds":2}`), 0o600); err != nil {
+	if err := os.WriteFile(small, []byte(`{"maxInflight":1,"bodySeconds":5}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	standby := startReplica(t, databaseURL, issuer.URL(), "VIBEMON_CONFIG="+small)
@@ -198,7 +198,11 @@ func TestAStalledUploadToTheAPIFreesTheStandbysSlot(t *testing.T) {
 		status, _ := get("http://" + standby.public + "/v1/messages")
 		return status
 	}
-	eventually(t, "the upload holds the slot", func() bool { return status() == http.StatusServiceUnavailable })
+	// Not asked before the upload is passed on: a request of its own would race it for the only slot.
+	eventually(t, "the upload is passed on", func() bool { return standby.has("vibemon_forward_wait_seconds_count 1") })
+	if got := status(); got != http.StatusServiceUnavailable {
+		t.Fatalf("the upload holds no slot: %d", got)
+	}
 	began := time.Now()
 	eventually(t, "the next request is passed on", func() bool { return status() == http.StatusUnauthorized })
 	if took := time.Since(began); took > 20*time.Second {
