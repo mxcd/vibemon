@@ -363,12 +363,13 @@ func (s *PoolService) AddAccount(ctx context.Context, input AddAccountInput) (*m
 // RemoveAccount forgets an account the acting user manages, with its owner, its shares and its place
 // in the named pools, and its credential.
 //
-// The vault forgets it inside the transaction and last: a store that refuses, because this process is
-// not the active one any more or because it did not answer, fails the call and rolls the rows back, so
-// a removal that is answered as done left no credential behind. The rows go first: who adds the same
-// account meanwhile waits for them and keeps the new ownership. When the commit fails afterwards the
-// credential is gone all the same, which is what was asked for; rows without an account are left, and
-// the next add (claimFresh) and removal (forgetFromPools) drop them.
+// The vault forgets it right before the commit (BeforeCommit), after the rows, the audit entry and every
+// later call of the same transaction: a transaction that rolls back keeps the credential, and a vault
+// that refuses, because this process is not the active one any more or because it did not answer, fails
+// the commit and keeps the rows, so a removal that is answered as done left no credential behind. The
+// rows go first: who adds the same account meanwhile waits for them and keeps the new ownership. When
+// the commit itself fails afterwards the credential is gone, which is what was asked for; rows without
+// an account are left, and the next add (claimFresh) and removal (forgetFromPools) drop them.
 func (s *PoolService) RemoveAccount(ctx context.Context, key string) error {
 	if err := s.mustManage(ctx, key); err != nil {
 		return err
@@ -381,7 +382,7 @@ func (s *PoolService) RemoveAccount(ctx context.Context, key string) error {
 			return err
 		}
 		auditnote.Note(ctx, "removed the account %s", s.emailOf(key))
-		return s.pool.Remove(key)
+		return s.unitOfWork.BeforeCommit(ctx, func() error { return s.pool.Remove(key) })
 	})
 }
 

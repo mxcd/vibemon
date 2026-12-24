@@ -23,9 +23,10 @@ type Transaction struct {
 	executor Executor
 	writes   bool // on PostgreSQL a transaction that is not read only: fenced at its commit
 
-	mutex      sync.Mutex
-	touched    map[string]struct{}
-	onRollback []func()
+	mutex        sync.Mutex
+	touched      map[string]struct{}
+	beforeCommit []func() error
+	onRollback   []func()
 }
 
 // Begin begins the engine's transaction (livewire.Transactor): a read is READ ONLY and, on
@@ -87,9 +88,13 @@ func (t *Transaction) fence(ctx context.Context) error {
 	return nil
 }
 
-// Commit commits and then publishes the touched tables. A commit that fails runs the rollback work,
+// Commit runs the work registered for before it, commits, and then publishes the touched tables. Work or
+// a commit that fails runs the rollback work,
 // one that succeeds drops it, so a Rollback after it (a deferred one) undoes nothing that committed.
 func (t *Transaction) Commit(ctx context.Context) error {
+	if err := t.prepare(); err != nil {
+		return errors.Join(err, t.Rollback(context.WithoutCancel(ctx)))
+	}
 	if t.tx != nil {
 		if err := t.fence(ctx); err != nil {
 			return errors.Join(err, t.Rollback(context.WithoutCancel(ctx)))
@@ -104,6 +109,20 @@ func (t *Transaction) Commit(ctx context.Context) error {
 	t.onRollback = nil
 	t.mutex.Unlock()
 	t.database.feed.Publish(tables...)
+	return nil
+}
+
+// prepare runs the work registered for before the commit, in its order and once; the first error ends it.
+func (t *Transaction) prepare() error {
+	t.mutex.Lock()
+	work := t.beforeCommit
+	t.beforeCommit = nil
+	t.mutex.Unlock()
+	for _, run := range work {
+		if err := run(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

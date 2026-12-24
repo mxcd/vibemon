@@ -67,7 +67,7 @@ each a path that holds a transaction's connection or a process-wide lock and wha
 | reads `me`, `overview`, `users`, `apiKeys`, `auditLog` | statements on the read's transaction; the overview's pool state is memory and prefs files | one connection |
 | read `rundown` (REST and live subscriptions), the loopback dashboard's page and stream | the history under the charts' process-wide lock (`cachedCharts`) | fixed: `databaseHistory.Since` runs on `Aside` with the request's context; a failed read is not cached (`TestRundownReadsLeaveThePoolUsable`, `TestAsideNeverWaitsForAReadsConnection`) |
 | mutation `addAccount` | the claim under vault.lock | fixed in round 4: `Exclusive` (`TestABurstOfAddsLeavesThePoolUsable`) |
-| mutations `removeAccount`, `share`, `unshare`, `setReserve`, `setOrder`, `refreshUsage`, `createApiKey`, `revokeApiKey` | statements on the mutation's transaction; prefs files; `removeAccount` forgets the credential in the vault inside the transaction, as its last step | one connection |
+| mutations `removeAccount`, `share`, `unshare`, `setReserve`, `setOrder`, `refreshUsage`, `createApiKey`, `revokeApiKey` | statements on the mutation's transaction; prefs files; `removeAccount` forgets the credential in the vault right before the commit (`BeforeCommit`) | one connection |
 | mutations `setUserRole`, `setUserActive` | `InTransaction` joins the mutation's transaction; `LockAdmins` waits for a row lock another transaction holds, never for a connection | one connection |
 | the audit entry | in the mutation's transaction; a failed call's entry after the rollback | one connection |
 | rollback work (`OnRollback`) | vault.lock, before the rollback; vault.lock's holders (the poll, a claim) never wait for a main pool connection | no cycle |
