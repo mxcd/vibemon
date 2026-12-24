@@ -91,3 +91,18 @@ func TestAnAccountThatIsNullIsNone(t *testing.T) {
 		check(t)
 	})
 }
+
+// A lease batch that is null has no id: it would never be acknowledged, and no later usage would reach
+// the database behind it.
+func TestALeaseBatchThatIsNullHoldsNothingBack(t *testing.T) {
+	m := sharedStore(t)
+	m.meter = []byte(`{"batches":[null]}`)
+	s := newServer(&serverConfig{})
+	s.runStore = m
+	if err := s.loadState(); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.leaseBatches) != 0 {
+		t.Errorf("batches: %+v", s.leaseBatches)
+	}
+}

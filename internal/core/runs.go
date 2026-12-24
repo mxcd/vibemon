@@ -264,7 +264,7 @@ func (s *server) loadRuns() error {
 	for k, sp := range f.Spend {
 		s.spend[k] = sp
 	}
-	s.leaseBatches = f.Batches
+	s.leaseBatches = slices.DeleteFunc(f.Batches, func(b model.LeaseBatch) bool { return b.ID == "" }) // null, written by hand
 	s.mu.Unlock()
 	s.saveMu.Lock()
 	maps.Copy(s.savedRuns, taken)
