@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"maps"
 	"math"
 	"os"
 	"os/exec"
@@ -236,6 +237,7 @@ func loadVault() (Vault, error) {
 		return nil, fmt.Errorf("vault is corrupt (%w): discard it with %s and re-run `vibemon capture`",
 			err, vaultDiscardHint())
 	}
+	maps.DeleteFunc(v, func(_ string, a *Account) bool { return a == nil }) // null, written by hand, is no account
 	return v, nil
 }
 
