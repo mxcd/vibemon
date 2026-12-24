@@ -67,6 +67,7 @@ type Provider struct {
 	accounts map[string]*made
 	uses     map[string]int    // token calls by the refresh token they brought
 	served   map[string]string // by X-Test-Id: the account that answered
+	accepted map[string]int    // by X-Test-Id: the inference calls accepted
 	holds    map[string]*Barrier
 	calls    []*Call
 	faults   []string
@@ -78,7 +79,7 @@ type Provider struct {
 }
 
 func New() *Provider {
-	return &Provider{accounts: map[string]*made{}, uses: map[string]int{}, served: map[string]string{}, holds: map[string]*Barrier{},
+	return &Provider{accounts: map[string]*made{}, uses: map[string]int{}, served: map[string]string{}, accepted: map[string]int{}, holds: map[string]*Barrier{},
 		redirect: map[string]string{}, throttle: map[string]bool{}}
 }
 
@@ -109,7 +110,7 @@ func (p *Provider) Close() {
 	}
 }
 
-// Faults are the uses of a login that sign a person out.
+// Faults are the uses of a login that sign a person out, and the requests that were sent twice.
 func (p *Provider) Faults() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -395,6 +396,25 @@ func (p *Provider) token(w http.ResponseWriter, r *http.Request) {
 	answer(w, http.StatusOK, pair)
 }
 
+// acceptLocked counts an accepted inference call of the request id names. A second one is a fault: the
+// request was sent twice, and a real provider would charge it twice. A request without an id is not
+// counted, and a refused call is not an accepted one: it may be sent again.
+func (p *Provider) acceptLocked(id string) {
+	if id == "" {
+		return
+	}
+	if p.accepted[id]++; p.accepted[id] == 2 {
+		p.faults = append(p.faults, "a second accepted call of the request "+id)
+	}
+}
+
+// AcceptedCalls is how many inference calls of the request id names were accepted.
+func (p *Provider) AcceptedCalls(id string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.accepted[id]
+}
+
 // message answers a request that brings the access token that works. As a long answer does, it sends
 // its headers first and then waits: at the barrier X-Test-Hold names, or for the time X-Test-Delay gives.
 // How long the headers take is Think's and X-Test-Think's.
@@ -403,6 +423,7 @@ func (p *Provider) message(w http.ResponseWriter, r *http.Request) {
 	if owner, isKey := strings.CutPrefix(r.Header.Get("X-Api-Key"), "sk-ant-api03-made-up-"); isKey {
 		p.mu.Lock()
 		p.served[r.Header.Get("X-Test-Id")] = "key:" + owner
+		p.acceptLocked(r.Header.Get("X-Test-Id"))
 		p.mu.Unlock()
 		answer(w, http.StatusOK, map[string]any{"type": "message", "model": "claude-sonnet-5-5", "usage": map[string]any{"input_tokens": 10, "output_tokens": 5}})
 		return
@@ -413,6 +434,7 @@ func (p *Provider) message(w http.ResponseWriter, r *http.Request) {
 	var held *Barrier
 	if works {
 		p.served[r.Header.Get("X-Test-Id")] = name
+		p.acceptLocked(r.Header.Get("X-Test-Id"))
 		held = p.holds["message "+r.Header.Get("X-Test-Hold")]
 	}
 	p.mu.Unlock()
