@@ -280,7 +280,8 @@ func (p *Provider) arrived(path, token string) (done func()) {
 }
 
 // control serves a test that does not share the provider's process: POST /test/signin?name=a signs an
-// account in and answers its .credentials.json, GET /test/report answers the faults and the calls.
+// account in and answers its .credentials.json, GET /test/report answers the faults, the calls
+// and how many requests with an id were accepted.
 func (p *Provider) control(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/test/signin":
@@ -292,7 +293,7 @@ func (p *Provider) control(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(p.SignIn(name)))
 	case "/test/report":
-		answer(w, http.StatusOK, map[string]any{"faults": p.Faults(), "calls": p.Calls()})
+		answer(w, http.StatusOK, map[string]any{"faults": p.Faults(), "calls": p.Calls(), "accepted": p.AcceptedRequests()})
 	default:
 		http.NotFound(w, r)
 	}
@@ -413,6 +414,13 @@ func (p *Provider) AcceptedCalls(id string) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.accepted[id]
+}
+
+// AcceptedRequests is how many requests with an id had an inference call accepted.
+func (p *Provider) AcceptedRequests() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.accepted)
 }
 
 // message answers a request that brings the access token that works. As a long answer does, it sends

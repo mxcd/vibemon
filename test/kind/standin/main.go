@@ -229,7 +229,9 @@ func dialNotingPort(ctx context.Context, network, address string) (net.Conn, err
 // load starts a request each every, whether the earlier ones are answered or not, every third one to a
 // provider that takes 2 s until its first byte, as a model may before it answers. It writes a line for
 // each as it ends: when it began (ms), how long it took (ms), the status (0: no answer), its source port,
-// and, unless the status is 200, why: the error or the first 200 characters of the answer.
+// and, unless the status is 200, why: the error or the first 200 characters of the answer. Each request
+// has an X-Test-Id of its own, also against those of a load before it, so that the provider can tell a
+// request it got twice.
 func load(server, key string, every time.Duration) {
 	// A connection to a pod whose node is gone is never answered: give it up as a client behind an ingress
 	// would, or such requests fill the bound below and nothing new is sent.
@@ -242,6 +244,7 @@ func load(server, key string, every time.Duration) {
 	slow := header.Clone()
 	slow.Set("X-Test-Think", "2s")
 	var open atomic.Int64
+	started := time.Now().UnixNano()
 	sent := 0
 	for range time.Tick(every) {
 		if open.Load() >= 14 {
@@ -249,16 +252,17 @@ func load(server, key string, every time.Duration) {
 		}
 		open.Add(1)
 		sent++
-		header := header
+		own := header.Clone()
 		if sent%3 == 0 {
-			header = slow
+			own = slow.Clone()
 		}
+		own.Set("X-Test-Id", fmt.Sprintf("load-%d-%d", started, sent))
 		go func() {
 			defer open.Add(-1)
 			began := time.Now()
 			var port atomic.Int32
 			status, answer, err := send(context.WithValue(context.Background(), portKey{}, &port),
-				client, http.MethodPost, server+"/v1/messages", header, body)
+				client, http.MethodPost, server+"/v1/messages", own, body)
 			why := ""
 			switch {
 			case err != nil:

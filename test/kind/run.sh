@@ -415,15 +415,24 @@ eventually 300 "settled after the way back" settled
 sleep 5
 planned "the way back from the stuck rollout" "$from"
 
-# The provider counts every use of a login: a second call with one signs a person out.
+# The provider counts every use of a login (a second call with one signs a person out) and every request
+# it accepted by its id (a second time would be paid twice).
 # Without a refresh in the run there was nothing to count, so the number of token calls is said beside them.
+# Read before the report: every one of them is in it then.
+answered=$(requests | awk '$4 == 200 {n++} END {print n + 0}')
 answer=$(k -n monitoring exec deployment/probe -- /standin get "$provider/test/report")
 faults=$(grep -o '"faults":[^]]*]*' <<<"$answer")
 calls=$({ grep -o '"path":"/[a-z]*/token"' <<<"$answer" || true; } | wc -l) # none is a count too
-say "the provider over the whole run: $calls token calls, $faults"
+accepted=$({ grep -o '"accepted":[0-9]*' <<<"$answer" || true; } | cut -d: -f2)
+say "the provider over the whole run: ${accepted:-no} requests with an id accepted, $calls token calls, $faults"
+# Fewer than the last load alone had answered: the ids do not arrive, and no second time would be seen.
+if [ "${accepted:-0}" -eq 0 ] || [ "${accepted:-0}" -lt "$answered" ]; then
+  say "RED: the provider counted ${accepted:-no} requests with an id, the load had $answered answered" >&2
+  exit 1
+fi
 case $faults in
   '"faults":null'*) ;;
-  *) say "RED: the provider saw a login used in a way that signs a person out" >&2; exit 1 ;;
+  *) say "RED: the provider got a login or a request twice: $faults" >&2; exit 1 ;;
 esac
 say "all scenarios ran"
 if [ "$red" -ne 0 ]; then

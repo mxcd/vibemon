@@ -93,6 +93,9 @@ func TestARequestSentTwiceIsAFault(t *testing.T) {
 		t.Fatalf("faults before a second accepted call: %v", faults)
 	}
 	send("one", login.OAuth.AccessToken, http.StatusOK)
+	if accepted := stand.AcceptedRequests(); accepted < 1 {
+		t.Fatalf("%d requests accepted", accepted)
+	}
 	if faults := stand.Faults(); len(faults) != 1 || stand.AcceptedCalls("one") != 2 {
 		t.Errorf("a request sent twice: %d accepted calls, faults %v", stand.AcceptedCalls("one"), faults)
 	}
