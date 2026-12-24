@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -71,8 +72,11 @@ func stopUnderLoad(t *testing.T, stops int) {
 				request.Header.Set("X-Claude-Code-Session-Id", "stream-"+strconv.Itoa(worker))
 				id := "stop-" + strconv.Itoa(worker) + "-" + strconv.Itoa(n)
 				request.Header.Set("X-Test-Id", id)
-				if slow { // spread over 1 to 5 s; the others take the stand-in's own delay
+				switch {
+				case slow: // spread over 1 to 5 s to the headers
 					request.Header.Set("X-Test-Think", (time.Second + time.Duration((worker*131+n*977)%4000)*time.Millisecond).String())
+				case worker%4 == 3: // at once, for the moment between admission and send
+					request.Header.Set("X-Test-Think", "0s")
 				}
 				sent := time.Now()
 				response, err := client.Do(request)
@@ -156,5 +160,51 @@ func stopUnderLoad(t *testing.T, stops int) {
 	}
 	for kind, n := range kinds {
 		t.Logf("%d times: %s", n, kind)
+	}
+}
+
+// A request passed on by a standby is at the provider, without headers yet, when the active process
+// changes. A replica that handed over finishes it, and the standby waits for that. One whose time ran
+// out answers nobody: the standby gives up as soon as another is active.
+func TestAPassedRequestWithoutHeaders(t *testing.T) {
+	for _, change := range []struct {
+		name   string
+		do     func(active *replica)
+		handed bool // over, so the answer still comes
+		thinks time.Duration
+	}{
+		{name: "SIGTERM", handed: true, thinks: 6 * time.Second, do: func(r *replica) { r.signal(syscall.SIGTERM) }},
+		{name: "SIGKILL", thinks: time.Minute, do: func(r *replica) { r.signal(syscall.SIGKILL) }},
+		{name: "SIGSTOP", thinks: time.Minute, do: func(r *replica) { r.signal(syscall.SIGSTOP) }},
+		{name: "a cut database", thinks: time.Minute, do: func(r *replica) { r.proxy.cut() }},
+	} {
+		t.Run(change.name, func(t *testing.T) {
+			scenario(t)
+			c := newCluster(t, 3, `{"drainSeconds":90}`, "a")
+			active := c.awaitActive(nil)
+			standby := c.all()[0]
+			if standby == active {
+				standby = c.all()[1]
+			}
+			done := make(chan reply, 1)
+			go func() { done <- c.sendTo("http://"+standby.public, "passed", "", "", change.thinks.String()) }()
+			eventually(t, "the provider has the request", func() bool { return slices.Contains(active.calls(), "/v1/messages") })
+			began := time.Now()
+			change.do(active)
+			// Which of the two becomes active is not the test's to say.
+			eventually(t, "another is active", func() bool { return c.activeOne(active) != nil })
+			changed := time.Since(began)
+			got := <-done
+			took := time.Since(began)
+			t.Logf("another is active after %s, the answer after %s: %d", changed.Round(100*time.Millisecond), took.Round(100*time.Millisecond), got.status)
+			switch {
+			case change.handed && got.status != http.StatusOK:
+				t.Errorf("a request under way at a handover: %d %s", got.status, got.body)
+			case !change.handed && got.status != http.StatusServiceUnavailable:
+				t.Errorf("a request of a process whose time ran out: %d %s", got.status, got.body)
+			case !change.handed && took > changed+5*time.Second:
+				t.Errorf("the standby gave up %s after another was active", (took - changed).Round(100*time.Millisecond))
+			}
+		})
 	}
 }

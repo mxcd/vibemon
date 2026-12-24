@@ -497,6 +497,11 @@ func (c *cluster) send(session, bearer, hold string) reply {
 
 // sendWith is send with the time the provider takes to the headers, the stand-in's own when empty.
 func (c *cluster) sendWith(session, bearer, hold, think string) reply {
+	return c.sendTo(c.front.URL, session, bearer, hold, think)
+}
+
+// sendTo is sendWith to one address, past the service in front: a replica's public port.
+func (c *cluster) sendTo(base, session, bearer, hold, think string) reply {
 	requestNumber.Lock()
 	requestNumber.n++
 	id := strconv.Itoa(requestNumber.n)
@@ -508,7 +513,7 @@ func (c *cluster) sendWith(session, bearer, hold, think string) reply {
 	if c.codex {
 		path, body = "/backend-api/codex/responses", `{"model":"made-up-model","input":[],"stream":true}`
 	}
-	request, _ := http.NewRequest(http.MethodPost, c.front.URL+path, strings.NewReader(body))
+	request, _ := http.NewRequest(http.MethodPost, base+path, strings.NewReader(body))
 	request.Header.Set("Authorization", "Bearer "+bearer)
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("X-Claude-Code-Session-Id", session)
