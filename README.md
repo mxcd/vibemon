@@ -985,8 +985,9 @@ remove the old one once `vibemon_seal_key_retirable` is 1.
 At a planned stop (a rollout, a drain, a deleted pod) requests are held or finished, also those that a standby passed on
 and that still wait for the provider's first byte. Only one whose body is still arriving when the handover is 2 s old,
 or that has to change or refresh its account in that moment, can get a 503 with `Retry-After`. A standby waits like that
-only after a planned handover: when the active one's time ran out (lost node, killed or frozen process), a passed
-request that has no answer yet gets a 503 at once.
+for its own `drainSeconds`, at least for 3 minutes, after a planned handover, and after the active one's time ran out
+while no other replica has taken over: one that only lost the database still delivers. When another takes over without
+a handover (lost node, killed or frozen process), a passed request that has no answer yet gets a 503 at once.
 
 Claude Code and codex send a request again by themselves after a 503, a connection that breaks before the answer, and a
 cut stream, and wait at least as long as `Retry-After` says. After a single fault the person sees nothing, or in codex
