@@ -286,7 +286,10 @@ func (s *server) storedRuns() (runsFile, map[string][]byte, []state.Request, err
 		if err := json.Unmarshal(body, &r); err != nil {
 			return f, nil, nil, &tornState{err}
 		}
-		f.Runs[id] = r
+		// null, written by hand, is no run. It stays among what the store holds, so the next save removes it.
+		if r != nil {
+			f.Runs[id] = r
+		}
 	}
 	if meter != nil {
 		if err := json.Unmarshal(meter, &f); err != nil {
