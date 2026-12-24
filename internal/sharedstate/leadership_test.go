@@ -16,10 +16,12 @@ import (
 )
 
 // swallowing passes connections on to the database. The first one that sends a statement holding lose
-// gets no answer any more, while the database still gets everything.
+// gets no answer any more, while the database still gets everything; with a delay, it gets that
+// statement's answer late instead.
 type swallowing struct {
-	lose string
-	lost atomic.Bool
+	lose  string
+	delay time.Duration
+	lost  atomic.Bool
 }
 
 // url is the database's URL through the proxy.
@@ -75,13 +77,17 @@ func (p *swallowing) url(t *testing.T, database string) string {
 }
 
 func (p *swallowing) pass(client, upstream net.Conn) {
-	var deaf atomic.Bool
+	var deaf, late atomic.Bool
 	go func() {
 		buffer := make([]byte, 32*1024)
 		for {
 			n, err := client.Read(buffer)
 			if bytes.Contains(buffer[:n], []byte(p.lose)) && p.lost.CompareAndSwap(false, true) {
-				deaf.Store(true)
+				if p.delay > 0 {
+					late.Store(true)
+				} else {
+					deaf.Store(true)
+				}
 			}
 			if _, failed := upstream.Write(buffer[:n]); err != nil || failed != nil {
 				_ = upstream.Close()
@@ -96,6 +102,9 @@ func (p *swallowing) pass(client, upstream net.Conn) {
 			if deaf.Load() {
 				_, _ = io.Copy(io.Discard, upstream)
 				return
+			}
+			if late.CompareAndSwap(true, false) {
+				time.Sleep(p.delay)
 			}
 			if _, failed := client.Write(buffer[:n]); err != nil || failed != nil {
 				_ = client.Close()
@@ -166,5 +175,43 @@ func TestBecomeActiveWithoutAnAnswer(t *testing.T) {
 	w.expire()
 	if became, err := a.BecomeActive(context.Background(), "a:6664", "s"); err != nil || !became {
 		t.Fatalf("the next try: %v, %v", became, err)
+	}
+}
+
+// The first clock of a process that becomes active is what it judges keys and leases by until its
+// first renewal: a database that is slow to say its time ends the try before anything is claimed.
+func TestNobodyBecomesActiveWithoutAQuickClock(t *testing.T) {
+	w := newWorld(t)
+	proxy := &swallowing{lose: "name: ReadClock", delay: 2 * time.Second}
+	w.url = proxy.url(t, w.url)
+	a := w.open("a")
+	a.StopSettling()
+	if became, err := a.BecomeActive(context.Background(), "a:6664", "s"); became || err == nil {
+		t.Fatalf("after a slow answer: %v, %v", became, err)
+	}
+	if row, err := a.Leadership(context.Background()); err != nil || row.Epoch != 0 || row.Address != "" || a.Active() {
+		t.Fatalf("claimed: %+v, %v, active %v", row, err, a.Active())
+	}
+	if became, err := a.BecomeActive(context.Background(), "a:6664", "s"); err != nil || !became {
+		t.Fatalf("the next, quick try: %v, %v", became, err)
+	}
+}
+
+// A claim that is slow to answer does not set the clock: it stays with the quick answer before it.
+func TestASlowClaimKeepsTheQuickClock(t *testing.T) {
+	w := newWorld(t)
+	proxy := &swallowing{lose: "name: BecomeActive", delay: 3 * time.Second}
+	w.url = proxy.url(t, w.url)
+	a := w.open("a")
+	a.StopSettling()
+	if became, err := a.BecomeActive(context.Background(), "a:6664", "s"); err != nil || !became || !proxy.lost.Load() {
+		t.Fatalf("%v, %v", became, err)
+	}
+	var database time.Time
+	if err := w.raw.QueryRow(context.Background(), `SELECT clock_timestamp()`).Scan(&database); err != nil {
+		t.Fatal(err)
+	}
+	if off := a.Now().Sub(database).Abs(); off > time.Second/2 {
+		t.Fatalf("%v away from the database's time", off)
 	}
 }
