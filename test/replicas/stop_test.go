@@ -1,9 +1,11 @@
 package replicas_test
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -15,7 +17,9 @@ import (
 )
 
 // A planned stop loses no request: two replicas answer a steady stream, one is told to stop, another
-// takes its place, and so on, in turn the active one and the standby. VIBEMON_REPLICAS_STOPS sets how
+// takes its place, and so on, in turn the active one and the standby. Lost is every request that got no
+// whole 200: a refusal, a connection that broke after it was made, an answer cut off, no answer in
+// time. A dial that a stopped replica refuses once its linger is over is none, and counted apart. VIBEMON_REPLICAS_STOPS sets how
 // many stops each of the clusters makes.
 func TestPlannedStopsLoseNoRequest(t *testing.T) {
 	stops, err := strconv.Atoi(os.Getenv("VIBEMON_REPLICAS_STOPS"))
@@ -30,14 +34,20 @@ func TestPlannedStopsLoseNoRequest(t *testing.T) {
 	}
 }
 
+// linger is how long a replica that is told to stop keeps its port open (replica.Options.Linger).
+const linger = 5 * time.Second
+
+var addresses = regexp.MustCompile(`(Post "[^"]*": )|([0-9]+\.){3}[0-9]+:[0-9]+(->)?`)
+
 // lost is a request that a stop cost its answer.
 type lost struct {
+	stop          int
 	to            string // what the replica it was sent to was at the last stop
 	status        int
 	after, lasted time.Duration // after the last SIGTERM, to the answer
 	slow          bool          // the provider takes 1 to 5 s to the headers
 	seen          bool          // the provider got the request
-	body          string
+	body          string        // of a refusal, or the error
 }
 
 func stopUnderLoad(t *testing.T, stops int) {
@@ -48,11 +58,17 @@ func stopUnderLoad(t *testing.T, stops int) {
 	var stopped *replica
 	var stoppedAs string
 	var stoppedAt time.Time
+	var stopNumber int
+	stoppedSince := map[*replica]time.Time{}
+	var refusedLate, noPort int // dials: after the linger, and for want of a port on this computer
 	var losses []lost
 	var answered atomic.Int64
 	done := make(chan struct{})
 	var sessions sync.WaitGroup
-	client := &http.Client{Timeout: 45 * time.Second, Transport: direct}
+	// Connections are kept and used again, as a harness does: a replica that stops closes idle ones.
+	kept := &http.Transport{MaxIdleConnsPerHost: 32}
+	defer kept.CloseIdleConnections()
+	client := &http.Client{Timeout: 45 * time.Second, Transport: kept}
 	for worker := range 24 {
 		sessions.Go(func() {
 			slow := worker/2%2 == 0 // of both halves that start at either replica
@@ -75,19 +91,21 @@ func stopUnderLoad(t *testing.T, stops int) {
 				switch {
 				case slow: // spread over 1 to 5 s to the headers
 					request.Header.Set("X-Test-Think", (time.Second + time.Duration((worker*131+n*977)%4000)*time.Millisecond).String())
+				case worker%4 == 2: // the headers, then 1 to 3 s for the rest: a stop meets open streams
+					request.Header.Set("X-Test-Delay", (time.Second + time.Duration((worker*131+n*977)%2000)*time.Millisecond).String())
 				case worker%4 == 3: // at once, for the moment between admission and send
 					request.Header.Set("X-Test-Think", "0s")
 				}
 				sent := time.Now()
+				status, said, err := 0, []byte(nil), error(nil)
 				response, err := client.Do(request)
-				if err != nil {
-					time.Sleep(20 * time.Millisecond) // it closed its listener, as after its linger
-					continue
+				if err == nil {
+					status = response.StatusCode
+					said, err = io.ReadAll(response.Body)
+					_ = response.Body.Close()
 				}
-				body, _ := io.ReadAll(response.Body)
-				_ = response.Body.Close()
-				answered.Add(1)
-				if response.StatusCode == http.StatusOK {
+				if status == http.StatusOK && err == nil {
+					answered.Add(1)
 					continue
 				}
 				mu.Lock()
@@ -95,10 +113,27 @@ func stopUnderLoad(t *testing.T, stops int) {
 				if to == stopped {
 					role = "the stopped " + stoppedAs
 				}
-				losses = append(losses, lost{to: role, status: response.StatusCode, slow: slow, seen: c.provider.AnsweredBy(id) != "",
-					after: sent.Sub(stoppedAt).Round(time.Millisecond), lasted: time.Since(sent).Round(time.Millisecond),
-					body: strings.TrimSpace(string(body))})
+				since, told := stoppedSince[to]
+				switch {
+				case status == 0 && errors.Is(err, syscall.ECONNREFUSED) && told && time.Since(since) > linger:
+					refusedLate++
+				case status == 0 && errors.Is(err, syscall.EADDRNOTAVAIL):
+					noPort++
+				default:
+					what := strings.TrimSpace(string(said))
+					if err != nil { // without the addresses, so that the same failure counts as one
+						what = "error: " + addresses.ReplaceAllString(err.Error(), "")
+					} else {
+						answered.Add(1)
+					}
+					losses = append(losses, lost{stop: stopNumber, to: role, status: status, slow: slow,
+						seen: c.provider.AnsweredBy(id) != "", after: sent.Sub(stoppedAt).Round(time.Millisecond),
+						lasted: time.Since(sent).Round(time.Millisecond), body: what})
+				}
 				mu.Unlock()
+				if status == 0 {
+					time.Sleep(20 * time.Millisecond)
+				}
 			}
 		})
 	}
@@ -117,7 +152,8 @@ func stopUnderLoad(t *testing.T, stops int) {
 				}
 			}
 		}
-		stopped, stoppedAs, stoppedAt = victim, as, time.Now()
+		stopped, stoppedAs, stoppedAt, stopNumber = victim, as, time.Now(), stop
+		stoppedSince[victim] = stoppedAt
 		mu.Unlock()
 		victim.signal(syscall.SIGTERM)
 		next := c.start()
@@ -138,13 +174,23 @@ func stopUnderLoad(t *testing.T, stops int) {
 	}
 	close(done)
 	sessions.Wait()
-	t.Logf("%d stops, %d answers, %d of them not 200", stops, answered.Load(), len(losses))
+	seen := 0
+	perStop := map[int]int{}
+	for _, l := range losses {
+		if l.seen {
+			seen++
+		}
+		perStop[l.stop]++
+	}
+	t.Logf("%d stops, %d answers, %d requests lost (the provider had %d of them; stops with a loss: %d); "+
+		"dials refused after the linger: %d; dials without a port here: %d",
+		stops, answered.Load(), len(losses), seen, len(perStop), refusedLate, noPort)
 	kinds := map[string]int{}
 	for _, l := range losses {
 		kind := l.to + ", slow " + strconv.FormatBool(l.slow) + ", the provider got it " + strconv.FormatBool(l.seen) +
 			": " + strconv.Itoa(l.status) + " " + l.body
 		if kinds[kind]++; kinds[kind] <= 3 {
-			t.Errorf("%s (sent %s after SIGTERM, answered after %s)", kind, l.after, l.lasted)
+			t.Errorf("stop %d: %s (sent %s after SIGTERM, ended after %s)", l.stop, kind, l.after, l.lasted)
 		}
 	}
 	said := map[string]int{}
