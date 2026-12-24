@@ -5,6 +5,7 @@ package core
 // nothing reads a secret through secrets, which is the keychain on a Mac.
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,9 +29,10 @@ const imported = ".imported"
 type ImportSource struct {
 	state, homes string
 	locks        []func()
-	// locked are the homes whose refresh lock is held, read the credential and run files Read read,
-	// by the name they had. Nothing else is retired.
-	locked, read map[string]bool
+	// locked are the homes whose refresh lock is held. read are the credential and run files Read
+	// read, by the name they had, with the digest of what was in them. Nothing else is retired.
+	locked map[string]bool
+	read   map[string][sha256.Size]byte
 	// Notes is what Read passed over, for the person who runs the import.
 	Notes []string
 }
@@ -43,7 +45,7 @@ func OpenImportSource(stateDir, homesDir string) (*ImportSource, error) {
 		return nil, errors.New("the state directory and the directory of the codex homes have to be named")
 	}
 	s := &ImportSource{state: filepath.Clean(stateDir), homes: filepath.Clean(homesDir),
-		locked: map[string]bool{}, read: map[string]bool{}}
+		locked: map[string]bool{}, read: map[string][sha256.Size]byte{}}
 	if info, err := os.Stat(s.state); err != nil || !info.IsDir() {
 		return nil, fmt.Errorf("%s is no state directory", s.state)
 	}
@@ -261,7 +263,7 @@ func (s *ImportSource) sourceFile(path string) (body []byte, found bool, err err
 	if err != nil {
 		return nil, false, err
 	}
-	s.read[present[0]] = true
+	s.read[present[0]] = sha256.Sum256(body)
 	return body, true, nil
 }
 
@@ -519,12 +521,35 @@ func (s *ImportSource) Retire(step func(string) error) error {
 			return err
 		}
 	}
-	return s.refuseUnread(nil) // every file that was read has its new name by now
+	if err := s.refuseUnread(nil); err != nil { // every file that was read has its new name by now
+		return err
+	}
+	return s.refuseChanged()
+}
+
+// refuseChanged reads every retired file once more. A program that does not know vibemon's locks may
+// have written another login into it since it was read, which would be retired without being imported.
+func (s *ImportSource) refuseChanged() error {
+	for _, name := range slices.Sorted(maps.Keys(s.read)) {
+		retired := strings.TrimSuffix(name, imported) + imported
+		info, err := os.Lstat(retired)
+		var body []byte
+		if err == nil && info.Mode().IsRegular() {
+			body, err = os.ReadFile(retired)
+		}
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if body == nil || sha256.Sum256(body) != s.read[name] {
+			return fmt.Errorf("%s changed after it was read: run the import again, which reads it as it is now", retired)
+		}
+	}
+	return nil
 }
 
 // refuseUnread lists both directories again and refuses a pending capture, a home whose lock is not
 // held, and a credential or run file that is not among read.
-func (s *ImportSource) refuseUnread(read map[string]bool) error {
+func (s *ImportSource) refuseUnread(read map[string][sha256.Size]byte) error {
 	unread, err := filepath.Glob(filepath.Join(s.state, "capture-pending-*.json"))
 	if err != nil {
 		return err
@@ -541,7 +566,8 @@ func (s *ImportSource) refuseUnread(read map[string]bool) error {
 		files = append(files, codexAuthPath(home))
 	}
 	for _, path := range files {
-		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) && !read[path] {
+		_, known := read[path]
+		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) && !known {
 			unread = append(unread, path)
 		}
 	}
