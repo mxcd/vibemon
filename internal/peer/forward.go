@@ -159,8 +159,10 @@ func (f *Forwarder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // watch gives a request up when another epoch begins before the answer's headers are there, after a
-// release of its epoch Drain later. Decided once: a release that two quick handovers hid is missed,
-// and the request given up at once.
+// release of its epoch Drain later. Decided once. A release of a later epoch counts too: when that one
+// was handed over within one look, nobody can tell whether the request's own was. Waiting too long
+// costs a held request some time, giving up too early costs an answer that is paid for. An epoch whose
+// time ran out is still given up at once, unless the next one is handed over within the same look.
 func (f *Forwarder) watch(ctx context.Context, epoch int64, heard <-chan struct{}, giveUp func()) {
 	ticker := time.NewTicker(f.options.Watch)
 	defer ticker.Stop()
@@ -179,7 +181,7 @@ func (f *Forwarder) watch(ctx context.Context, epoch int64, heard <-chan struct{
 		if err != nil || holder.Epoch == epoch {
 			continue
 		}
-		if holder.Released == epoch {
+		if holder.Released >= epoch {
 			select {
 			case <-ctx.Done():
 				return

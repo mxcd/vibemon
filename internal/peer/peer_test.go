@@ -503,3 +503,39 @@ func TestPeerGivesUpASilentReplicaAfterItsDrain(t *testing.T) {
 		t.Errorf("given up %s after the change, before the drain's time", took)
 	}
 }
+
+// Two handovers between two looks of the watch: released names the later epoch, and nobody can tell
+// whether the request's own was handed over too, so its answer is awaited. A release from before the
+// request's epoch says it was not.
+func TestPeerReadsAReleaseThatMayHideItsOwn(t *testing.T) {
+	for name, c := range map[string]struct {
+		epoch, released int64
+		awaited         bool
+	}{"a later epoch was handed over": {epoch: 1, released: 2, awaited: true}, "only an earlier one was": {epoch: 2, released: 1}} {
+		t.Run(name, func(t *testing.T) {
+			answer := make(chan struct{})
+			active := startReplica(t, "s", func(w http.ResponseWriter, _ *http.Request) {
+				<-answer
+				_, _ = io.WriteString(w, "finished")
+			})
+			leadership := &row{holder: Holder{Epoch: c.epoch, Address: active.address, Secret: "s"}}
+			url, _ := draining(t, leadership, 5*time.Second, time.Minute)
+			release := sync.OnceFunc(func() { close(answer) })
+			t.Cleanup(release) // runs first: closing the standby waits for its request
+			done := post(t, url, "x")
+			for active.arrived.Load() == 0 {
+				time.Sleep(time.Millisecond)
+			}
+			leadership.set(Holder{Epoch: 3, Released: c.released})
+			if !c.awaited {
+				refused(t, await(t, done))
+				return
+			}
+			time.Sleep(100 * time.Millisecond) // the watch reads the new epoch several times
+			release()
+			if got := await(t, done); got.status != http.StatusOK || got.body != "finished" {
+				t.Errorf("got %d %s", got.status, got.body)
+			}
+		})
+	}
+}
