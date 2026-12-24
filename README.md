@@ -988,6 +988,23 @@ or that has to change or refresh its account in that moment, can get a 503 with 
 only after a planned handover: when the active one's time ran out (lost node, killed or frozen process), a passed
 request that has no answer yet gets a 503 at once.
 
+Claude Code and codex send a request again by themselves after a 503, a connection that breaks before the answer, and a
+cut stream, and wait at least as long as `Retry-After` says. After a single fault the person sees nothing, or in codex
+"Reconnecting...". While it goes on:
+
+| What goes on | Claude Code | codex |
+|---|---|---|
+| 503 with `api_error`: no active replica, the request cannot be sent now, the key or lease token could not be read | 11 attempts in about 3 minutes, then vibemon's message; an outage of 30 s passed without an error | 30 attempts: about 2.5 minutes with `Retry-After: 5`, 30 s with 1 |
+| 503 with `overloaded_error`: no account can answer, the server is busy, a lapsed lease | gives up after 3 attempts and reports "Repeated 529 Overloaded errors", although the status is 503 | as above: 30 attempts at the pace of `Retry-After` |
+| The connection breaks before every answer | 11 attempts in about 3 minutes | 30 attempts in 25 s |
+| Every stream is cut | 11 attempts with a stream in about 3 minutes, then one request without a stream | 6 attempts in 7 s |
+
+Each retry is a new request: when the provider already had the first one, as after a kill of the active replica, the same
+turn can be paid for twice. A planned stop does not cause this, unless the drain runs out. Measured with Claude Code
+2.1.357 (`claude -p` with an API key) and codex-cli 0.180.0 (`codex exec` with a custom provider) against a stand-in, one
+run per case; other versions may differ. Not measured: the interactive programs, a login with a subscription, codex over
+WebSockets.
+
 A replica that was told to end, a standby too, is not ready from then on and keeps its public listener for 5 s,
 passing requests on, so that none finds it gone before Kubernetes has taken it out of the Service. It exits only when
 nothing would be lost with it: no refresh of its own is running or still open in the database, and no pair of tokens is
