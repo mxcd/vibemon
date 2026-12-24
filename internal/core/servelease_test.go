@@ -84,7 +84,7 @@ func TestServeRefusesLapsedAndRevokedTokensBeforeUpstream(t *testing.T) {
 	s.keys.ResolveLease = func(context.Context, string) (LeaseGrant, error) {
 		return LeaseGrant{}, io.ErrUnexpectedEOF
 	}
-	if w := call(s, "POST", "/v1/messages", "vmt_one", nil); w.Code != 503 || w.Header().Get("Retry-After") != "1" || len(stub.requests()) != 0 {
+	if w := call(s, "POST", "/v1/messages", "vmt_one", nil); w.Code != 503 || w.Header().Get("Retry-After") != "5" || len(stub.requests()) != 0 {
 		t.Fatalf("an unreadable token: %d", w.Code)
 	}
 }

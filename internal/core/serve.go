@@ -153,7 +153,8 @@ var allowed = map[string]map[string]bool{
 }
 
 // refusals: the status, the error type Claude Code reads, and the message of each reason of plan 8.1
-// and of the lease tokens.
+// and of the lease tokens. What only means "in a moment" is an api_error: Claude Code gives up on an
+// overloaded_error after 3 attempts, which is for a real shortage.
 var refusals = map[string]struct {
 	status        int
 	claudeType    string
@@ -167,7 +168,7 @@ var refusals = map[string]struct {
 	// A lapsed lease is not a dead login: a harness waits on a 503 where a 401 would make it ask for
 	// one, and the client may revive the token meanwhile (an extension).
 	"lapsed":       {http.StatusServiceUnavailable, "overloaded_error", "the token's lease ran out: its client may extend it", 30},
-	"lease-unread": {http.StatusServiceUnavailable, "overloaded_error", "the lease token could not be checked", 1},
+	"lease-unread": {http.StatusServiceUnavailable, "api_error", "the lease token could not be checked", 5},
 	"websocket":    {http.StatusUpgradeRequired, "invalid_request_error", "use HTTP", 0},
 	"path":         {http.StatusNotFound, "not_found_error", "path not served", 0},
 	"body":         {http.StatusRequestEntityTooLarge, "request_too_large", "request body above 32 MiB", 0},
@@ -176,10 +177,10 @@ var refusals = map[string]struct {
 	"user-busy":    {http.StatusTooManyRequests, "rate_limit_error", "too many requests of this user at once", 1},
 	"key-runs":     {http.StatusTooManyRequests, "rate_limit_error", "too many sessions of this API key", 1},
 	"no-account":   {http.StatusServiceUnavailable, "overloaded_error", "no account can answer", 60},
-	"unsent":       {http.StatusServiceUnavailable, "overloaded_error", "the server cannot send the request now", 1},
+	"unsent":       {http.StatusServiceUnavailable, "api_error", "the server cannot send the request now", 1},
 	"key":          {http.StatusUnauthorized, "authentication_error", "API key refused", 0},
 	"key-scope":    {http.StatusForbidden, "permission_error", "the API key may not send model requests (scope inference)", 0},
-	"key-unread":   {http.StatusServiceUnavailable, "overloaded_error", "the key or its pool could not be read", 1},
+	"key-unread":   {http.StatusServiceUnavailable, "api_error", "the key or its pool could not be read", 5},
 	// An unknown pool and a forbidden one look the same.
 	"pool":         {http.StatusForbidden, "permission_error", "the pool is not open to this key or lease", 0},
 	"pool-unnamed": {http.StatusBadRequest, "invalid_request_error", "the key may use several pools, name one in " + poolHeader, 0},

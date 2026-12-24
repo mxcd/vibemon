@@ -128,7 +128,7 @@ func await(t *testing.T, done <-chan result) result {
 
 func refused(t *testing.T, got result) {
 	t.Helper()
-	if got.status != http.StatusServiceUnavailable || got.header.Get("Retry-After") != "5" || !strings.Contains(got.body, "overloaded_error") {
+	if got.status != http.StatusServiceUnavailable || got.header.Get("Retry-After") != "5" || !strings.Contains(got.body, "api_error") {
 		t.Errorf("want a retryable 503, got %d %q %s", got.status, got.header.Get("Retry-After"), got.body)
 	}
 }

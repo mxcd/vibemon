@@ -744,7 +744,8 @@ What the proxy refuses (a lease may send the header too, and it must then name t
 | 400 `invalid_request_error` | the key has several pools and names none, or the request has two such headers |
 | 403 `permission_error` | the pool is not open to this key or lease, or the key has none left |
 | 401 `authentication_error` | the lease's pool may not be used any more (checked before the lapse of the lease) |
-| 503 `overloaded_error` | no account of the pool can take the request (never the provider's 429 or 401), or the key or its pool could not be read |
+| 503 `overloaded_error` | no account of the pool can take the request (never the provider's 429 or 401) |
+| 503 `api_error`, `Retry-After: 5` | the key or its pool could not be read: send it again in a moment |
 
 A change holds from the next request on: an account taken out of a pool moves its runs to another one
 of the pool; a pool deleted or withdrawn ends what was opened by it. A pool shows an account that a

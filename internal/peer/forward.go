@@ -43,7 +43,7 @@ type Options struct {
 	// Active reads who is active. It is asked again for each try and while an answer is awaited.
 	Active func(context.Context) (Holder, error)
 	// Unavailable writes the refusal when no active replica answered; Retry-After is set already.
-	// Nil: a 503 overloaded_error in the shape the harness of the path reads.
+	// Nil: a 503 in the shape the harness of the path reads, for Claude Code an api_error.
 	Unavailable http.HandlerFunc
 	// Held, when set, is told how long a request waited until a peer answered the handshake.
 	Held func(time.Duration)
@@ -278,7 +278,7 @@ func (f *Forwarder) refuse(w http.ResponseWriter, r *http.Request) {
 func Refuse(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds))
 	const message = "vibemon: no active replica: try again"
-	body := map[string]any{"type": "error", "error": map[string]string{"type": "overloaded_error", "message": message}}
+	body := map[string]any{"type": "error", "error": map[string]string{"type": "api_error", "message": message}}
 	if strings.HasPrefix(r.URL.EscapedPath(), "/backend-api/codex/") {
 		body = map[string]any{"error": map[string]string{"message": message, "code": "busy"}}
 	}
