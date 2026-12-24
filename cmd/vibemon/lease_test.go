@@ -30,6 +30,8 @@ type fakeMeter struct {
 
 func newFakeMeter() *fakeMeter { return &fakeMeter{held: map[string]model.LeaseUsage{}} }
 
+func (m *fakeMeter) Active() bool { return true }
+
 func (m *fakeMeter) put(u model.LeaseUsage) {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()

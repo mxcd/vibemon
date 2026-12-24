@@ -296,6 +296,9 @@ func (s *Serve) AckLeaseBatch(id string) {
 	s.server.dirty = true
 }
 
+// Active says whether this process is still the one that serves (state.Store.Active).
+func (s *Serve) Active() bool { return store.Active() }
+
 // HeldLeaseUsage is what the process holds of the lease tokens with the ids: the pending usage and
 // the requests in flight (a token it holds nothing of is absent), and every batch not yet
 // acknowledged, whole: the caller asks the database which of them it holds already.

@@ -47,6 +47,8 @@ type LeaseMeter interface {
 	TakeLeaseBatch() (model.LeaseBatch, error)
 	AckLeaseBatch(id string)
 	HeldLeaseUsage(ids []string) (map[string]model.LeaseUsage, []model.LeaseBatch)
+	// Active says whether this process is still the one that serves; once false it stays false.
+	Active() bool
 }
 
 // usageReadWait bounds how long a usage read waits for a flush: a read on PostgreSQL holds its
@@ -319,6 +321,11 @@ func (s *LeaseService) Usage(ctx context.Context, label string) (*model.LabelUsa
 	}
 	for _, total := range totals {
 		result.Lines = append(result.Lines, *total)
+	}
+	// Asked at the end, after the last read: then every read above happened while this process was the
+	// active one, and what it holds in flight was all there was.
+	if !s.meter.Active() {
+		return nil, model.ErrBusy
 	}
 	slices.SortFunc(result.Lines, func(a, b model.LeaseUsageLine) int {
 		return strings.Compare(a.Model+"\x00"+a.Kind+"\x00"+a.Billing, b.Model+"\x00"+b.Kind+"\x00"+b.Billing)
