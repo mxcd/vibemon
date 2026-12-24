@@ -699,7 +699,7 @@ func TestPoolDatabaseAwayIsNot401(t *testing.T) {
 	check := func(what string) {
 		t.Helper()
 		w := ask(s, "k", kindClaude, nil)
-		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "1" || len(stub.requests()) != 0 {
+		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "5" || len(stub.requests()) != 0 {
 			t.Errorf("%s: %d %s", what, w.Code, w.Body)
 		}
 	}
