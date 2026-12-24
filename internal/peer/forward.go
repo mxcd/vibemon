@@ -54,15 +54,15 @@ type Options struct {
 	Wait  time.Duration // how long a request is held for a peer in all; 0: 20 s
 	Retry time.Duration // pause between two tries; 0: 200 ms
 	Watch time.Duration // how often the epoch is read while an answer is awaited; 0: 1 s
-	// Drain is how long a replica that handed over may take to finish what it took: an answer's headers
-	// are awaited that long after the change; 0: not at all.
+	// Drain is how long a replica may take to finish what it took once its claim is over: an answer's
+	// headers are awaited that long; 0: not at all.
 	Drain time.Duration
 }
 
 // Forwarder passes requests on to the active replica. It holds a request, its body unread, until a
-// peer has proved itself, then sends it once. When the epoch changes before the answer's headers have
-// come it gives up, also in the middle of a body; but a replica that handed over finishes what it
-// took, so after a release the headers are awaited for Drain (one that is killed then, or whose node is
+// peer has proved itself, then sends it once. When another replica takes over without a release before
+// the answer's headers have come it gives up, also in the middle of a body; after a release, and while
+// nobody follows, the headers are awaited for Drain (a replica that is killed then, or whose node is
 // lost, ends the connection before). After the headers there is no limit, as for any stream.
 // WebSockets pass.
 type Forwarder struct{ options Options }
@@ -158,40 +158,40 @@ func (f *Forwarder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	proxy.ServeHTTP(w, r.WithContext(ctx))
 }
 
-// watch gives a request up when another epoch begins before the answer's headers are there, after a
-// release of its epoch Drain later. Decided once. A release of a later epoch counts too: when that one
-// was handed over within one look, nobody can tell whether the request's own was. Waiting too long
-// costs a held request some time, giving up too early costs an answer that is paid for. An epoch whose
-// time ran out is still given up at once, unless the next one is handed over within the same look.
+// watch gives a request up once the claim it was sent under is over, which is when another epoch began
+// or nobody is active. Another epoch without a release of the request's: at once. Else the answer's
+// headers are awaited for Drain from the first look that showed the claim over: a replica that handed
+// over, or only lost the database, still delivers what it took. A release of a later epoch counts too:
+// when that one was handed over within one look, nobody can tell whether the request's own was. Waiting
+// too long costs a held request some time, giving up too early costs an answer that is paid for.
 func (f *Forwarder) watch(ctx context.Context, epoch int64, heard <-chan struct{}, giveUp func()) {
 	ticker := time.NewTicker(f.options.Watch)
 	defer ticker.Stop()
+	var waited <-chan time.Time // runs while the claim is over
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-heard:
 			return
+		case <-waited:
+			giveUp()
+			return
 		case <-ticker.C:
 		}
 		reading, cancel := context.WithTimeout(ctx, defaultHandshake)
 		holder, err := f.options.Active(reading)
 		cancel()
-		// a failed read says nothing about the epoch
-		if err != nil || holder.Epoch == epoch {
-			continue
+		switch {
+		case err != nil: // a failed read says nothing
+		case holder.Epoch != epoch && holder.Released < epoch:
+			giveUp()
+			return
+		case holder.Epoch == epoch && holder.Address != "":
+			waited = nil
+		case waited == nil:
+			waited = time.After(f.options.Drain)
 		}
-		if holder.Released >= epoch {
-			select {
-			case <-ctx.Done():
-				return
-			case <-heard:
-				return
-			case <-time.After(f.options.Drain):
-			}
-		}
-		giveUp()
-		return
 	}
 }
 

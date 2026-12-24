@@ -539,3 +539,63 @@ func TestPeerReadsAReleaseThatMayHideItsOwn(t *testing.T) {
 		})
 	}
 }
+
+// A claim that is over with nobody following: a replica that only lost the database still delivers what
+// it took, so its answer is awaited for the drain's time, and then the request is given up.
+func TestPeerAfterAClaimNobodyFollows(t *testing.T) {
+	const drain = 300 * time.Millisecond
+	for name, c := range map[string]struct {
+		after    Holder // what the row says once the claim is over: the same epoch, nobody active
+		answered bool   // the old one answers within the drain
+		then     Holder // what comes while the answer is awaited
+		atOnce   bool
+	}{
+		"run out, never answered":    {after: Holder{Epoch: 1}},
+		"run out, answered in time":  {after: Holder{Epoch: 1}, answered: true},
+		"released, never answered":   {after: Holder{Epoch: 1, Released: 1}},
+		"released, answered in time": {after: Holder{Epoch: 1, Released: 1}, answered: true},
+		"run out, another one wins":  {after: Holder{Epoch: 1}, then: Holder{Epoch: 2}, atOnce: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			answer := make(chan struct{})
+			release := sync.OnceFunc(func() { close(answer) })
+			active := startReplica(t, "s", func(w http.ResponseWriter, _ *http.Request) {
+				<-answer
+				_, _ = io.WriteString(w, "finished")
+			})
+			leadership := &row{holder: Holder{Epoch: 1, Address: active.address, Secret: "s"}}
+			wait := drain
+			if c.atOnce {
+				wait = time.Minute
+			}
+			url, _ := draining(t, leadership, 5*time.Second, wait)
+			t.Cleanup(release) // runs first: closing the standby waits for its request
+			done := post(t, url, "x")
+			for active.arrived.Load() == 0 {
+				time.Sleep(time.Millisecond)
+			}
+			over := time.Now()
+			leadership.set(c.after)
+			time.Sleep(100 * time.Millisecond) // the watch reads the row several times
+			select {
+			case got := <-done:
+				t.Fatalf("given up at once: %d %s", got.status, got.body)
+			default:
+			}
+			if c.answered {
+				release()
+				if got := await(t, done); got.status != http.StatusOK || got.body != "finished" {
+					t.Errorf("got %d %s", got.status, got.body)
+				}
+				return
+			}
+			if c.then.Epoch != 0 {
+				leadership.set(c.then)
+			}
+			refused(t, await(t, done))
+			if took := time.Since(over); !c.atOnce && took < drain {
+				t.Errorf("given up %s after the claim was over, before the drain's time", took)
+			}
+		})
+	}
+}
