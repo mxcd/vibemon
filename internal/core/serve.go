@@ -346,7 +346,9 @@ func goneOut(ctx context.Context) {
 
 // passOn hands a request to the active replica; it counts against maxInflight while it is here.
 func (s *server) passOn(w http.ResponseWriter, r *http.Request) {
-	s.passedBodyDeadline(w, r) // first: a refusal below waits for the unread body too
+	// First: a refusal below waits for the unread body too. Every path: the slot is taken before anybody
+	// is asked who they are, the app's requests too.
+	s.bodyDeadline(w, r)
 	defer s.inflight.Add(-1)
 	if s.inflight.Add(1) > int64(s.cfg.MaxInflight) {
 		s.refuse(w, r, harnessOf(r.URL.EscapedPath()), "busy", nil)
@@ -359,14 +361,6 @@ func (s *server) passOn(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(ctx)
 	}
 	s.pass.ServeHTTP(w, r)
-}
-
-// passedBodyDeadline is bodyDeadline for a request this process does not answer itself, under the
-// condition serveHere sets it: the app's requests have none.
-func (s *server) passedBodyDeadline(w http.ResponseWriter, r *http.Request) {
-	if s.forHarness(r) {
-		s.bodyDeadline(w, r)
-	}
 }
 
 // serveHere answers a request in this process.

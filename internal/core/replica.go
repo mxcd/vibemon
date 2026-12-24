@@ -104,10 +104,10 @@ func (s *Serve) Parse(documents, logins, runs map[string][]byte) error {
 	return nil
 }
 
-// BodyDeadline gives the body of a request that is passed on as long as that of one answered here,
+// BodyDeadline gives the body of a request that is passed on as long as the proxy's own ones have,
 // so that a client that stops in the middle of it does not keep its slot.
 func (s *Serve) BodyDeadline(w http.ResponseWriter, r *http.Request) {
-	s.server.passedBodyDeadline(w, r)
+	s.server.bodyDeadline(w, r)
 }
 
 // Load reads the state the replica serves from.

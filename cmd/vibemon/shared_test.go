@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -65,9 +66,9 @@ func freeAddress(t *testing.T) string {
 	return l.Addr().String()
 }
 
-// startReplica starts a replica with an environment made from nothing and a home of its own, which
-// nothing has to write.
-func startReplica(t *testing.T, databaseURL, issuer string) *replicaUnderTest {
+// startReplica starts a replica with an environment made from nothing, and env on top, and a home of
+// its own, which nothing has to write.
+func startReplica(t *testing.T, databaseURL, issuer string, env ...string) *replicaUnderTest {
 	t.Helper()
 	r := &replicaUnderTest{public: freeAddress(t), ops: freeAddress(t), output: &output{}, exited: make(chan error, 1)}
 	r.command = exec.Command(os.Args[0])
@@ -81,6 +82,7 @@ func startReplica(t *testing.T, databaseURL, issuer string) *replicaUnderTest {
 		"VIBEMON_OIDC_ISSUER=" + issuer, "VIBEMON_OIDC_CLIENT_ID=vibemon", "VIBEMON_OIDC_CLIENT_SECRET=made-up",
 		"VIBEMON_SESSION_KEY=" + base64.StdEncoding.EncodeToString([]byte("a made-up key of thirty-two byte")),
 	}
+	r.command.Env = append(r.command.Env, env...)
 	r.command.Stdout, r.command.Stderr = r.output, r.output
 	if err := r.command.Start(); err != nil {
 		t.Fatal(err)
@@ -161,5 +163,45 @@ func TestTwoReplicasServeAndHandOver(t *testing.T) {
 	}
 	if status := ask(second); status != http.StatusUnauthorized {
 		t.Errorf("a request at the new active one: %d", status)
+	}
+}
+
+// An upload to the dashboard's API that stops halfway holds its standby's slot for bodySeconds, not for
+// as long as its sender likes: the slot is taken before anybody is asked who they are.
+func TestAStalledUploadToTheAPIFreesTheStandbysSlot(t *testing.T) {
+	t.Parallel()
+	issuer, err := oidctest.Start("vibemon", testUsers...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(issuer.Close)
+	databaseURL := testdatabase.PostgresURL(t)
+	first := startReplica(t, databaseURL, issuer.URL())
+	eventually(t, "the first is active", func() bool { return first.has("vibemon_active 1") && first.ready() })
+	small := filepath.Join(t.TempDir(), "server.json")
+	if err := os.WriteFile(small, []byte(`{"maxInflight":1,"bodySeconds":2}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	standby := startReplica(t, databaseURL, issuer.URL(), "VIBEMON_CONFIG="+small)
+	eventually(t, "the second stands by, ready", func() bool { return standby.ready() && standby.has("vibemon_active 0") })
+
+	stalled, err := net.Dial("tcp", standby.public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stalled.Close() })
+	if _, err := fmt.Fprintf(stalled, "POST /api/v1/keys HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\n"+
+		"Content-Length: 1000\r\n\r\n{", standby.public); err != nil {
+		t.Fatal(err)
+	}
+	status := func() int {
+		status, _ := get("http://" + standby.public + "/v1/messages")
+		return status
+	}
+	eventually(t, "the upload holds the slot", func() bool { return status() == http.StatusServiceUnavailable })
+	began := time.Now()
+	eventually(t, "the next request is passed on", func() bool { return status() == http.StatusUnauthorized })
+	if took := time.Since(began); took > 20*time.Second {
+		t.Errorf("the slot was free after %s", took)
 	}
 }
