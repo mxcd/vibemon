@@ -963,6 +963,11 @@ accounts that hold the same refresh token, with a link where a file or home belo
 holds accounts. Every imported login waits 60 s before its first refresh. Keep the old volume until the new
 installation has run for a while.
 
+The import, and `--check`, refuse a file that no replica could start with, a `prefs.json` with a value of the wrong type
+for instance: the message names the file and what to do. The import completes only if every file it renamed still holds
+what it read. If one changed, because a program that does not know vibemon's locks wrote into it, run the import again:
+it reads the file as it is then.
+
 #### Updating
 
 A new image tag, rolled out. A new replica is ready only when it can open and read the whole stored state with its own
