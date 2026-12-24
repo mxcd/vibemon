@@ -99,10 +99,11 @@ func (s *Serve) Arriving() (counted func()) {
 }
 
 // HoldBack passes every new request of the public listener on again and returns once those admitted
-// here, and those of connections proven on the peer port, have been sent for the first time (past the
-// last check of the time as the active one) or have ended. The count only falls from here on, apart
-// from requests passed on and connections refused at once, so the first zero is final. It waits no longer for a process whose time
-// as the active one is over: nothing is sent by it any more.
+// here, and those of connections proven on the peer port, have been sent for the first time (past
+// the last check of the time as the active one) or have ended. The count only falls from here on,
+// apart from requests passed on and connections refused at once, so the first zero is final. It
+// waits no longer for a process whose time as the active one is over: nothing is sent by it any
+// more.
 func (s *Serve) HoldBack() {
 	s.server.admitting.Store(false)
 	began := time.Now()

@@ -331,8 +331,8 @@ func (s *server) forHarness(r *http.Request) bool {
 type arrivalKey struct{}
 
 // arrive counts a harness request as arriving until sent is called, which its first send (past the
-// check in server.send) or its end does. Counting comes before the look at whether it is admitted, so that HoldBack, which
-// stops admitting and then reads the count, misses none.
+// check in server.send) or its end does. Counting comes before the look at whether it is admitted,
+// so that HoldBack, which stops admitting and then reads the count, misses none.
 func (s *server) arrive(r *http.Request) (*http.Request, func()) {
 	if !s.forHarness(r) {
 		return r, func() {}
