@@ -257,7 +257,7 @@ type server struct {
 	admitting atomic.Bool
 	// takesPassed: what the peer port brings is answered here, also while Serve.HoldBack waits.
 	takesPassed atomic.Bool
-	// arriving counts the harness requests that are admitted and not yet written down (arrive).
+	// arriving counts the harness requests that are admitted and not yet sent (arrive).
 	arriving atomic.Int64
 	shared   bool
 	// sockets ends, by closeSockets, the sockets passed on.
@@ -307,10 +307,10 @@ func harnessPath(escapedPath string) bool {
 }
 
 func (s *server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
-	r, written := s.arrive(r)
-	defer written()
+	r, sent := s.arrive(r)
+	defer sent()
 	if s.pass != nil && !s.admitting.Load() {
-		written()
+		sent()
 		s.passOn(rw, r)
 		return
 	}
@@ -324,22 +324,22 @@ func (s *server) forHarness(r *http.Request) bool {
 
 type arrivalKey struct{}
 
-// arrive counts a harness request as arriving until written is called, which its first Dispatch or
-// its end does. Counting comes before the look at whether it is admitted, so that HoldBack, which
+// arrive counts a harness request as arriving until sent is called, which its first send (past the
+// check in server.send) or its end does. Counting comes before the look at whether it is admitted, so that HoldBack, which
 // stops admitting and then reads the count, misses none.
 func (s *server) arrive(r *http.Request) (*http.Request, func()) {
 	if !s.forHarness(r) {
 		return r, func() {}
 	}
 	s.arriving.Add(1)
-	written := sync.OnceFunc(func() { s.arriving.Add(-1) })
-	return r.WithContext(context.WithValue(r.Context(), arrivalKey{}, written)), written
+	sent := sync.OnceFunc(func() { s.arriving.Add(-1) })
+	return r.WithContext(context.WithValue(r.Context(), arrivalKey{}, sent)), sent
 }
 
-// writtenDown ends the arriving of the request of ctx.
-func writtenDown(ctx context.Context) {
-	if written, ok := ctx.Value(arrivalKey{}).(func()); ok {
-		written()
+// goneOut ends the arriving of the request of ctx.
+func goneOut(ctx context.Context) {
+	if sent, ok := ctx.Value(arrivalKey{}).(func()); ok {
+		sent()
 	}
 }
 

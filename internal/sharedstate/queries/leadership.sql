@@ -10,7 +10,9 @@ WHERE epoch = sqlc.arg(epoch) AND until > clock_timestamp()
 RETURNING clock_timestamp()::timestamptz AS now;
 
 -- name: HandOver :execrows
-UPDATE leadership SET until = clock_timestamp() WHERE epoch = sqlc.arg(epoch) AND until > clock_timestamp();
+-- released tells a handover from a time that ran out, also after the next one won: it finishes what
+-- it took.
+UPDATE leadership SET until = clock_timestamp(), released = epoch WHERE epoch = sqlc.arg(epoch) AND until > clock_timestamp();
 
 -- name: StillActive :one
 -- In the transaction of the write it protects: a change of the active one waits for it.
@@ -19,7 +21,7 @@ SELECT epoch FROM leadership WHERE epoch = sqlc.arg(epoch) AND until > clock_tim
 -- name: ReadLeadership :one
 -- What a standby looks at. gone_seconds is how long ago the last one's time ran out, negative while
 -- it runs, and huge while there never was one ('-infinity' is not subtracted from).
-SELECT phase, imported_at, epoch, holder, address, secret,
+SELECT phase, imported_at, epoch, holder, address, secret, released,
     extract(epoch FROM clock_timestamp() - greatest(until, 'epoch'::timestamptz))::double precision AS gone_seconds
 FROM leadership;
 

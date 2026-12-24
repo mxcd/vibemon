@@ -14,7 +14,8 @@ CREATE TABLE leadership (
     holder      text        NOT NULL DEFAULT '',
     address     text        NOT NULL DEFAULT '',
     secret      text        NOT NULL DEFAULT '',
-    until       timestamptz NOT NULL DEFAULT '-infinity'
+    until       timestamptz NOT NULL DEFAULT '-infinity',
+    released    bigint      NOT NULL DEFAULT 0 -- the last epoch its holder handed over
 );
 INSERT INTO leadership DEFAULT VALUES;
 

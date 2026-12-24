@@ -144,7 +144,7 @@ func TestPeerPassesARequestUnchanged(t *testing.T) {
 		w.WriteHeader(http.StatusTeapot)
 		_, _ = io.WriteString(w, "answer")
 	})
-	url, _ := standby(t, &row{holder: Holder{1, active.address, "s"}}, time.Second)
+	url, _ := standby(t, &row{holder: Holder{Epoch: 1, Address: active.address, Secret: "s"}}, time.Second)
 	request, _ := http.NewRequest(http.MethodPut, url+"/a%2Fb?x=1;y=%zz", strings.NewReader("body"))
 	request.Host = "public.example"
 	request.Header.Set("Authorization", "Bearer key")
@@ -207,7 +207,7 @@ func TestPeerSendsNothingWithoutTheHandshake(t *testing.T) {
 					}()
 				}
 			}()
-			url, read := standby(t, &row{holder: Holder{1, foreign.Addr().String(), "s"}}, 100*time.Millisecond)
+			url, read := standby(t, &row{holder: Holder{Epoch: 1, Address: foreign.Addr().String(), Secret: "s"}}, 100*time.Millisecond)
 			refused(t, await(t, post(t, url+"/v1/messages", "secret prompt")))
 			mutex.Lock()
 			defer mutex.Unlock()
@@ -233,11 +233,11 @@ func TestPeerHoldsUntilOneIsActive(t *testing.T) {
 	old, next := startReplica(t, "old", echo), startReplica(t, "new", echo)
 	old.active.Store(false)  // handed over
 	next.active.Store(false) // loading
-	leadership := &row{holder: Holder{1, old.address, "old"}}
+	leadership := &row{holder: Holder{Epoch: 1, Address: old.address, Secret: "old"}}
 	url, read := standby(t, leadership, 5*time.Second)
 	done := post(t, url, "held")
 	time.Sleep(50 * time.Millisecond)
-	leadership.set(Holder{2, next.address, "new"})
+	leadership.set(Holder{Epoch: 2, Address: next.address, Secret: "new"})
 	time.Sleep(50 * time.Millisecond)
 	select {
 	case got := <-done:
@@ -260,7 +260,7 @@ func TestPeerGivesUpAfterTheWait(t *testing.T) {
 	for name, leadership := range map[string]*row{
 		"nobody":          {},
 		"no database":     {err: io.ErrUnexpectedEOF},
-		"nothing listens": {holder: Holder{1, "127.0.0.1:1", "s"}},
+		"nothing listens": {holder: Holder{Epoch: 1, Address: "127.0.0.1:1", Secret: "s"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			url, _ := standby(t, leadership, 50*time.Millisecond)
@@ -278,7 +278,7 @@ func TestPeerSendsOnce(t *testing.T) {
 	t.Run("stopped after the handshake, the epoch changes", func(t *testing.T) {
 		stopped := make(chan struct{})
 		active := startReplica(t, "s", func(http.ResponseWriter, *http.Request) { <-stopped })
-		leadership := &row{holder: Holder{1, active.address, "s"}}
+		leadership := &row{holder: Holder{Epoch: 1, Address: active.address, Secret: "s"}}
 		url, _ := standby(t, leadership, 5*time.Second)
 		t.Cleanup(func() { close(stopped) }) // runs first: closing the standby waits for its request
 		done := post(t, url, "x")
@@ -288,12 +288,8 @@ func TestPeerSendsOnce(t *testing.T) {
 			t.Fatalf("given up in the same epoch: %d %s", got.status, got.body)
 		default:
 		}
-		changed := time.Now()
-		leadership.set(Holder{2, active.address, "s"})
+		leadership.set(Holder{Epoch: 2, Address: active.address, Secret: "s"})
 		refused(t, await(t, done))
-		if took := time.Since(changed); took < 300*time.Millisecond {
-			t.Errorf("given up %s after the change, before the drain's time", took)
-		}
 		if got := active.arrived.Load(); got != 1 {
 			t.Errorf("arrived %d times", got)
 		}
@@ -306,7 +302,7 @@ func TestPeerSendsOnce(t *testing.T) {
 				_ = conn.Close()
 			}
 		})
-		url, _ := standby(t, &row{holder: Holder{1, active.address, "s"}}, time.Second)
+		url, _ := standby(t, &row{holder: Holder{Epoch: 1, Address: active.address, Secret: "s"}}, time.Second)
 		refused(t, await(t, post(t, url, "x")))
 		time.Sleep(50 * time.Millisecond)
 		if got := active.arrived.Load(); got != 1 {
@@ -324,7 +320,7 @@ func TestPeerStreamOutlivesItsEpoch(t *testing.T) {
 		<-more
 		_, _ = io.WriteString(w, "second\n")
 	})
-	leadership := &row{holder: Holder{1, active.address, "s"}}
+	leadership := &row{holder: Holder{Epoch: 1, Address: active.address, Secret: "s"}}
 	url, _ := standby(t, leadership, time.Second)
 	response, err := http.Get(url)
 	if err != nil {
@@ -335,7 +331,7 @@ func TestPeerStreamOutlivesItsEpoch(t *testing.T) {
 	if line, err := lines.ReadString('\n'); line != "first\n" {
 		t.Fatalf("%q %v", line, err)
 	}
-	leadership.set(Holder{2, "", ""})
+	leadership.set(Holder{Epoch: 2})
 	time.Sleep(50 * time.Millisecond)
 	close(more)
 	if line, err := lines.ReadString('\n'); line != "second\n" {
@@ -354,7 +350,7 @@ func TestPeerPassesAnUpgrade(t *testing.T) {
 		line, _ := buffered.ReadString('\n')
 		_, _ = io.WriteString(conn, line)
 	})
-	url, _ := standby(t, &row{holder: Holder{1, active.address, "s"}}, time.Second)
+	url, _ := standby(t, &row{holder: Holder{Epoch: 1, Address: active.address, Secret: "s"}}, time.Second)
 	conn, err := net.Dial("tcp", strings.TrimPrefix(url, "http://"))
 	if err != nil {
 		t.Fatal(err)
@@ -382,7 +378,7 @@ func TestPeerListenerWaitsForNobody(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = silent.Close() }()
-	url, _ := standby(t, &row{holder: Holder{1, active.address, "s"}}, time.Second)
+	url, _ := standby(t, &row{holder: Holder{Epoch: 1, Address: active.address, Secret: "s"}}, time.Second)
 	if got := await(t, post(t, url, "x")); got.status != http.StatusOK {
 		t.Fatalf("%d %s", got.status, got.body)
 	}
@@ -393,7 +389,7 @@ func TestPeerListenerWaitsForNobody(t *testing.T) {
 func TestPeerLetsAStalledBodyGo(t *testing.T) {
 	for name, c := range map[string]struct {
 		wait   time.Duration // the deadline of the body
-		change bool          // another epoch begins, and its drain's time passes
+		change bool          // another epoch begins, the old one's time having run out
 	}{"the deadline": {wait: 100 * time.Millisecond}, "a new epoch": {wait: time.Minute, change: true}} {
 		t.Run(name, func(t *testing.T) {
 			arrived := make(chan struct{}, 1)
@@ -401,9 +397,9 @@ func TestPeerLetsAStalledBodyGo(t *testing.T) {
 				arrived <- struct{}{}
 				_, _ = io.ReadAll(r.Body)
 			})
-			leadership := &row{holder: Holder{1, active.address, "s"}}
+			leadership := &row{holder: Holder{Epoch: 1, Address: active.address, Secret: "s"}}
 			forwarder, err := NewForwarder(&Options{Active: leadership.read, Retry: 5 * time.Millisecond, Watch: 10 * time.Millisecond,
-				Drain: 100 * time.Millisecond,
+				Drain: time.Minute, // of no use without a release
 				Passing: func(w http.ResponseWriter, _ *http.Request) {
 					_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(c.wait))
 				}})
@@ -426,7 +422,7 @@ func TestPeerLetsAStalledBodyGo(t *testing.T) {
 			}
 			<-arrived
 			if c.change {
-				leadership.set(Holder{2, active.address, "s"})
+				leadership.set(Holder{Epoch: 2, Address: active.address, Secret: "s"})
 			}
 			select {
 			case <-ended:
@@ -453,13 +449,13 @@ func TestPeerAwaitsTheAnswerOfAReplicaThatHandedOver(t *testing.T) {
 		<-answer
 		_, _ = io.WriteString(w, "finished")
 	})
-	leadership := &row{holder: Holder{1, active.address, "s"}}
+	leadership := &row{holder: Holder{Epoch: 1, Address: active.address, Secret: "s"}}
 	url, _ := draining(t, leadership, 5*time.Second, time.Minute)
 	done := post(t, url, "x")
 	for active.arrived.Load() == 0 {
 		time.Sleep(time.Millisecond)
 	}
-	leadership.set(Holder{2, "", ""})
+	leadership.set(Holder{Epoch: 2, Released: 1})
 	time.Sleep(100 * time.Millisecond) // the watch reads the new epoch several times
 	close(answer)
 	if got := await(t, done); got.status != http.StatusOK || got.body != "finished" {
@@ -477,14 +473,33 @@ func TestPeerRefusesAtOnceWhenTheOldOneIsGone(t *testing.T) {
 			_ = conn.Close()
 		}
 	})
-	leadership := &row{holder: Holder{1, active.address, "s"}}
+	leadership := &row{holder: Holder{Epoch: 1, Address: active.address, Secret: "s"}}
 	url, _ := draining(t, leadership, 5*time.Second, time.Minute)
 	done := post(t, url, "x")
 	for active.arrived.Load() == 0 {
 		time.Sleep(time.Millisecond)
 	}
-	leadership.set(Holder{2, "", ""})
+	leadership.set(Holder{Epoch: 2, Released: 1})
 	time.Sleep(50 * time.Millisecond)
 	close(kill)
 	refused(t, await(t, done))
+}
+
+// One that handed over and says nothing is given up once its drain's time is over.
+func TestPeerGivesUpASilentReplicaAfterItsDrain(t *testing.T) {
+	stopped := make(chan struct{})
+	active := startReplica(t, "s", func(http.ResponseWriter, *http.Request) { <-stopped })
+	leadership := &row{holder: Holder{Epoch: 1, Address: active.address, Secret: "s"}}
+	url, _ := draining(t, leadership, 5*time.Second, 300*time.Millisecond)
+	t.Cleanup(func() { close(stopped) }) // runs first: closing the standby waits for its request
+	done := post(t, url, "x")
+	for active.arrived.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	changed := time.Now()
+	leadership.set(Holder{Epoch: 2, Released: 1})
+	refused(t, await(t, done))
+	if took := time.Since(changed); took < 300*time.Millisecond {
+		t.Errorf("given up %s after the change, before the drain's time", took)
+	}
 }

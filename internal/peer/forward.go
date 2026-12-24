@@ -34,6 +34,8 @@ type Holder struct {
 	Epoch   int64
 	Address string // host and port of its peer port
 	Secret  string
+	// Released is the last epoch that was handed over by its holder.
+	Released int64
 }
 
 // Options are a Forwarder's; Active is required.
@@ -52,16 +54,17 @@ type Options struct {
 	Wait  time.Duration // how long a request is held for a peer in all; 0: 20 s
 	Retry time.Duration // pause between two tries; 0: 200 ms
 	Watch time.Duration // how often the epoch is read while an answer is awaited; 0: 1 s
-	// Drain is how long the replica of the epoch before may take to finish what it took: an answer's
-	// headers are awaited that long after the change; 0: not at all.
+	// Drain is how long a replica that handed over may take to finish what it took: an answer's headers
+	// are awaited that long after the change; 0: not at all.
 	Drain time.Duration
 }
 
 // Forwarder passes requests on to the active replica. It holds a request, its body unread, until a
-// peer has proved itself, then sends it once. After a change of the epoch it waits Drain for the
-// answer's headers, since a replica that handed over finishes what it took, and then gives up, also in
-// the middle of a body; one that was killed or whose node is lost ends the connection before. After
-// the headers there is no limit, as for any stream. WebSockets pass.
+// peer has proved itself, then sends it once. When the epoch changes before the answer's headers have
+// come it gives up, also in the middle of a body; but a replica that handed over finishes what it
+// took, so after a release the headers are awaited for Drain (one that is killed then, or whose node is
+// lost, ends the connection before). After the headers there is no limit, as for any stream.
+// WebSockets pass.
 type Forwarder struct{ options Options }
 
 // NewForwarder builds a Forwarder.
@@ -155,7 +158,9 @@ func (f *Forwarder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	proxy.ServeHTTP(w, r.WithContext(ctx))
 }
 
-// watch gives a request up when the answer's headers are not there Drain after another epoch began.
+// watch gives a request up when another epoch begins before the answer's headers are there, after a
+// release of its epoch Drain later. Decided once: a release that two quick handovers hid is missed,
+// and the request given up at once.
 func (f *Forwarder) watch(ctx context.Context, epoch int64, heard <-chan struct{}, giveUp func()) {
 	ticker := time.NewTicker(f.options.Watch)
 	defer ticker.Stop()
@@ -174,12 +179,16 @@ func (f *Forwarder) watch(ctx context.Context, epoch int64, heard <-chan struct{
 		if err != nil || holder.Epoch == epoch {
 			continue
 		}
-		select {
-		case <-ctx.Done():
-		case <-heard:
-		case <-time.After(f.options.Drain):
-			giveUp()
+		if holder.Released == epoch {
+			select {
+			case <-ctx.Done():
+				return
+			case <-heard:
+				return
+			case <-time.After(f.options.Drain):
+			}
 		}
+		giveUp()
 		return
 	}
 }

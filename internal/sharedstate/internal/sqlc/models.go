@@ -69,6 +69,7 @@ type Leadership struct {
 	Address    string
 	Secret     string
 	Until      pgtype.Timestamptz
+	Released   int64
 }
 
 type LeaseBatch struct {
