@@ -23,10 +23,9 @@ type Transaction struct {
 	executor Executor
 	writes   bool // on PostgreSQL a transaction that is not read only: fenced at its commit
 
-	mutex       sync.Mutex
-	touched     map[string]struct{}
-	afterCommit []func()
-	onRollback  []func()
+	mutex      sync.Mutex
+	touched    map[string]struct{}
+	onRollback []func()
 }
 
 // Begin begins the engine's transaction (livewire.Transactor): a read is READ ONLY and, on
@@ -102,13 +101,9 @@ func (t *Transaction) Commit(ctx context.Context) error {
 	}
 	t.mutex.Lock()
 	tables := slices.Sorted(maps.Keys(t.touched))
-	after := t.afterCommit
 	t.onRollback = nil
 	t.mutex.Unlock()
 	t.database.feed.Publish(tables...)
-	for _, run := range after {
-		run()
-	}
 	return nil
 }
 

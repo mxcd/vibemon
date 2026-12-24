@@ -360,25 +360,29 @@ func (s *PoolService) AddAccount(ctx context.Context, input AddAccountInput) (*m
 	return &account, nil
 }
 
-// RemoveAccount forgets an account the acting user manages, with its owner and its shares; the vault
-// forgets it once that committed, since no rollback brings a credential back.
+// RemoveAccount forgets an account the acting user manages, with its owner, its shares and its place
+// in the named pools, and its credential.
+//
+// The vault forgets it inside the transaction and last: a store that refuses, because this process is
+// not the active one any more or because it did not answer, fails the call and rolls the rows back, so
+// a removal that is answered as done left no credential behind. The rows go first: who adds the same
+// account meanwhile waits for them and keeps the new ownership. When the commit fails afterwards the
+// credential is gone all the same, which is what was asked for; rows without an account are left, and
+// the next add (claimFresh) and removal (forgetFromPools) drop them.
 func (s *PoolService) RemoveAccount(ctx context.Context, key string) error {
 	if err := s.mustManage(ctx, key); err != nil {
 		return err
 	}
-	if err := s.accounts.Forget(ctx, key); err != nil {
-		return err
-	}
-	if err := s.forgetFromPools(ctx, key); err != nil {
-		return err
-	}
-	auditnote.Note(ctx, "removed the account %s", s.emailOf(key))
-	s.unitOfWork.AfterCommit(ctx, func() {
-		if err := s.pool.Remove(key); err != nil {
-			log.Printf("vibemon serve: forget %s in the vault: %v", key, err)
+	return s.unitOfWork.InTransaction(ctx, func(ctx context.Context) error {
+		if err := s.accounts.Forget(ctx, key); err != nil {
+			return err
 		}
+		if err := s.forgetFromPools(ctx, key); err != nil {
+			return err
+		}
+		auditnote.Note(ctx, "removed the account %s", s.emailOf(key))
+		return s.pool.Remove(key)
 	})
-	return nil
 }
 
 // SetReserve keeps a share of an account out of the pool; admins only, since it ranks every user's

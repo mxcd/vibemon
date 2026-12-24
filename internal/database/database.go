@@ -349,19 +349,6 @@ func (d *Database) InTransaction(ctx context.Context, operation func(ctx context
 	return transaction.Commit(ctx)
 }
 
-// AfterCommit runs work once the transaction in ctx committed, never when it rolls back; without a
-// transaction at once. For what no rollback could undo: forgetting a credential in the vault (review
-// round 1, finding 26).
-func (d *Database) AfterCommit(ctx context.Context, work func()) {
-	if transaction := transactionFrom(ctx); transaction != nil {
-		transaction.mutex.Lock()
-		transaction.afterCommit = append(transaction.afterCommit, work)
-		transaction.mutex.Unlock()
-		return
-	}
-	work()
-}
-
 // OnRollback runs work when the transaction in ctx does not commit, before it ends, the work
 // registered last first; without a transaction never, since nothing is undone then. For what the transaction's rollback cannot undo
 // itself: a credential filed in the vault under a claim the rollback takes back (review round 4,

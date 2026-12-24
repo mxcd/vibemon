@@ -170,8 +170,10 @@ func TestAccessChangesReachTheProxyAtOnce(t *testing.T) {
 	}
 }
 
-// Finding 26: an account removed inside a transaction that rolls back stays in the vault.
-func TestRemovedAccountStaysWhenTheTransactionRollsBack(t *testing.T) {
+// Finding 26, turned around: the vault forgets an account inside the removal's transaction, so that no
+// removal is answered as done with the credential left behind. A transaction that rolls back after it
+// (a later call of the batch, or the commit) does not bring the credential back.
+func TestARemovedAccountStaysRemovedWhenTheTransactionRollsBack(t *testing.T) {
 	app := startTestApplication(t, "")
 	ada := app.signIn(t, "ada")
 	adaID := ada.me()
@@ -185,8 +187,8 @@ func TestRemovedAccountStaysWhenTheTransactionRollsBack(t *testing.T) {
 	if !errors.Is(err, failed) {
 		t.Fatal(err)
 	}
-	if !slices.ContainsFunc(app.pool.Accounts(), func(a model.PoolAccount) bool { return a.Key == "11111111-1111-4111-8111-111111111111" }) {
-		t.Fatal("the vault forgot an account whose removal rolled back")
+	if slices.ContainsFunc(app.pool.Accounts(), func(a model.PoolAccount) bool { return a.Key == "11111111-1111-4111-8111-111111111111" }) {
+		t.Fatal("the vault still holds the account")
 	}
 }
 

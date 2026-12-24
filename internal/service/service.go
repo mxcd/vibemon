@@ -17,7 +17,6 @@ import (
 // livewire engine's); *database.Database is the one main passes.
 type UnitOfWork interface {
 	InTransaction(ctx context.Context, operation func(ctx context.Context) error) error
-	AfterCommit(ctx context.Context, work func())
 	OnRollback(ctx context.Context, work func())
 	Exclusive(ctx context.Context, operation func(ctx context.Context) error) error
 }

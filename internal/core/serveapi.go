@@ -540,7 +540,8 @@ func (s *Serve) AddCodexLogin(raw []byte, email string, check Admit) (*model.Fil
 	return &model.Filing{Key: key, Undo: s.undo(admitted, key, func(v Vault) bool { return v[key] != nil }, nil, filed)}, nil
 }
 
-// Remove forgets the account, as remove does; a Codex home stays on disk.
+// Remove forgets the account, as remove does; a Codex home stays on disk. An account the vault does not
+// hold is gone already, and no error.
 func (s *Serve) Remove(key string) error {
 	unlock, err := vaultLock(true)
 	if err != nil {
@@ -553,7 +554,7 @@ func (s *Serve) Remove(key string) error {
 	}
 	a := v[key]
 	if a == nil {
-		return ErrNoAccount
+		return nil
 	}
 	// On the server nobody else uses a pooled ChatGPT login: its auth.json goes with the account, so
 	// no later filing can find it in the home and revive it (review round 2, A). The CLI keeps the
