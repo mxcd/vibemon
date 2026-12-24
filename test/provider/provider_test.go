@@ -57,6 +57,50 @@ func TestOverItsRoutes(t *testing.T) {
 	}
 }
 
+// A request is accepted once: a second call with its id is a fault. A refused call does not count, nor
+// does a request without an id.
+func TestARequestSentTwiceIsAFault(t *testing.T) {
+	stand := provider.New()
+	server := httptest.NewServer(stand)
+	defer server.Close()
+	var login struct {
+		OAuth struct{ AccessToken string } `json:"claudeAiOauth"`
+	}
+	if err := json.Unmarshal([]byte(stand.SignIn("a")), &login); err != nil {
+		t.Fatal(err)
+	}
+	send := func(id, bearer string, status int) {
+		t.Helper()
+		request, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/messages", strings.NewReader("{}"))
+		request.Header.Set("Authorization", "Bearer "+bearer)
+		if id != "" {
+			request.Header.Set("X-Test-Id", id)
+		}
+		response, err := server.Client().Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = response.Body.Close() }()
+		if response.StatusCode != status {
+			t.Fatalf("request %q: %d, want %d", id, response.StatusCode, status)
+		}
+	}
+	send("", login.OAuth.AccessToken, http.StatusOK)
+	send("", login.OAuth.AccessToken, http.StatusOK)
+	send("one", "another token", http.StatusUnauthorized)
+	send("one", login.OAuth.AccessToken, http.StatusOK)
+	if faults := stand.Faults(); len(faults) != 0 {
+		t.Fatalf("faults before a second accepted call: %v", faults)
+	}
+	send("one", login.OAuth.AccessToken, http.StatusOK)
+	if accepted := stand.AcceptedRequests(); accepted < 1 {
+		t.Fatalf("%d requests accepted", accepted)
+	}
+	if faults := stand.Faults(); len(faults) != 1 || stand.AcceptedCalls("one") != 2 {
+		t.Errorf("a request sent twice: %d accepted calls, faults %v", stand.AcceptedCalls("one"), faults)
+	}
+}
+
 // The delay before the headers: the stand-in's own, and a request's, which wins.
 func TestThinksBeforeTheHeaders(t *testing.T) {
 	stand := provider.New()
