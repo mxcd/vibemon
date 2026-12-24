@@ -192,7 +192,7 @@ func (s *Serve) Drain(cut context.Context, linger time.Duration) {
 	}
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
-	for s.server.inflight.Load() > 0 {
+	for s.InFlight() > 0 {
 		select {
 		case <-ctx.Done():
 			return
@@ -201,8 +201,8 @@ func (s *Serve) Drain(cut context.Context, linger time.Duration) {
 	}
 }
 
-// InFlight is how many requests of the public listener are still being handled.
-func (s *Serve) InFlight() int64 { return s.server.inflight.Load() }
+// InFlight is how many requests are still being handled: those answered here and those passed on.
+func (s *Serve) InFlight() int64 { return s.server.inflight.Load() + s.server.passing.Load() }
 
 // Exit closes the ops listener.
 func (s *Serve) Exit() { _ = s.serving.ops.Close() }

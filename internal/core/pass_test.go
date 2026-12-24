@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,8 +37,8 @@ func TestPassedBodyHasADeadline(t *testing.T) {
 	t.Cleanup(front.Close)
 	t.Cleanup(func() { _ = active.Close() }) // first: the front server's Close waits for its handler
 	conn := slowBody(t, strings.TrimPrefix(front.URL, "http://"), "made-up", "stalled")
-	waitFor(t, func() bool { return s.inflight.Load() == 1 })
-	waitFor(t, func() bool { return s.inflight.Load() == 0 })
+	waitFor(t, func() bool { return s.passing.Load() == 1 })
+	waitFor(t, func() bool { return s.passing.Load() == 0 })
 	_ = conn.Close()
 }
 
@@ -53,7 +54,7 @@ func TestAStandbysRefusalDoesNotWaitForTheBody(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s, _ := testServe(t)
 			s.cfg.MaxInflight, s.bodyWait, s.pass = 1, 200*time.Millisecond, forwarder
-			s.inflight.Store(inflight) // the slots taken already
+			s.passing.Store(inflight) // the slots taken already
 			front := httptest.NewServer(http.HandlerFunc(s.passOn))
 			t.Cleanup(front.Close)
 			conn := slowBody(t, strings.TrimPrefix(front.URL, "http://"), "made-up", "stalled")
@@ -70,5 +71,57 @@ func TestAStandbysRefusalDoesNotWaitForTheBody(t *testing.T) {
 				t.Errorf("answered %d", response.StatusCode)
 			}
 		})
+	}
+}
+
+// A standby that holds a request and becomes the active one itself passes it to its own peer port: one
+// request, which takes one slot of maxInflight.
+func TestAHeldRequestIsOneWhenItsOwnStandbyWins(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _ := proxyServe(t, claudeLogins("a@x.io"), ordered(nil, "a@x.io"), nil)
+	addRun(s, 1, kindClaude)
+	s.cfg.MaxInflight = 1
+	serve := &Serve{server: s}
+	local := &http.Server{Handler: serve.Local(http.HandlerFunc(peer.Refuse))}
+	go func() { _ = local.Serve(peer.Listen(listener, func() (string, bool) { return "s", true })) }()
+	t.Cleanup(func() { _ = local.Close() })
+	var won atomic.Bool
+	forwarder, err := peer.NewForwarder(&peer.Options{Retry: 5 * time.Millisecond, Active: func(context.Context) (peer.Holder, error) {
+		if !won.Load() {
+			return peer.Holder{}, nil
+		}
+		return peer.Holder{Epoch: 2, Address: listener.Addr().String(), Secret: "s"}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.pass = forwarder
+	front := httptest.NewServer(s)
+	t.Cleanup(front.Close)
+	status := make(chan int, 1)
+	go func() {
+		request, _ := http.NewRequest(http.MethodPost, front.URL+"/v1/messages", strings.NewReader(`{}`))
+		request.Header.Set("X-Api-Key", tokenFor(kindClaude, 1))
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			status <- 0
+			return
+		}
+		_ = response.Body.Close()
+		status <- response.StatusCode
+	}()
+	waitFor(t, func() bool { return serve.InFlight() == 1 })
+	serve.Admit()
+	won.Store(true)
+	select {
+	case got := <-status:
+		if got != http.StatusOK {
+			t.Errorf("answered %d", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("no answer")
 	}
 }

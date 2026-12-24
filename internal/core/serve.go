@@ -194,6 +194,10 @@ type server struct {
 	// backend answers an admitted request: the proxy of serveproxy.go.
 	backend  http.Handler
 	inflight atomic.Int64
+	// passing counts the requests that are passed on, bounded by maxInflight on their own: one whose
+	// own standby wins is answered here too, and is one request. A passed body is not held in memory,
+	// which is what maxInflight protects.
+	passing atomic.Int64
 	// The seams tests replace: where an account's requests go, and what sends them.
 	upstream func(kind string, a *Account) *url.URL
 	next     http.RoundTripper
@@ -344,13 +348,13 @@ func goneOut(ctx context.Context) {
 	}
 }
 
-// passOn hands a request to the active replica; it counts against maxInflight while it is here.
+// passOn hands a request to the active replica; no more than maxInflight are passed on at a time.
 func (s *server) passOn(w http.ResponseWriter, r *http.Request) {
 	// First: a refusal below waits for the unread body too. Every path: the slot is taken before anybody
 	// is asked who they are, the app's requests too.
 	s.bodyDeadline(w, r)
-	defer s.inflight.Add(-1)
-	if s.inflight.Add(1) > int64(s.cfg.MaxInflight) {
+	defer s.passing.Add(-1)
+	if s.passing.Add(1) > int64(s.cfg.MaxInflight) {
 		s.refuse(w, r, harnessOf(r.URL.EscapedPath()), "busy", nil)
 		return
 	}
