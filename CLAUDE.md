@@ -236,7 +236,7 @@ token's opaque label and never calls one. Its rules on top of the six above:
   a `vmt_` token) are removed and the account's credential set per attempt; with no account nothing is
   sent. Nothing of a request refused before its token or key checked out is logged.
 - **One server per state directory** (`serve.lock`), one replica, `Recreate`: each login has
-  exactly one refresher. The server never calls `switchTo`, `takeOver`, `moveOffLimit`,
+  exactly one refresher. Shared mode (below) keeps that with several replicas. The server never calls `switchTo`, `takeOver`, `moveOffLimit`,
   `activeCreds` or `ccOAuth`, and never reads or writes Claude Code's credentials.
 - **Lock order:** `monitor.mu` (the poll), then `vault.lock` (`vaultLock`, which fails closed:
   without the lock nothing is refreshed), then `fleet.json.lock` (also taken alone, as by a bench on the request path), and a Codex home's
@@ -265,6 +265,31 @@ token's opaque label and never calls one. Its rules on top of the six above:
   start, a torn `runs.json` is set aside). `serve` without an IdP refuses to start: keys and lease
   tokens are the only credentials, and the IdP is how the first admin gets in (local users are made
   by an admin).
+
+### Shared mode (`VIBEMON_SEAL_KEYS`, README "Several replicas")
+
+Several replicas on one PostgreSQL, one of them active. Four rules carry it; keep them.
+
+1. One row (`leadership`) says who is active. Every write of state, and every request before it is sent to a
+   provider, is checked against it in the database.
+2. A refresh is written down before it is sent, and nobody but its holder may end it.
+3. A request is written down before it is sent, so nothing about it depends on the process that sent it staying alive.
+4. A process is active once at most, then it exits.
+
+Each kind of change has one place. Code that goes another way breaks a rule above.
+
+- **A write to the database by the API** is fenced at its commit: in shared mode every writing transaction of
+  `internal/database` ends with a statement that reads the leadership row for the own epoch `FOR SHARE`, and without the
+  row rolls back. At the end, not the start: a share lock held as long as a provider's answer would stop the renewal.
+- **A call to a provider** goes through one of the two functions every call passes (the one for `httpClient`, the one
+  for the proxy's transport), which ask `store.Active()` right before it goes out. No other way out.
+- **A write of the engine's state** goes through `sharedstate.write`, with `StillActive`.
+- **A read before a write** returns its error. Only "it is not there" is an empty document or no login.
+- **No election without the state:** this process opened and parsed all of it less than a minute ago, and looks again
+  after winning, before it admits.
+
+Two versions run next to each other at every rollout: a migration, and a field of a stored document, has to work with
+the version before it.
 
 ## The server's layers (`vibemon serve`)
 
@@ -341,6 +366,7 @@ just dashboard-e2e # drive the server's dashboard in a headless browser (fake po
 just generate-check # fails when sqlc's output is not what the queries make
 just image      # the server's image from docker/vibemon.Dockerfile (Apple container on a Mac, else docker)
 just rules-test # deploy/prometheus's alert rules against their promtool tests, in a container
+test/kind/run.sh # deploy/kubernetes-ha on a kind cluster of its own: import, delete, drain, power off, rollouts (Linux, Docker, about 8 min)
 ```
 
 `install`, `autostart`, `no-autostart` and `reset-vault` have a `[linux]` twin; `icon` and

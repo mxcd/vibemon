@@ -19,11 +19,13 @@ COPY cmd/ cmd/
 COPY internal/ internal/
 COPY --from=web /src/internal/web/dist internal/web/dist
 ARG VERSION=dev
+# Build tags: empty for a release; test/kind builds with replicatest.
+ARG GOTAGS=
 ARG TARGETOS
 ARG TARGETARCH
 RUN --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath -ldflags "-s -w -X github.com/mxcd/vibemon/internal/core.version=${VERSION}" -o /out/vibemon ./cmd/vibemon \
+    go build -trimpath -tags "${GOTAGS}" -ldflags "-s -w -X github.com/mxcd/vibemon/internal/core.version=${VERSION}" -o /out/vibemon ./cmd/vibemon \
  && mkdir -p -m 0700 /out/data/home /out/data/state /out/data/codex
 
 # The data directories are made in the build stage: the final one has no shell to make them.
