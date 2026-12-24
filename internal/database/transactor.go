@@ -88,9 +88,9 @@ func (t *Transaction) fence(ctx context.Context) error {
 	return nil
 }
 
-// Commit runs the work registered for before it, commits, and then publishes the touched tables. Work or
-// a commit that fails runs the rollback work,
-// one that succeeds drops it, so a Rollback after it (a deferred one) undoes nothing that committed.
+// Commit runs the work registered for before it, commits, and then publishes the touched tables.
+// Work or a commit that fails runs the rollback work, one that succeeds drops it, so a Rollback
+// after it (a deferred one) undoes nothing that committed.
 func (t *Transaction) Commit(ctx context.Context) error {
 	if err := t.prepare(); err != nil {
 		return errors.Join(err, t.Rollback(context.WithoutCancel(ctx)))

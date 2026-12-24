@@ -16,11 +16,12 @@ import (
 	"time"
 )
 
-// A planned stop loses no request: two replicas answer a steady stream, one is told to stop, another
-// takes its place, and so on, in turn the active one and the standby. Lost is every request that got no
-// whole 200: a refusal, a connection that broke after it was made, an answer cut off, no answer in
-// time, and every answered one has reached the provider exactly once. A dial that a stopped replica refuses once its linger is over is none, and counted apart. VIBEMON_REPLICAS_STOPS sets how
-// many stops each of the clusters makes.
+// A planned stop loses no request: two replicas answer a steady stream, one is told to stop,
+// another takes its place, and so on, in turn the active one and the standby. Lost is every request
+// that got no whole 200: a refusal, a connection that broke after it was made, an answer cut off,
+// no answer in time, and every answered one has reached the provider exactly once. A dial that a
+// stopped replica refuses once its linger is over is none, and counted apart.
+// VIBEMON_REPLICAS_STOPS sets how many stops each of the clusters makes.
 func TestPlannedStopsLoseNoRequest(t *testing.T) {
 	stops, err := strconv.Atoi(os.Getenv("VIBEMON_REPLICAS_STOPS"))
 	if err != nil || stops < 1 {
