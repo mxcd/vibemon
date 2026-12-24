@@ -620,7 +620,7 @@ reports) is refused with what replaced them.
 | `userInflight` | 16 | requests of one user's keys in flight together (not its lease tokens'); above it 429 |
 | `keyRuns` | 32 | live sessions one API key keeps (a session is live for 30 minutes after its last request); a new one above it gets 429 "too many sessions of this API key" |
 | `maxInflight` | 64 | requests in flight on the listener; above it 503. The memory limit follows from it ([below](#memory)) |
-| `drainSeconds` | 100 | how long SIGTERM waits for streams before it closes them |
+| `drainSeconds` | 100 | how long SIGTERM waits for streams before it closes them. With several replicas: when it is lowered, the usage of requests that outlast the new value can be counted as unmetered during that rollout |
 | `bodySeconds` | 60 | how long a request's body may take to arrive after its headers; then 408 |
 | `pricesFile` | empty | replaces the embedded `prices.json` |
 | `spreadWindows` | true | spread the weekly windows of the ChatGPT logins across the week ([below](#spreading-the-weekly-windows-of-chatgpt-logins)) |

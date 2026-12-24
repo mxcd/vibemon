@@ -84,6 +84,9 @@ const (
 	goneWithin    = 60 * time.Second
 	inspectWithin = time.Minute
 	handOverWait  = 5 * time.Second
+	// oldestEnds is how long a replica that goes lives at most, as the manifest ends its pod
+	// (terminationGracePeriodSeconds). Its drainSeconds may be longer than this one's after a rollout.
+	oldestEnds = 3 * time.Minute
 )
 
 // Replica is one of the replicas.
@@ -129,7 +132,8 @@ func New(options *Options) (*Replica, error) {
 // once nothing is left that would be lost with the process. cut (a second signal) ends the drain.
 func (r *Replica) Run(ctx, cut context.Context) error {
 	engine := r.options.Engine
-	forwarder, err := peer.NewForwarder(&peer.Options{Active: r.holder, Held: r.note, Passing: engine.BodyDeadline, Drain: engine.DrainWithin()})
+	forwarder, err := peer.NewForwarder(&peer.Options{Active: r.holder, Held: r.note, Passing: engine.BodyDeadline,
+		Drain: max(engine.DrainWithin(), oldestEnds)})
 	if err != nil {
 		return err
 	}

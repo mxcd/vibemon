@@ -33,7 +33,8 @@ type engine struct {
 	pass      http.Handler
 	admitting atomic.Bool
 	inflight  atomic.Int64
-	bodies    atomic.Int64 // requests whose body got a deadline as they were passed
+	bodies    atomic.Int64  // requests whose body got a deadline as they were passed
+	drain     time.Duration // DrainWithin; 0: 30 s
 	// slow, when set, is waited for before an answer.
 	slow  chan struct{}
 	taken atomic.Int64
@@ -66,8 +67,13 @@ func (e *engine) here(w http.ResponseWriter, _ *http.Request) {
 	_, _ = io.WriteString(w, e.name)
 }
 
-func (e *engine) DrainWithin() time.Duration { return 30 * time.Second }
-func (e *engine) HoldBack()                  { e.step("hold") }
+func (e *engine) DrainWithin() time.Duration {
+	if e.drain == 0 {
+		return 30 * time.Second
+	}
+	return e.drain
+}
+func (e *engine) HoldBack() { e.step("hold") }
 
 func (e *engine) Listen(pass http.Handler) <-chan error {
 	e.pass = pass
@@ -573,6 +579,33 @@ func TestAPassedRequestSurvivesAPlannedHandover(t *testing.T) {
 	a.stop()
 	w.wait("b is active", func() bool { return strings.Contains(metrics(t, b), "vibemon_active 1\n") })
 	<-time.After(1500 * time.Millisecond) // the forwarder reads the epoch every second
+	close(release)
+	select {
+	case got := <-answered:
+		if got != "a" {
+			t.Errorf("answered by %q", got)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("no answer")
+	}
+}
+
+// A rollout can lower drainSeconds while the replica that goes still has the old value: a standby waits
+// for the answer of a request it passed on for longer than its own.
+func TestAStandbyWithAShorterDrainAwaitsTheOldOnesAnswer(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	release := make(chan struct{})
+	a := w.start("a", func(o *replica.Options, e *engine) { e.slow, o.Linger = release, 10*time.Second })
+	w.wait("a is ready", func() bool { return ready(a) })
+	b := w.start("b", func(_ *replica.Options, e *engine) { e.drain = time.Second })
+	w.wait("b is ready", func() bool { return ready(b) })
+	answered := make(chan string, 1)
+	go func() { answered <- b.answer() }()
+	w.wait("a has the request", func() bool { return a.engine.taken.Load() == 1 })
+	a.stop()
+	w.wait("b is active", func() bool { return strings.Contains(metrics(t, b), "vibemon_active 1\n") })
+	<-time.After(3 * time.Second)
 	close(release)
 	select {
 	case got := <-answered:
