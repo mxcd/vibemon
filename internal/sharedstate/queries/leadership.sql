@@ -1,3 +1,7 @@
+-- name: ReadClock :one
+-- Asked before a try to become active: the first clock of the next active one.
+SELECT clock_timestamp()::timestamptz AS now;
+
 -- name: BecomeActive :one
 UPDATE leadership SET epoch = epoch + 1, phase = 'in use', holder = sqlc.arg(holder), address = sqlc.arg(address),
     secret = sqlc.arg(secret), until = clock_timestamp() + interval '10 seconds'

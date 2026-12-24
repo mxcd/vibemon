@@ -296,6 +296,9 @@ func (s *Serve) AckLeaseBatch(id string) {
 	s.server.dirty = true
 }
 
+// Active says whether this process is still the one that serves (state.Store.Active).
+func (s *Serve) Active() bool { return store.Active() }
+
 // HeldLeaseUsage is what the process holds of the lease tokens with the ids: the pending usage and
 // the requests in flight (a token it holds nothing of is absent), and every batch not yet
 // acknowledged, whole: the caller asks the database which of them it holds already.
@@ -328,8 +331,9 @@ func (s *Serve) Refresh() { go s.server.mon.poll(true) }
 
 // The account operations of the dashboard run the CLI's functions with an admission: check runs
 // under vault.lock before anything is written (Admit). A refusal of the check comes back as it is,
-// a store that did not answer as model.ErrBusy, any other failure as model.Invalid with core's own
-// words: the credential was not one vibemon takes (core's messages never quote a credential).
+// a store that did not answer and a handover as model.ErrBusy, any other failure as model.Invalid with
+// core's own words: the credential was not one vibemon takes (core's messages never quote a
+// credential).
 
 // admission wraps a dashboard's check: it tells the check's own refusal from core's, and keeps what
 // the vault held under every key the write reaches, read under vault.lock (which the operation holds
@@ -360,11 +364,15 @@ func (a *admission) admit(key string, exists bool) error {
 	return nil
 }
 
-// refusal is the check's own refusal and a store that did not answer as they are, any other failure as
-// model.Invalid with core's words.
+// refusal is the check's own refusal and a store that did not answer as they are, a process that stood
+// down as model.ErrBusy (it calls no provider any more, which says nothing about the login), and any
+// other failure as model.Invalid with core's words.
 func (a *admission) refusal(err error) error {
 	if errors.Is(err, model.ErrBusy) || a.own != nil && errors.Is(err, a.own) {
 		return err
+	}
+	if errors.Is(err, state.ErrNotActive) {
+		return fmt.Errorf("%w: %w", model.ErrBusy, err)
 	}
 	return model.Invalid(err.Error())
 }
@@ -540,7 +548,8 @@ func (s *Serve) AddCodexLogin(raw []byte, email string, check Admit) (*model.Fil
 	return &model.Filing{Key: key, Undo: s.undo(admitted, key, func(v Vault) bool { return v[key] != nil }, nil, filed)}, nil
 }
 
-// Remove forgets the account, as remove does; a Codex home stays on disk.
+// Remove forgets the account, as remove does; a Codex home stays on disk. An account the vault does not
+// hold is gone already, and no error.
 func (s *Serve) Remove(key string) error {
 	unlock, err := vaultLock(true)
 	if err != nil {
@@ -553,7 +562,7 @@ func (s *Serve) Remove(key string) error {
 	}
 	a := v[key]
 	if a == nil {
-		return ErrNoAccount
+		return nil
 	}
 	// On the server nobody else uses a pooled ChatGPT login: its auth.json goes with the account, so
 	// no later filing can find it in the home and revive it (review round 2, A). The CLI keeps the

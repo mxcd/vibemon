@@ -22,6 +22,7 @@ func (noMeter) AckLeaseBatch(string)                      {}
 func (noMeter) HeldLeaseUsage([]string) (map[string]model.LeaseUsage, []model.LeaseBatch) {
 	return nil, nil
 }
+func (noMeter) Active() bool { return true }
 
 // Review round 1, major 1: mints of one user at once, each in a transaction of its own as livewire
 // runs a mutation, never pass the bound: at 255 live tokens, 32 mints leave exactly 256.
@@ -159,4 +160,36 @@ func TestLeaseUsageReadWaitIsBounded(t *testing.T) {
 	if !errors.Is(err, model.ErrBusy) {
 		t.Fatalf("a read behind a flush: %v", err)
 	}
+}
+
+// handingOver stops being the active one while a read is under way.
+type handingOver struct {
+	noMeter
+	over *bool
+}
+
+func (m handingOver) HeldLeaseUsage([]string) (map[string]model.LeaseUsage, []model.LeaseBatch) {
+	*m.over = true
+	return nil, nil
+}
+
+func (m handingOver) Active() bool { return !*m.over }
+
+// What a process holds of a label says nothing once another is active: a request may run there under
+// a lease this read saw revoked, so a read that outlasted the handover answers busy, never final.
+func TestLeaseUsageOfAProcessThatHandedOverIsNotFinal(t *testing.T) {
+	testdatabase.ForEachDialect(t, func(t *testing.T, db *database.Database) {
+		f := newFixture(t, db)
+		ctx, _ := f.login(t, "bob-sub", "bob@example.com", true)
+		tokens, _ := repository.NewLeaseRepository(&repository.Options{Database: db})
+		over := false
+		leases, err := NewLeaseService(&LeaseServiceOptions{LeaseRepository: tokens, UserRepository: f.userRepo, NamedPools: f.named,
+			Meter: handingOver{over: &over}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if usage, err := leases.Usage(ctx, "w-1"); !errors.Is(err, model.ErrBusy) {
+			t.Fatalf("a read that outlasted the handover: %+v %v", usage, err)
+		}
+	})
 }

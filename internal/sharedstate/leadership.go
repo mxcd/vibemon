@@ -72,17 +72,22 @@ func (s *Store) Leadership(ctx context.Context) (Leadership, error) {
 }
 
 // BecomeActive takes over if nobody is active, and says whether it did. A process that was active
-// before answers state.ErrNotActive: it has to end.
+// before answers state.ErrNotActive: it has to end. It first asks the database for its time, which
+// is the clock of a process that wins: without a quick answer the try ends with an error and claims
+// nothing.
 func (s *Store) BecomeActive(ctx context.Context, address, secret string) (bool, error) {
 	s.leading.mutex.Lock()
 	was := s.leading.epoch != 0
-	began := s.leading.clock()
 	s.leading.mutex.Unlock()
 	if was {
 		return false, state.ErrNotActive
 	}
 	ctx, cancel := context.WithTimeout(ctx, tryFor)
 	defer cancel()
+	if err := s.readClock(ctx); err != nil {
+		return false, err
+	}
+	began := s.leading.now()
 	var row sqlc.BecomeActiveRow
 	err := s.onRenewal(ctx, func(q *sqlc.Queries) (err error) {
 		row, err = q.BecomeActive(ctx, sqlc.BecomeActiveParams{Holder: s.holder, Address: address, Secret: secret})
@@ -108,6 +113,25 @@ func (s *Store) BecomeActive(ctx context.Context, address, secret string) (bool,
 	return true, nil
 }
 
+// readClock sets the clock from the database's time, or fails when the answer was not quick.
+func (s *Store) readClock(ctx context.Context) error {
+	began := s.leading.now()
+	var now pgtype.Timestamptz
+	err := s.onRenewal(ctx, func(q *sqlc.Queries) (err error) {
+		now, err = q.ReadClock(ctx)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("sharedstate: %w", err)
+	}
+	s.leading.mutex.Lock()
+	defer s.leading.mutex.Unlock()
+	if !s.leading.setClock(began, now.Time) {
+		return fmt.Errorf("sharedstate: the database took more than %v to say its time", slowRenewal)
+	}
+	return nil
+}
+
 // onRenewal runs a statement on the connection of the renewals. One that did not answer is taken out
 // of the pool at once: closing it can take as long as it did not answer, and the next try needs its
 // place.
@@ -130,14 +154,21 @@ func (s *Store) onRenewal(ctx context.Context, statement func(*sqlc.Queries) err
 	return err
 }
 
-// measured records a renewal that began at began and the database's time it answered. The first one
-// sets the clock however long it took, for want of any other.
+// measured records a renewal that began at began and the database's time it answered.
 func (l *leading) measured(began, databaseTime time.Time) {
 	l.renewed = began
+	l.setClock(began, databaseTime)
+}
+
+// setClock takes over the database's time answered to a statement that began at began, unless the
+// answer was so long under way that nobody knows when the database gave it.
+func (l *leading) setClock(began, databaseTime time.Time) bool {
 	took := l.clock().Sub(began)
-	if l.databaseTime.IsZero() || took <= slowRenewal {
-		l.databaseTime, l.measuredAt = databaseTime, began.Add(took/2)
+	if took > slowRenewal {
+		return false
 	}
+	l.databaseTime, l.measuredAt = databaseTime, began.Add(took/2)
+	return true
 }
 
 // Renew extends the time of the active one; state.ErrNotActive when it is over. Another error leaves

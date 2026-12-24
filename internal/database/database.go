@@ -349,17 +349,19 @@ func (d *Database) InTransaction(ctx context.Context, operation func(ctx context
 	return transaction.Commit(ctx)
 }
 
-// AfterCommit runs work once the transaction in ctx committed, never when it rolls back; without a
-// transaction at once. For what no rollback could undo: forgetting a credential in the vault (review
-// round 1, finding 26).
-func (d *Database) AfterCommit(ctx context.Context, work func()) {
+// BeforeCommit runs work as the first step of the commit of the transaction in ctx: after every call of
+// the unit of work, and before the fence, which work may not be made to wait behind. An error rolls the
+// transaction back and is the commit's answer. A transaction that is rolled back drops the work unrun.
+// Without a transaction it runs at once and its error is returned. For what no rollback could undo and
+// still must not be answered as done when it fails: forgetting a credential in the vault.
+func (d *Database) BeforeCommit(ctx context.Context, work func() error) error {
 	if transaction := transactionFrom(ctx); transaction != nil {
 		transaction.mutex.Lock()
-		transaction.afterCommit = append(transaction.afterCommit, work)
+		transaction.beforeCommit = append(transaction.beforeCommit, work)
 		transaction.mutex.Unlock()
-		return
+		return nil
 	}
-	work()
+	return work()
 }
 
 // OnRollback runs work when the transaction in ctx does not commit, before it ends, the work

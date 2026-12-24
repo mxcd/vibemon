@@ -76,6 +76,18 @@ func (q *Queries) LockLeadership(ctx context.Context) (LockLeadershipRow, error)
 	return i, err
 }
 
+const readClock = `-- name: ReadClock :one
+SELECT clock_timestamp()::timestamptz AS now
+`
+
+// Asked before a try to become active: the first clock of the next active one.
+func (q *Queries) ReadClock(ctx context.Context) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, readClock)
+	var now pgtype.Timestamptz
+	err := row.Scan(&now)
+	return now, err
+}
+
 const readLeadership = `-- name: ReadLeadership :one
 SELECT phase, imported_at, epoch, holder, address, secret, released,
     extract(epoch FROM clock_timestamp() - greatest(until, 'epoch'::timestamptz))::double precision AS gone_seconds

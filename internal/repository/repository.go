@@ -37,7 +37,8 @@ type Options struct {
 }
 
 // mapError turns a driver error into the model's: no row, a unique key, a check, a not-null or a
-// foreign key violation. Any other error stays as it is.
+// foreign key violation, and a row lock that was not to be had in time (busy: the same call may pass a
+// moment later). Any other error stays as it is.
 func mapError(err error) error {
 	if err == nil {
 		return nil
@@ -52,6 +53,8 @@ func mapError(err error) error {
 			return errors.Join(model.ErrConflict, err)
 		case "23514", "23502", "22P02", "23503":
 			return errors.Join(model.ErrInvalid, err)
+		case "55P03": // lock_not_available
+			return errors.Join(model.ErrBusy, err)
 		}
 		return err
 	}
