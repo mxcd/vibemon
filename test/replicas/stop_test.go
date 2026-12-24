@@ -19,7 +19,7 @@ import (
 // A planned stop loses no request: two replicas answer a steady stream, one is told to stop, another
 // takes its place, and so on, in turn the active one and the standby. Lost is every request that got no
 // whole 200: a refusal, a connection that broke after it was made, an answer cut off, no answer in
-// time. A dial that a stopped replica refuses once its linger is over is none, and counted apart. VIBEMON_REPLICAS_STOPS sets how
+// time, and every answered one has reached the provider exactly once. A dial that a stopped replica refuses once its linger is over is none, and counted apart. VIBEMON_REPLICAS_STOPS sets how
 // many stops each of the clusters makes.
 func TestPlannedStopsLoseNoRequest(t *testing.T) {
 	stops, err := strconv.Atoi(os.Getenv("VIBEMON_REPLICAS_STOPS"))
@@ -46,7 +46,7 @@ type lost struct {
 	status        int
 	after, lasted time.Duration // after the last SIGTERM, to the answer
 	slow          bool          // the provider takes 1 to 5 s to the headers
-	seen          bool          // the provider got the request
+	id            string        // of the request, by which the provider counts its calls
 	body          string        // of a refusal, or the error
 }
 
@@ -62,6 +62,7 @@ func stopUnderLoad(t *testing.T, stops int) {
 	stoppedSince := map[*replica]time.Time{}
 	var refusedLate, noPort int // dials: after the linger, and for want of a port on this computer
 	var losses []lost
+	var whole []string // the ids of the requests with a whole 200
 	var answered atomic.Int64
 	done := make(chan struct{})
 	var sessions sync.WaitGroup
@@ -106,6 +107,9 @@ func stopUnderLoad(t *testing.T, stops int) {
 				}
 				if status == http.StatusOK && err == nil {
 					answered.Add(1)
+					mu.Lock()
+					whole = append(whole, id)
+					mu.Unlock()
 					continue
 				}
 				mu.Lock()
@@ -127,7 +131,7 @@ func stopUnderLoad(t *testing.T, stops int) {
 						answered.Add(1)
 					}
 					losses = append(losses, lost{stop: stopNumber, to: role, status: status, slow: slow,
-						seen: c.provider.AnsweredBy(id) != "", after: sent.Sub(stoppedAt).Round(time.Millisecond),
+						id: id, after: sent.Sub(stoppedAt).Round(time.Millisecond),
 						lasted: time.Since(sent).Round(time.Millisecond), body: what})
 				}
 				mu.Unlock()
@@ -174,20 +178,32 @@ func stopUnderLoad(t *testing.T, stops int) {
 	}
 	close(done)
 	sessions.Wait()
+	// A stopped replica may call the provider until its drain ends and it exits.
+	for r := range stoppedSince {
+		eventually(t, "a stopped replica has ended", r.ended)
+	}
+	notOnce := map[int]int{} // answered requests by how often the provider accepted them, but for once
+	for _, id := range whole {
+		if n := c.provider.AcceptedCalls(id); n != 1 {
+			if notOnce[n]++; notOnce[n] <= 3 {
+				t.Errorf("the answered request %s: %d accepted calls", id, n)
+			}
+		}
+	}
 	seen := 0
 	perStop := map[int]int{}
 	for _, l := range losses {
-		if l.seen {
+		if c.provider.AcceptedCalls(l.id) > 0 {
 			seen++
 		}
 		perStop[l.stop]++
 	}
 	t.Logf("%d stops, %d answers, %d requests lost (the provider had %d of them; stops with a loss: %d); "+
-		"dials refused after the linger: %d; dials without a port here: %d",
-		stops, answered.Load(), len(losses), seen, len(perStop), refusedLate, noPort)
+		"dials refused after the linger: %d; dials without a port here: %d; answered without exactly one call: %v",
+		stops, answered.Load(), len(losses), seen, len(perStop), refusedLate, noPort, notOnce)
 	kinds := map[string]int{}
 	for _, l := range losses {
-		kind := l.to + ", slow " + strconv.FormatBool(l.slow) + ", the provider got it " + strconv.FormatBool(l.seen) +
+		kind := l.to + ", slow " + strconv.FormatBool(l.slow) + ", accepted calls " + strconv.Itoa(c.provider.AcceptedCalls(l.id)) +
 			": " + strconv.Itoa(l.status) + " " + l.body
 		if kinds[kind]++; kinds[kind] <= 3 {
 			t.Errorf("stop %d: %s (sent %s after SIGTERM, ended after %s)", l.stop, kind, l.after, l.lasted)
