@@ -51,10 +51,10 @@ func (s *Serve) Listen(pass http.Handler) <-chan error {
 // again. While this process does not admit, unavailable answers them.
 func (s *Serve) Local(unavailable http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r, written := s.server.arrive(r)
-		defer written()
+		r, sent := s.server.arrive(r)
+		defer sent()
 		if !s.server.takesPassed.Load() {
-			written()
+			sent()
 			unavailable.ServeHTTP(w, r)
 			return
 		}
@@ -129,7 +129,7 @@ const (
 // HoldBack passes every new request of the public listener on again and returns once those admitted
 // here have been sent for the first time (past the last check of the time as the active one) or have
 // ended. It waits no longer for a process whose time
-// as the active one is over: nothing is written down by it any more.
+// as the active one is over: nothing is sent by it any more.
 func (s *Serve) HoldBack() {
 	s.server.admitting.Store(false)
 	began := time.Now()
