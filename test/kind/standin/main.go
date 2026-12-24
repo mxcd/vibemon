@@ -28,7 +28,7 @@ import (
 	"github.com/mxcd/vibemon/test/provider"
 )
 
-const usage = "usage: standin oidc|provider|key|load|get [flags]"
+const usage = "usage: standin oidc|provider|key|load|get|dial [flags]"
 
 const admin = "ada"
 
@@ -77,6 +77,16 @@ func run(args []string) error {
 	case "load":
 		load(*server, *key, *every)
 		return nil
+	case "dial":
+		// Whether a connection to the address is taken at all, whatever the port speaks.
+		if flags.NArg() != 1 {
+			return errors.New("usage: standin dial <host:port>")
+		}
+		connection, err := net.DialTimeout("tcp", flags.Arg(0), 3*time.Second)
+		if err != nil {
+			return err
+		}
+		return connection.Close()
 	case "get":
 		if flags.NArg() != 1 {
 			return errors.New("usage: standin get <url>")

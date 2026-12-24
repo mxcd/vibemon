@@ -304,8 +304,15 @@ k -n vibemon get pods -o wide
 # What the manifests and the alerts promise, once: the public and the peer port are closed to monitoring, and
 # the active replica has the gauges the alerts read.
 read -r pod ip node <<<"$(active)"
+# A TCP dial, as the peer port does not speak HTTP: a request that fails there says nothing about the policy.
+# The ops port first, which monitoring may reach: a dial that fails for another reason shows there.
+dials() { k -n monitoring exec deployment/probe -- /standin dial "$ip:$1" >/dev/null 2>&1; }
+if ! dials 6663; then
+  say "RED: monitoring cannot reach the ops port, so the dials to the other ports would say nothing" >&2
+  exit 1
+fi
 for port in 6661 6664; do
-  if k -n monitoring exec deployment/probe -- /standin get "http://$ip:$port/healthz" >/dev/null 2>&1; then
+  if dials "$port"; then
     say "RED: the policy lets monitoring reach port $port" >&2
     exit 1
   fi
