@@ -982,10 +982,10 @@ remove the old one once `vibemon_seal_key_retirable` is 1.
 | PostgreSQL away | go on, up to `drainSeconds` | 503, and soon the ingress's own error, since no replica is ready |
 
 At a planned stop (a rollout, a drain, a deleted pod) requests are held or finished, also those that a standby passed on
-and that still wait for the provider's first byte. Only one whose body is still arriving when the handover is 2 s old, or
-that has to change its account after the handover, can get a 503 with `Retry-After`. A standby waits like that only after a
-planned handover: when the active one's time ran out (lost node, killed or frozen process), a passed request that has no
-answer yet gets a 503 at once.
+and that still wait for the provider's first byte. Only one whose body is still arriving when the handover is 2 s old,
+or that has to change or refresh its account in that moment, can get a 503 with `Retry-After`. A standby waits like that
+only after a planned handover: when the active one's time ran out (lost node, killed or frozen process), a passed
+request that has no answer yet gets a 503 at once.
 
 A replica that was told to end, a standby too, is not ready from then on and keeps its public listener for 5 s,
 passing requests on, so that none finds it gone before Kubernetes has taken it out of the Service. It exits only when
@@ -1000,13 +1000,17 @@ The bounds per run and per user count the requests of the answering process only
 a user can have up to the bound on the old one and again on the new one. So a 429 "too many requests" always means the
 client's own requests. A login whose refresh is open at another process is asked about again every 5 s.
 
-Measured with the cluster test (`test/kind/run.sh`: three nodes on one machine, a small state, short requests every
-200 ms), so take them as the order of magnitude and not as a promise: deleting the active pod, draining its node and
-ten rollouts in a row lost no request, with about 1 s at most without an answer. Powering off the active node left
-about 10 s without an answer (the time for which a replica that is silent stays the active one), and a part of the connections kept failing until Kubernetes had taken the lost node's pod
-out of the Service. A client whose own node keeps the connections it tried to the lost node, an ingress for
-example, is concerned for up to 2 minutes after a node loss: a new connection from the source port of an unanswered one
-can still go to the lost pod's old address, also after other pods answer again.
+Measured with the cluster test (`test/kind/run.sh`: three nodes on one machine, a small state, a short request every 200
+ms, a third of them to a provider that takes 2 s until its first byte), so take the numbers as the order of magnitude
+and not as a promise. Deleting the active pod, draining its node, ten rollouts in a row, a rollout that stays stuck and
+the way back from it lost no request, with about 1 s at most without an answer. Powering off the active node left about
+11 s without an answer (first of all the 10 s for which a replica that is silent stays the active one), and connections
+kept failing for almost a minute, until Kubernetes had taken the lost node's pod out of the Service: 94 of the 472
+requests sent from the power off on. The switch from files is a stop: about 13 s without an answer here. The run makes
+no call for a token, so it shows nothing about the refresh of a login; `test/replicas` does. A client whose own node
+keeps the connections it tried to the lost node, an ingress for example, is concerned for up to 2 minutes after a node
+loss: a new connection from the source port of an unanswered one can still go to the lost pod's old address, also after
+other pods answer again.
 
 Nothing moves a pod back: after a node drain or loss both replicas may share a node. With more than two nodes they do
 not. `kubectl -n vibemon rollout restart deploy/vibemon` spreads them again.
