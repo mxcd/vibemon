@@ -1,9 +1,7 @@
 package core
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -72,42 +70,7 @@ func (s *Serve) Local(unavailable http.Handler) http.Handler {
 // them, the logins by account key and the runs by id. It changes nothing; a replica that cannot read
 // all of it must not become the active one.
 func (s *Serve) Parse(documents, logins, runs map[string][]byte) error {
-	read := func(what string, body []byte, into any) error {
-		if err := json.Unmarshal(body, into); err != nil {
-			return fmt.Errorf("%s does not parse: %w", what, err)
-		}
-		return nil
-	}
-	shapes := map[string]func() any{
-		state.DocumentVault:       func() any { return &Vault{} },
-		state.DocumentFleet:       func() any { return &fleetState{} },
-		state.DocumentPreferences: func() any { return &prefs{} },
-		"meter":                   func() any { return &runsFile{} },
-	}
-	for name, body := range documents {
-		shape, known := shapes[name]
-		if !known || name == state.DocumentVault && len(bytes.TrimSpace(body)) == 0 {
-			continue
-		}
-		if err := read("the document "+name, body, shape()); err != nil {
-			return err
-		}
-	}
-	for key, body := range logins {
-		into := any(&OAuth{})
-		if keyKind(key) == kindCodex {
-			into = &codexAuth{}
-		}
-		if err := read("the login of "+key, body, into); err != nil {
-			return err
-		}
-	}
-	for id, body := range runs {
-		if err := read("the run "+id, body, &run{}); err != nil {
-			return err
-		}
-	}
-	return nil
+	return parseStored(documents, logins, runs)
 }
 
 // BodyDeadline gives the body of a request that is passed on as long as the proxy's own ones have,

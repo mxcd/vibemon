@@ -325,3 +325,33 @@ func TestCorruptRunsAreSetAside(t *testing.T) {
 		t.Fatalf("a torn vault must refuse the start: %v", err)
 	}
 }
+
+// A runs.json with one run that does not parse is set aside once: what was read of it is not written
+// back with the next save, or every start would lose the runs and the month's spend again.
+func TestARunsFileSetAsideIsNotWrittenBack(t *testing.T) {
+	captureLog(t)
+	s := pickServe(t, Vault{}, prefs{})
+	if err := os.WriteFile(runsPath(), []byte(`{"runs": {"broken": {"expires": "yesterday"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.loadState(); err != nil {
+		t.Fatal(err)
+	}
+	kept := addRun(s, 1, kindClaude)
+	s.mu.Lock()
+	s.dirty = true
+	s.mu.Unlock()
+	if err := s.saveRuns(); err != nil {
+		t.Fatal(err)
+	}
+	again := newServer(s.cfg)
+	if err := again.loadState(); err != nil {
+		t.Fatal(err)
+	}
+	if aside, _ := filepath.Glob(runsPath() + ".corrupt-*"); len(aside) != 1 || again.metrics.get("vibemon_state_reset_total", "file", "runs.json") != 0 {
+		t.Errorf("set aside again: %v", aside)
+	}
+	if again.runs[kept] == nil || len(again.runs) != 1 {
+		t.Errorf("the runs of the save: %v", again.runs)
+	}
+}

@@ -400,6 +400,89 @@ func TestImportRetiresOnlyWhatItRead(t *testing.T) {
 	}
 }
 
+// A file that is valid JSON with a value of the wrong type would be imported and retired, and then no
+// replica could ever start: it is refused before anything is written.
+func TestImportRefusesWhatNoReplicaStartsWith(t *testing.T) {
+	for name, c := range map[string]struct{ file, body, want string }{
+		"preferences, projects": {"prefs.json", `{"projects":{}}`, "prefs.json"},
+		"preferences, switch":   {"prefs.json", `{"autoSwitch":"false"}`, "prefs.json"},
+		"a run":                 {"runs.json", `{"runs":{"r-made-up":{"expires":"yesterday"}}}`, "the run r-made-up"},
+		"the spend":             {"runs.json", `{"spend":{"key:a":{"month":7}}}`, "runs.json"},
+		"the batches":           {"runs.json", `{"batches":{}}`, "runs.json"},
+		"the fleet ledger":      {"fleet.json", `{"bench":[]}`, "fleet.json"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, in := newWorld(t), newInstallation(t, claudeVault)
+			in.write(in.state, c.file, c.body)
+			before := in.files()
+			for _, check := range []bool{true, false} {
+				err := in.run(w.importer(), check)
+				if err == nil || !strings.Contains(err.Error(), filepath.Join(in.state, c.file)) || !strings.Contains(err.Error(), c.want) {
+					t.Fatalf("check %v: %v", check, err)
+				}
+				if strings.Contains(err.Error(), "yesterday") {
+					t.Errorf("the refusal quotes the file: %v", err)
+				}
+			}
+			if !maps.Equal(in.files(), before) {
+				t.Error("files changed")
+			}
+			if n := w.count(`SELECT (SELECT count(*) FROM logins) + (SELECT count(*) FROM documents) + (SELECT count(*) FROM runs) +
+				(SELECT count(*) FROM leadership WHERE phase <> 'new')`); n != 0 {
+				t.Errorf("the database was written: %d", n)
+			}
+		})
+	}
+}
+
+// A program that does not know vibemon's locks exchanges a login after it was read.
+func TestImportCompletesOnlyWithWhatItRetired(t *testing.T) {
+	const newer = `{"tokens":{"access_token":"made-up access new","refresh_token":"made-up refresh new","account_id":"id"}}`
+	for name, retiredBefore := range map[string]bool{"a login": false, "a login retired by a run before": true} {
+		t.Run(name, func(t *testing.T) {
+			ctx, w := context.Background(), newWorld(t)
+			in := newInstallation(t, claudeVault)
+			login := filepath.Join(in.homes, "three@example.com", "auth.json")
+			if retiredBefore {
+				broken := w.importer()
+				broken.SetImportStep(func(step string) error {
+					if step == "all retired" {
+						return errBroken
+					}
+					return nil
+				})
+				if err := in.run(broken, false); !errors.Is(err, errBroken) {
+					t.Fatal(err)
+				}
+				login += ".imported"
+			}
+			store := w.importer()
+			store.SetImportStep(func(step string) error {
+				if step == "replaced" {
+					in.write(filepath.Dir(login), filepath.Base(login), newer)
+				}
+				return nil
+			})
+			err := in.run(store, false)
+			if err == nil || !strings.Contains(err.Error(), "auth.json.imported changed") || !strings.Contains(err.Error(), "import again") {
+				t.Fatalf("the import: %v", err)
+			}
+			if strings.Contains(err.Error(), "made-up") {
+				t.Errorf("the refusal quotes the file: %v", err)
+			}
+			if _, done, err := store.ImportedAt(ctx); err != nil || done {
+				t.Fatal("completed", done, err)
+			}
+			if err := in.run(w.importer(), false); err != nil {
+				t.Fatalf("again: %v", err)
+			}
+			if got := w.stored()["login codex:three@example.com"]; got != newer {
+				t.Errorf("imported: %s", got)
+			}
+		})
+	}
+}
+
 // A lock that is a link would truncate what it leads to.
 func TestImportTakesNoLockThroughALink(t *testing.T) {
 	for _, check := range []bool{true, false} {

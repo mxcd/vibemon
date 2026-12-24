@@ -375,6 +375,11 @@ func (s *server) resetRuns(cause error) error {
 	if err := os.Rename(runsPath(), aside); err != nil {
 		return fmt.Errorf("%s does not parse (%v) and cannot be set aside: %w", runsPath(), cause, err)
 	}
+	// The store reads again and finds nothing, so it forgets what it read: the next save would write
+	// that back, and every start would lose the runs and the month's spend again.
+	if _, _, _, err := s.runStore.Runs(); err != nil {
+		return err
+	}
 	var keys []string
 	if v, err := loadVault(); err == nil {
 		for _, a := range v {
