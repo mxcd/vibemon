@@ -1005,11 +1005,12 @@ cut stream, and wait at least as long as `Retry-After` says. After a single faul
 | The connection breaks before every answer | 11 attempts in about 3 minutes | 30 attempts in 25 s |
 | Every stream is cut | 11 attempts with a stream in about 3 minutes, then one request without a stream | 6 attempts in 7 s |
 
-Each retry is a new request: when the provider already had the first one, as after a kill of the active replica, the same
-turn can be paid for twice. A planned stop does not cause this, unless the drain runs out. Measured with Claude Code
-2.1.357 (`claude -p` with an API key) and codex-cli 0.180.0 (`codex exec` with a custom provider) against a stand-in, one
-run per case; other versions may differ. Not measured: the interactive programs, a login with a subscription, codex over
-WebSockets.
+Each retry is a new request: when the provider already had the first one, as after a kill of the active replica, the
+same turn can be paid for twice. A planned stop does not cause this, unless the drain runs out. Measured with Claude
+Code 2.1.357 (`claude -p` with an API key) and codex-cli 0.180.0 (`codex exec` with a custom provider) against a
+stand-in, one run per case; other versions may differ. With the same versions and two replicas, sessions went on and
+ended normally when the active replica was killed (the person waited about 10 s) and when the database was away for 5 s
+and for 15 s. Not measured: the interactive programs, a login with a subscription, codex over WebSockets.
 
 A replica that was told to end, a standby too, is not ready from then on and keeps its public listener for 5 s,
 passing requests on, so that none finds it gone before Kubernetes has taken it out of the Service. It exits only when
@@ -1027,14 +1028,15 @@ client's own requests. A login whose refresh is open at another process is asked
 Measured with the cluster test (`test/kind/run.sh`: three nodes on one machine, a small state, a short request every 200
 ms, a third of them to a provider that takes 2 s until its first byte), so take the numbers as the order of magnitude
 and not as a promise. Deleting the active pod, draining its node, ten rollouts in a row, a rollout that stays stuck and
-the way back from it lost no request, with about 1 s at most without an answer. Powering off the active node left about
-11 s without an answer (first of all the 10 s for which a replica that is silent stays the active one), and connections
-kept failing for almost a minute, until Kubernetes had taken the lost node's pod out of the Service: 94 of the 472
-requests sent from the power off on. The switch from files is a stop: about 13 s without an answer here. The run makes
-no call for a token, so it shows nothing about the refresh of a login; `test/replicas` does. A client whose own node
-keeps the connections it tried to the lost node, an ingress for example, is concerned for up to 2 minutes after a node
-loss: a new connection from the source port of an unanswered one can still go to the lost pod's old address, also after
-other pods answer again.
+the way back from it lost no request, with about 1 s at most without an answer, and in the last run the provider got no
+request twice. Powering off the active node left about 11 s without an answer (first of all the 10 s for which a replica
+that is silent stays the active one), and connections kept failing for almost a minute, until Kubernetes had taken the
+lost node's pod out of the Service: in two runs, roughly a fifth to a quarter of the requests sent in the minute and a
+half after the power off got no answer. The switch from files is a stop: 13 to 14 s without an answer here. The run
+makes no call for a token, so it shows nothing about the refresh of a login; `test/replicas` does. A client whose own
+node keeps the connections it tried to the lost node, an ingress for example, is concerned for up to 2 minutes after a
+node loss: a new connection from the source port of an unanswered one can still go to the lost pod's old address, also
+after other pods answer again.
 
 Nothing moves a pod back: after a node drain or loss both replicas may share a node. With more than two nodes they do
 not. `kubectl -n vibemon rollout restart deploy/vibemon` spreads them again.
